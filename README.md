@@ -6,8 +6,6 @@ Unofficial [REAPER](https://www.reaper.fm/) JSFX (EEL2) ports of modules from th
 
 This project is not affiliated with, endorsed by, or maintained by WarmPlace. SunVox is a trademark of its owner. The ports are derived from the SunVox library source, which is MIT, Copyright (c) 2007-2025 Alexander Zolotov, WarmPlace.ru. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
 
-Written for Jason Donnelly ([leastfraction](https://github.com/leastfraction)).
-
 ## Install
 
 Copy the [`SunVox`](SunVox) folder into REAPER's Effects directory. The plugins, `sunvox_lib/` and `FMXWaves/` have to stay together: every plugin imports `sunvox_lib/*.jsfx-inc` by a path relative to itself.
