@@ -4,7 +4,7 @@
 > In this repository the installable plugins are in `SunVox/` (the notes below say `out/` and `jsfx-release/`), panel renders are in `images/`, and this file is `docs/NOTES.md`.
 > Paths and a content hash from the machines used while porting have been removed.
 > Compile logs, the built EEL2 runner binary, and the scratch scripts under `tests/click_fmx/` are not included. `tests/click_test_fmx.py` is.
-> A few files named later in these notes were not in the bundle this repository was built from, so they are not here: the Reverb+ generator (`tools/build_reverbplus.py` and its templates), `tests/test_reverbplus.py`, `tests/render_gfx_reverbplus.py`, `tests/baseline_reverbplus_v2/`, and `tests/dbg/sv_table.py`. The Reverb+ plugin itself is `SunVox/SunVox_ReverbPlus.jsfx`.
+> The Reverb+ generator, `tests/test_reverbplus.py`, `tests/render_gfx_reverbplus.py`, `tests/baseline_reverbplus_v2/` and `tests/dbg/sv_table.py` are in the tree. `sv_table.py` reads the SunVox C sources from a checkout at `sunvox_lib/sunvox_lib/` (not shipped). `test_reverbplus.py` compares JSFX to JSFX and does not need that checkout.
 
 
 Source: https://github.com/maks/sunvox_lib, cloned to `sunvox_lib/` (commit 5794fbd, 2026-09-11; library version 2.1.4).

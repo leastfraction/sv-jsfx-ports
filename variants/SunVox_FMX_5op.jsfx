@@ -2584,13 +2584,13 @@ function ui_frame() local(gap, cellw, k, hid, bmax, c, cx, cy, ncol, hdw, dgw, t
   // title bar
   ui_col(30, 38, 50); ui_fill(0, 0, ui_lw, 24);
   ui_col(0, 155, 255); ui_fill(0, 24, ui_lw, 1);
-  gfx_setfont(3); ui_col(236, 240, 244); ui_text("SunVox FMX (port)", 10, 0, 300, 24, 4);
+  gfx_setfont(3); ui_col(236, 240, 244); ui_text("SunVox FMX 5-op classic (port)", 10, 0, 250, 24, 4);
   gfx_setfont(2); ui_col(125, 137, 150);
   bmax = 0; c = 0; loop(16, bmax = max(bmax, abs(PBC[c])); c += 1; );
   bmax > 0.005 ? sprintf(#ui_s, "5-operator FM  |  %d Hz%s  |  bend %.2f st  |  voices: %d", srate_m, use_rs ? " (resampled)" : "", bmax, ui_nvoices) :
   sprintf(#ui_s, "5-operator FM  |  %d Hz%s  |  voices: %d", srate_m, use_rs ? " (resampled)" : "", ui_nvoices);
   ui_text(#ui_s, ui_lw - 420, 0, 410, 24, 6);
-  ui_cwbtn(176, 3, 132, 18);
+  ui_cwbtn(264, 3, 132, 18);
 
   // header: 12 global controls (6 + 6) and the routing diagram
   dgw = 250; hdw = ui_lw - 20 - dgw - 10;

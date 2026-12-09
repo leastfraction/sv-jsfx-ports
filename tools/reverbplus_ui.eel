@@ -1,0 +1,325 @@
+// ======================================================================================================
+// Custom UI (@gfx) of Reverb+. All 26 sliders are hidden in REAPER's default panel; this panel edits them instead.
+// Slider access is by SLIDER NUMBER through the generated functions ui_read / ui_write / ui_notify / ui_chg / ui_lbl /
+// ui_desc / ui_nm and the metadata arrays (min, max, default, wheel step, label set, display format).
+// Editing protocol (as FMX / Vocal Filter / FFT): every change writes the slider, calls slider_automate() (automation /
+// touch recording) and asks @block to apply it (ui_commit: the sound follows the drag live); at the end of the gesture
+// (mouse release, or 0.4 s after the last wheel step) the touch ends, the host gets sliderchange() and one undo point.
+// Display: the level history (peak per 50 ms, written by the audio code) is only READ here; the decay estimate is computed from
+// the slider values. Layout (logical 640 x 400, scaled by ui_sc, nothing leaves the window): title bar, displays (wet level
+// history, decay estimate), five sections of control cells, status line with hover help.
+// ======================================================================================================
+function ui_px(v) ( max(0, floor(v * ui_sc + 0.5)); );
+function ui_fill(x, y, w, h) local(x0, y0)
+(
+  x0 = ui_px(x); y0 = ui_px(y);
+  gfx_rect(x0, y0, max(1, ui_px(x + w) - x0), max(1, ui_px(y + h) - y0));
+);
+function ui_col(r, g, b) ( gfx_set(r / 255, g / 255, b / 255, 1); );
+function ui_cola(r, g, b, a) ( gfx_set(r / 255, g / 255, b / 255, a); );
+// text in a logical rectangle; fl: 1 = centre, 2 = right, 4 = vertical centre (gfx_drawstr flags)
+function ui_text(s, x, y, w, h, fl) ( gfx_x = ui_px(x); gfx_y = ui_px(y); gfx_drawstr(s, fl, ui_px(x + w), ui_px(y + h)); );
+// formant colours F1..F5
+function ui_fcol(a, al) (
+  a === 0 ? gfx_set(1, 0.62, 0.24, al) : a === 1 ? gfx_set(0.95, 0.82, 0.28, al) : a === 2 ? gfx_set(0.40, 0.85, 0.55, al) :
+  a === 3 ? gfx_set(0.28, 0.73, 0.92, al) : gfx_set(0.72, 0.52, 0.96, al);
+);
+
+// ---- edit lifecycle
+function ui_edit_begin() ( ui_drag = 1; ui_hold = 0; );
+function ui_edit_set(id, nv)
+(
+  nv = floor(nv + 0.5);
+  nv < UMIN[id] ? ( nv = UMIN[id] );
+  nv > UMAX[id] ? ( nv = UMAX[id] );
+  nv !== floor(UV[id] + 0.5) ? (
+    ui_write(id, nv); UV[id] = nv;
+    ui_notify(id, 0);                           // slider_automate(): records automation / touch
+    UT[id] === 0 ? ( UT[id] = 1; ui_touch_n += 1; );
+    ui_commit = 1;                              // @block applies it (live)
+  );
+);
+function ui_edit_end() local(i)
+(
+  ui_drag = 0; ui_hold = 0;
+  ui_touch_n > 0 ? (
+    i = 1;
+    loop(26,
+      UT[i] ? ( ui_notify(i, 1); ui_chg(i); UT[i] = 0; );   // end touch, then sliderchange()
+      i += 1;
+    );
+    ui_touch_n = 0;
+    ui_commit = 1;
+    sliderchange(-1);                           // new undo point
+  );
+);
+function ui_set1(id, nv) ( ui_edit_begin(); ui_edit_set(id, nv); ui_edit_end(); );
+
+// ---- right-click menus (enum: pick a value; numeric: reset / min / max)
+function ui_menu(id, v) local(mn, mx, i, r)
+(
+  mn = UMIN[id]; mx = UMAX[id];
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  UL[id] > 0 ? (
+    strcpy(#ui_m, "");
+    i = mn;
+    while (i <= mx) (
+      i === v ? strcat(#ui_m, "!");
+      ui_lbl(UL[id], i - mn, #ui_t);
+      strcat(#ui_m, #ui_t);
+      i < mx ? strcat(#ui_m, "|");
+      i += 1;
+    );
+    r = gfx_showmenu(#ui_m);
+    r > 0 ? ui_set1(id, mn + r - 1);
+  ) : (
+    strcpy(#ui_m, "Reset to default|Minimum|Maximum");
+    r = gfx_showmenu(#ui_m);
+    r === 1 ? ui_set1(id, UDEF[id]) :
+    r === 2 ? ui_set1(id, mn) :
+    r === 3 ? ui_set1(id, mx);
+  );
+  ui_ignore = 1;                                // swallow the mouse-up that closed the menu
+);
+
+function ui_valstr(id, v, s) (
+  UL[id] > 0 ? ui_lbl(id === 16 ? 6 : UL[id], v - UMIN[id], s) :
+  UF[id] === 1 ? sprintf(s, "%d ms", v) : UF[id] === 2 ? sprintf(s, "%d%%", v) :
+  UF[id] === 3 ? sprintf(s, "%.2f Hz", v / 20) : UF[id] === 4 ? sprintf(s, "%d Hz", v) :
+  UF[id] === 5 ? ( v >= 1000 ? sprintf(s, "%.2f s", v / 1000) : sprintf(s, "%d ms", v) ) : sprintf(s, "%d", v);
+);
+
+// ---- one editable cell. bar = 1: tinted fill proportional to the value.
+//   drag (up / right = more; Shift or Ctrl = fine /10; both = /100), wheel (Shift/Ctrl = 1 unit),
+//   double-click = default, right-click = menu; enum cells: click = next (Shift: previous), wheel steps.
+function ui_cell(id, x, y, w, h, bar) local(hov, v, mn, mx, rng, isenum, fw, nv, act, d)
+(
+  v = floor(UV[id] + 0.5); mn = UMIN[id]; mx = UMAX[id]; rng = mx - mn; isenum = UL[id] > 0;
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && (ui_act === 0 || ui_act === id) && !ui_ignore;
+  hov ? ( ui_hot = id );
+  hov && ui_lpress ? (
+    (ui_lastid === id && ui_now - ui_lastt < 0.35) ? (
+      ui_lastid = 0;
+      ui_set1(id, UDEF[id]);                    // double-click: default
+    ) : (
+      ui_lastid = id; ui_lastt = ui_now;
+      isenum ? (
+        nv = v + (ui_shift ? -1 : 1);
+        nv > mx ? ( nv = mn ) : nv < mn ? ( nv = mx );
+        ui_set1(id, nv);
+      ) : (
+        ui_act = id; ui_v0 = v; ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; ui_edit_begin();
+      );
+    );
+  );
+  hov && ui_rpress ? ui_menu(id, v);
+  ui_act === id && ui_l ? (
+    ui_fine !== ui_m0 ? ( ui_v0 = floor(UV[id] + 0.5); ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; );
+    fw = (ui_shift && ui_ctrl) ? 0.01 : ui_fine ? 0.1 : 1;
+    ui_edit_set(id, ui_v0 + ((ui_mx - ui_x0) - (ui_my - ui_y0)) * rng / 250 * fw);
+  );
+  hov && mouse_wheel !== 0 && ui_act === 0 ? (
+    ui_edit_begin();
+    d = mouse_wheel > 0 ? 1 : -1;
+    ui_edit_set(id, floor(UV[id] + 0.5) + d * ((isenum || ui_fine) ? 1 : UST[id]));
+    ui_hold = ui_now + 0.4;                     // end of wheel gesture
+    mouse_wheel = 0;
+  );
+  act = ui_act === id;
+  v = floor(UV[id] + 0.5);
+  act ? ui_col(78, 98, 124) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  (bar && rng > 0) ? (
+    gfx_set(0.20, 0.50, 0.85, 0.50);
+    ui_fill(x, y, w * (v - mn) / rng, h);
+  );
+  ui_valstr(id, v, #ui_s);
+  ui_dim ? ui_col(125, 137, 150) : ui_col(228, 234, 240);
+  ui_text(#ui_s, x, y, w, h, 5);
+);
+
+// ---- displays
+function ui_rt60() local(fb, room, lm)
+(
+  ui_inf = UV[6] >= 0.5 || UV[23] >= 0.5;
+  fb = (floor(UV[3] * 71 / 256) + 179) / 256;
+  room = max(1, UV[9]);
+  lm = 1417 * room / 16 / 44100;                   // mean comb delay in seconds (lengths scale with the sample rate)
+  ui_rt = ui_inf ? 1000 : min(1000, -3 / log10(fb) * lm);
+);
+function ui_lvl(v) ( max(0, min(1, (20 * log10(max(v, 0.000001)) + 60) / 66)); );   // -60 .. +6 dB
+function ui_meter(x, y, w, h) local(i, idx, bw, bx, hh, wr, ii, dk, k, hov, py, ph)
+(
+  ui_col(15, 20, 27); ui_fill(x, y, w, h);
+  py = y + 14; ph = h - 14;
+  // grid: 0, -12, -24, -36, -48 dB
+  k = 0;
+  loop(5,
+    ui_col(34, 44, 56); ui_fill(x + 22, py + ph - ph * ui_lvl(pow(10, -12 * k / 20)) , w - 22, 1);
+    gfx_setfont(2); ui_col(90, 104, 120);
+    sprintf(#ui_t, "%d", -12 * k); ui_text(#ui_t, x + 1, py + ph - ph * ui_lvl(pow(10, -12 * k / 20)) - 5, 20, 10, 2);
+    k += 1;
+  );
+  bw = (w - 24) / 200;
+  i = 0;
+  loop(200,
+    idx = floor(UHW[0] + i + 0.5); idx >= 200 ? idx -= 200;
+    bx = x + 23 + i * bw;
+    ii = UHIN[idx]; wr = UHWET[idx]; dk = UHDK[idx];
+    hh = ph * ui_lvl(ii); hh > 0.5 ? ( ui_col(52, 66, 84); ui_fill(bx, py + ph - hh, bw, hh); );
+    hh = ph * ui_lvl(wr); hh > 0.5 ? (
+      gfx_set(0.20, 0.50, 0.85, 0.55); ui_fill(bx, py + ph - hh, bw, hh);
+      gfx_set(0.45, 0.76, 1.00, 1.00); ui_fill(bx, py + ph - hh, bw, max(1 / ui_sc, 1));
+    );
+    dk < 0.995 ? ( ui_col(255, 166, 48); ui_fill(bx, py, bw, max(1, (1 - dk) * ph * 0.5)); );
+    i += 1;
+  );
+  gfx_setfont(2); ui_col(150, 163, 178); ui_text("WET LEVEL, last 10 s (dB peak)", x + 6, y + 2, w - 130, 11, 0);
+  ui_col(52, 66, 84); ui_fill(x + w - 118, y + 4, 6, 6); ui_col(150, 163, 178); ui_text("input", x + w - 108, y + 2, 30, 11, 0);
+  ui_col(255, 166, 48); ui_fill(x + w - 70, y + 4, 6, 6); ui_col(150, 163, 178); ui_text("ducking", x + w - 60, y + 2, 56, 11, 0);
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && ui_act === 0 && !ui_ignore;
+  hov ? ( ui_hot = 0; ui_hotx = 1; );
+);
+function ui_decay(x, y, w, h) local(tmax, px, pw, py, ph, pre, k, xx, t0, t1, ys, ye, hov, tk, step)
+(
+  ui_rt60();
+  ui_col(15, 20, 27); ui_fill(x, y, w, h);
+  px = x + 24; pw = w - 32; py = y + 16; ph = h - 28;
+  pre = UV[12] / 1000;
+  tmax = ui_inf ? 10 : max(2, min(30, (pre + ui_rt) * 1.15));
+  tmax = tmax > 20 ? 30 : tmax > 10 ? 20 : tmax > 5 ? 10 : tmax > 2.5 ? 5 : tmax > 1.2 ? 2.5 : 1.25;
+  // dB grid (0, -20, -40, -60)
+  k = 0;
+  loop(4,
+    ui_col(34, 44, 56); ui_fill(px, py + ph * k / 3, pw, 1);
+    gfx_setfont(2); ui_col(90, 104, 120); sprintf(#ui_t, "%d", -20 * k); ui_text(#ui_t, x + 1, py + ph * k / 3 - 5, 21, 10, 2);
+    k += 1;
+  );
+  // time ticks
+  step = tmax / 5; k = 0;
+  loop(6,
+    xx = px + pw * k / 5; ui_col(34, 44, 56); ui_fill(xx, py, 1, ph);
+    ui_col(90, 104, 120); sprintf(#ui_t, "%.1f", step * k); ui_text(#ui_t, xx - 14, py + ph + 1, 28, 10, 1);
+    k += 1;
+  );
+  // estimated decay: 0 dB at the end of the pre-delay, falling to -60 dB after RT60 (low-frequency estimate)
+  t0 = pre / tmax; t1 = ui_inf ? 100 : (pre + ui_rt) / tmax;
+  ys = py; xx = px + pw * min(1, t0);
+  gfx_set(0.45, 0.76, 1.00, 1.0);
+  ui_fill(px, py + ph, max(0, pw * min(1, t0)), 1.5);                         // silence during the pre-delay
+  ui_inf ? ( ui_fill(xx, py, pw * (1 - min(1, t0)), 1.5); ) : (
+    k = 0;
+    loop(64,
+      t0 = pre / tmax + (t1 - pre / tmax) * k / 64; ys = py + ph * ((t0 - pre / tmax) / (t1 - pre / tmax));
+      ys <= py + ph ? ( gfx_set(0.20, 0.50, 0.85, 0.35); ui_fill(px + pw * t0, ys, pw * (t1 - pre / tmax) / 64 + 0.5, py + ph - ys); gfx_set(0.45, 0.76, 1.00, 1); ui_fill(px + pw * t0, ys, pw * (t1 - pre / tmax) / 64 + 0.5, 1.5); );
+      k += 1;
+    );
+  );
+  gfx_setfont(2); ui_col(150, 163, 178);
+  ui_inf ? sprintf(#ui_t, "TAIL ESTIMATE: infinite (%s)", UV[23] >= 0.5 ? "hold" : "freeze") :
+           sprintf(#ui_t, "TAIL ESTIMATE: RT60 %.1f s", ui_rt);
+  ui_text(#ui_t, x + 6, y + 2, w - 66, 11, 0);
+  UV[15] > 0 ? ( ui_col(255, 166, 48); ui_text("+ shimmer", x + w - 60, y + 2, 56, 11, 2); );
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && ui_act === 0 && !ui_ignore;
+  hov ? ( ui_hot = 0; ui_hotx = 2; );
+);
+function ui_sec(x, y, w, s) ( gfx_setfont(2); ui_col(255, 166, 48); ui_text(s, x, y, w, 11, 0); ui_col(48, 60, 76); ui_fill(x, y + 11, w, 1); );
+// one control: label above, cell below
+function ui_ctl(id, x, y, w, bar) ( gfx_setfont(2); ui_col(125, 137, 150); ui_nm(id, #ui_t); ui_text(#ui_t, x, y, w, 11, 4); gfx_setfont(1); ui_cell(id, x, y + 11, w, 22, bar); );
+
+// ---- the panel
+function ui_frame() local(gap, cw, k, cx, fy, ncl, i, y, rw)
+(
+  gfx_getchar();                                // flush keys; makes mouse_cap carry Shift / Ctrl without a click
+  ui_now = time_precise();
+  ui_sc = max(0.5, min(gfx_w / 640, gfx_h / 400));
+  ui_lw = gfx_w / ui_sc; ui_lh = gfx_h / ui_sc;
+  ui_mx = mouse_x / ui_sc; ui_my = mouse_y / ui_sc;
+  ui_l = (mouse_cap & 1) !== 0; ui_r = (mouse_cap & 2) !== 0;
+  ui_shift = (mouse_cap & 8) !== 0; ui_ctrl = (mouse_cap & 4) !== 0;
+  ui_fine = (ui_shift || ui_ctrl) ? 1 : 0;
+  (!ui_l && !ui_r) ? ( ui_ignore = 0 );
+  ui_lpress = ui_l && !ui_pl && !ui_ignore;
+  ui_rpress = ui_r && !ui_pr && !ui_ignore;
+  ui_hot = 0; ui_hotx = 0; ui_dim = 0;
+  ui_read();
+
+  gfx_clear = 22 + 28 * 256 + 36 * 65536;
+  ncl = ui_px(12);
+  ncl !== ui_fs_last ? (
+    gfx_setfont(1, "Arial", ncl);
+    gfx_setfont(2, "Arial", ui_px(10.5));
+    gfx_setfont(3, "Arial", ui_px(14), 'b');
+    ui_fs_last = ncl;
+  );
+  fy = ui_lh - 22;
+
+  // title bar
+  ui_col(30, 38, 50); ui_fill(0, 0, ui_lw, 24);
+  ui_col(255, 166, 48); ui_fill(0, 24, ui_lw, 1);
+  gfx_setfont(3); ui_col(236, 240, 244); ui_text("SunVox Reverb+ (port-based)", 10, 0, 320, 24, 4);
+  gfx_setfont(2); ui_col(125, 137, 150);
+  ui_lbl(1, floor(UV[7] + 0.5), #ui_t);
+  sprintf(#ui_s, "SunVox Reverb + extensions (not in SunVox) | %s, %d Hz", #ui_t, floor(srate + 0.5));
+  ui_text(#ui_s, ui_lw - 400, 0, 390, 24, 6);
+
+  // displays
+  rw = (ui_lw - 20 - 8);
+  ui_meter(10, 30, rw * 0.62, 84);
+  ui_decay(10 + rw * 0.62 + 8, 30, rw * 0.38, 84);
+
+  gap = 6; cw = (ui_lw - 20 - 5 * gap) / 6;
+  // REVERB CORE
+  ui_sec(10, 120, ui_lw - 20, "REVERB CORE (SunVox)");
+  ui_ctl(1, 10, 132, cw, 1); ui_ctl(2, 10 + (cw + gap), 132, cw, 1); ui_ctl(3, 10 + 2 * (cw + gap), 132, cw, 1);
+  ui_ctl(4, 10 + 3 * (cw + gap), 132, cw, 1); ui_ctl(5, 10 + 4 * (cw + gap), 132, cw, 1); ui_ctl(9, 10 + 5 * (cw + gap), 132, cw, 1);
+  ui_ctl(10, 10, 168, cw, 0); ui_ctl(7, 10 + (cw + gap), 168, cw, 0); ui_ctl(8, 10 + 2 * (cw + gap), 168, cw, 0);
+  ui_ctl(6, 10 + 3 * (cw + gap), 168, cw, 0); ui_ctl(11, 10 + 4 * (cw + gap), 168, cw, 0);
+  // PRE-DELAY / MOD, TONE
+  ui_sec(10, 205, 3 * cw + 2 * gap, "PRE-DELAY / MOD");
+  ui_sec(10 + 3 * (cw + gap), 205, 3 * cw + 2 * gap, "TONE (IN THE LOOP)");
+  ui_ctl(12, 10, 217, cw, 1);
+  UV[14] <= 0 ? ui_dim = 1; ui_ctl(13, 10 + (cw + gap), 217, cw, 1); ui_dim = 0;
+  ui_ctl(14, 10 + 2 * (cw + gap), 217, cw, 1);
+  ui_ctl(20, 10 + 3 * (cw + gap), 217, cw, 1);
+  UV[20] <= 0 ? ui_dim = 1; ui_ctl(21, 10 + 4 * (cw + gap), 217, cw, 1); ui_dim = 0;
+  ui_ctl(22, 10 + 5 * (cw + gap), 217, cw, 1);
+  // SHIMMER
+  ui_sec(10, 254, ui_lw - 20, "SHIMMER (not in SunVox)");
+  gfx_setfont(2); ui_col(125, 137, 150); ui_text("wet tap > low cut > pitch shifter > tone > limiter > back into the reverb input", 10, 254, ui_lw - 20, 11, 2);
+  ui_ctl(15, 10, 266, cw, 1);
+  ui_dim = UV[15] <= 0;
+  k = 1; loop(4, ui_ctl(15 + k, 10 + k * (cw + gap), 266, cw, k !== 1); k += 1; );
+  ui_ctl(26, 10 + 5 * (cw + gap), 266, cw, 1);
+  ui_dim = 0;
+  gfx_setfont(2); ui_col(125, 137, 150);
+  // FREEZE / DUCK
+  ui_sec(10, 303, ui_lw - 20, "HOLD / DUCK (not in SunVox)");
+  ui_ctl(23, 10, 315, cw, 0);
+  ui_ctl(24, 10 + (cw + gap), 315, cw, 1);
+  ui_dim = UV[24] <= 0; ui_ctl(25, 10 + 2 * (cw + gap), 315, cw, 1); ui_dim = 0;
+  gfx_setfont(2); ui_col(125, 137, 150);
+  ui_text("Hold: input and shimmer muted, the tail sustains.", 10 + 3 * (cw + gap), 315, 3 * cw + 2 * gap, 12, 0);
+  ui_text("Duck: the wet signal backs off while the dry input plays.", 10 + 3 * (cw + gap), 331, 3 * cw + 2 * gap, 12, 0);
+
+  // status line
+  ui_col(30, 38, 50); ui_fill(0, fy, ui_lw, 22);
+  gfx_setfont(2);
+  ui_hot ? ui_desc(ui_hot, #ui_s) :
+  ui_hotx === 1 ? strcpy(#ui_s, "Wet level: peak of the reverb output per 50 ms (blue) over the last 10 seconds, the input (grey) and the ducking (orange, top)") :
+  ui_hotx === 2 ? strcpy(#ui_s, "Tail estimate: 60 dB decay time from Feedback and Room size for the low frequencies (before Damp); shimmer and hold make the real tail longer") :
+  strcpy(#ui_s, "");
+  (ui_hot !== 0 || ui_hotx !== 0) ? (
+    ui_col(190, 200, 210); ui_text(#ui_s, 10, fy, ui_lw - 20, 22, 4);
+  ) : (
+    ui_col(190, 200, 210); ui_text("Hover a control for help", 10, fy, ui_lw * 0.3, 22, 4);
+    ui_col(125, 137, 150);
+    ui_text("drag / wheel | Shift or Ctrl: fine | double-click: default | right-click: menu", ui_lw * 0.3, fy, ui_lw * 0.7 - 10, 22, 6);
+  );
+
+  // end of gestures
+  ui_act !== 0 && !ui_l ? ( ui_act = 0; ui_edit_end(); );
+  (ui_act === 0 && ui_hold > 0 && ui_now >= ui_hold) ? ui_edit_end();
+  ui_pl = ui_l; ui_pr = ui_r;
+  mouse_wheel = 0;
+);

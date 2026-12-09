@@ -4,7 +4,7 @@
 
 This is the earlier FMX port, five operators, matching SunVox's FMX (`psynths_fm2.cpp`). The plugin in `SunVox/SunVox_FMX.jsfx` replaced it as the maintained build and added a sixth operator, the algorithm picker and De-click. See [FMX](FMX.md).
 
-The browser name was changed to **SunVox FMX 5-op classic (port)** so the two can be installed together. Nothing else in the file was changed. The title drawn in the panel still says "SunVox FMX (port)".
+The browser name is **SunVox FMX 5-op classic (port)** so the two can be installed together. The panel title is the same string. The Custom wave button is shifted right so that title fits on the bar. No DSP was changed.
 
 Copy the file into the same Effects folder as the other plugins, next to `sunvox_lib/`. It does not load from the `variants/` directory, because the imports are relative.
 

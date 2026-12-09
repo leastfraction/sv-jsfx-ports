@@ -1,0 +1,945 @@
+desc:SunVox Reverb+ (port-based)
+tags:reverb shimmer sunvox
+//author: JSFX for J. D., extends the SunVox Reverb port (jsfx-release/SunVox_Reverb.jsfx)
+//
+// Reverb+ = the SunVox "Reverb" module (psynths_reverb.cpp + psynths_dc_blocker.cpp, SunVox library (c) 2007-2025
+// Alexander Zolotov, WarmPlace.ru, MIT licence - see the notice at the end of this file) PLUS extensions that are NOT
+// in SunVox: pre-delay, Strymon-style shimmer (pitch shifter inside the feedback loop), modulated delay lengths, low and
+// high damping inside the loop, hold (infinite freeze) and ducking. Sliders 1-11 are the original SunVox controls
+// (same names, ranges, defaults, same precision modes); sliders 12-25 are the extensions.
+//
+// With every extension at its neutral value (pre-delay 0, mod depth 0, shimmer 0, low/high damp 0, hold off, duck 0)
+// the original code path runs untouched and the output is BIT-IDENTICAL to SunVox_Reverb.jsfx in all three precision modes.
+// While any extension is active the reverb core runs in plain doubles (the Precision slider then only selects the
+// DC-blocker order); the plugin returns to the exact path as soon as all extension values have settled back to neutral.
+//
+// Signal chain (extensions): input -> DC blocker -> mono sum -> [pre-delay] -> [x (1-hold)] -> + shimmer feedback
+//   -> 16 combs (modulated, fractional reads; SunVox damping; low/high damping; hold = feedback 1) -> 8 all-passes
+//   -> wet tap -> [shimmer: low cut -> dual-head crossfaded pitch shifter(s) -> 2-pole low-pass -> soft limiter]
+//   -> back into the comb input.   Output = wet x [ducking] (safety soft clip at +12 dBFS) + dry, then stereo width.
+// The GUI (@gfx 640 400, resizable, HiDPI) edits the hidden sliders; the display shows the live wet level and an estimate of the tail.
+
+slider1:sv_dry=256<0,256,1>-Dry
+slider2:sv_wet=40<0,256,1>-Wet
+slider3:sv_fb=256<0,256,1>-Feedback
+slider4:sv_damp=128<0,256,1>-Damp
+slider5:sv_width=256<0,256,1>-Stereo width
+slider6:sv_freeze=0<0,1,1{off,on}>-Freeze
+slider7:sv_mode=0<0,3,1{HQ,HQmono,LQ,LQmono}>-Mode
+slider8:sv_allpass=1<0,2,1{off,on,on (improved)}>-All-pass filter
+slider9:sv_room=16<0,128,1>-Room size
+slider10:sv_seed=0<0,32768,1>-Random seed
+slider11:sv_prec=2<0,2,1{bit-exact: source order (strict IEEE build),fast (double),bit-exact: official SunVox x86_64 build (-ffast-math order)}>-Precision
+slider12:sv_pre=0<0,500,1>-Pre-delay
+slider13:sv_mrate=10<1,100,1>-Mod rate
+slider14:sv_mdep=0<0,100,1>-Mod depth
+slider15:sv_sha=0<0,100,1>-Shimmer amount
+slider16:sv_shi=0<0,6,1{+12 (octave),+7 (fifth),+12 & +7,+5 (fourth),-12 (octave down),+24 (2 octaves),-12 & +12}>-Shimmer interval
+slider17:sv_sht=65<0,100,1>-Shimmer tone
+slider18:sv_shlo=120<20,500,1>-Shimmer low cut
+slider19:sv_shw=80<30,150,1>-Shimmer window
+slider20:sv_lod=0<0,100,1>-Low damp
+slider21:sv_lof=200<40,800,1>-Low damp freq
+slider22:sv_hid=0<0,100,1>-High damp
+slider23:sv_hold=0<0,1,1{off,on}>-Hold
+slider24:sv_duck=0<0,100,1>-Duck amount
+slider25:sv_dr=400<50,2000,1>-Duck release
+
+in_pin:left input
+in_pin:right input
+out_pin:left output
+out_pin:right output
+
+import sunvox_lib/sv_common.jsfx-inc
+
+@init
+sr_i = floor(srate + 0.5);
+C_SIZE = 0; C_PTR = 16; C_FS = 32;      // 16 combs: size, read/write pointer, filterstore
+A_SIZE = 48; A_PTR = 56;                // 8 all-passes
+BUF0 = 64;
+rv_delta = sr_i != 44100 ? floor(sr_i * 2048 / 44100) : 2048;
+// worst case length (room 128, seed > 0: 1617/2 + 1616 + 23 spread) at this rate, + guard
+stride = floor(floor(2447 * 128 * rv_delta / 2048) / 16) + 8;
+RV_END = BUF0 + 24 * stride;
+// ---- extension memory (after the SunVox delay regions)
+XST = RV_END;
+LOST = XST; HIST = XST + 16;            // per-comb low / high damping filter state
+PSIN = XST + 32; PCOS = XST + 48;       // per-comb LFO phase offset (sin / cos)
+SHS = XST + 64;                         // shifter state: voice * 4 + (write index, delay phase)
+UI = XST + 80;
+UV = UI; UMIN = UI + 32; UMAX = UI + 64; UDEF = UI + 96; UST = UI + 128; UT = UI + 160; UL = UI + 192; UF = UI + 224;
+UX = UI + 256;
+UH_N = 200;
+UHW = UX; UHIN = UX + 8; UHWET = UX + 8 + UH_N; UHDK = UX + 8 + 2 * UH_N;   // meter history (written by the audio code)
+UCACHE = UX + 8 + 3 * UH_N;
+PDBUF = UX + 1024;                      // pre-delay ring (500 ms)
+pd_len = floor(0.5 * sr_i) + 8;
+SHBUF = PDBUF + pd_len;                 // two shifter rings (200 ms each)
+sh_len = floor(0.2 * sr_i) + 8;
+sv_memtop = SHBUF + 2 * sh_len;
+freembuf(sv_memtop);
+memset(0, 0, sv_memtop);
+i = 0; loop(16, C_PTR[i] = 0; C_FS[i] = 0; i += 1; );
+i = 0; loop(8, A_PTR[i] = 0; i += 1; );
+i = 0; loop(16,
+  PSIN[i] = sin(2 * $pi * ((i * 0.6180339887) - floor(i * 0.6180339887)));
+  PCOS[i] = cos(2 * $pi * ((i * 0.6180339887) - floor(i * 0.6180339887)));
+  i += 1; );
+// dc_filter_init(): pole = 1 - (2*pi*5)/srate (computed in double, stored as float)
+dc_pole = sv_f32(1 - sv_f32(2 * $pi * 5 / sr_i));
+dc_x0 = 0; dc_y0 = 0; dc_x1 = 0; dc_y1 = 0;
+reinit = 1;
+// extension state
+pd_cur = 0; md_s = 0; sh_s = 0; lod_s = 0; hid_s = 0; hold_g = 0; duck_s = 0;
+pd_t = 0; md_t = 0; sh_t = 0; lod_t = 0; hid_t = 0; hold_t = 0; duck_t = 0;
+hid_pc = -1; lfo_sin = 0; lfo_cos = 1; fx_on = 0; fx_was = 0; pdw = 0; lfo_t = 0; sh_fb = 0; sh_hp = 0; sh_l1 = 0; sh_l2 = 0; duck_env = 0;
+k_pd = 1 - exp(-1 / (0.1 * sr_i)); k_sl = 1 - exp(-1 / (0.05 * sr_i)); k_hold = 1 - exp(-1 / (0.02 * sr_i));
+duck_att = 1 - exp(-1 / (0.005 * sr_i));
+SH_IN = 3;
+SH_G = 0.76;                       // shimmer loop calibration: amount 100% = loop gain ~1 at default settings
+mtr_len = floor(sr_i * 0.05); mtr_n = 0; mtr_pk = 0; mtr_in = 0; mtr_w = 0; mtr_dk = 1;
+UMIN[1]=0;UMAX[1]=256;UDEF[1]=256;UST[1]=4;UL[1]=0;UF[1]=0;
+UMIN[2]=0;UMAX[2]=256;UDEF[2]=40;UST[2]=4;UL[2]=0;UF[2]=0;
+UMIN[3]=0;UMAX[3]=256;UDEF[3]=256;UST[3]=4;UL[3]=0;UF[3]=0;
+UMIN[4]=0;UMAX[4]=256;UDEF[4]=128;UST[4]=4;UL[4]=0;UF[4]=0;
+UMIN[5]=0;UMAX[5]=256;UDEF[5]=256;UST[5]=4;UL[5]=0;UF[5]=0;
+UMIN[6]=0;UMAX[6]=1;UDEF[6]=0;UST[6]=1;UL[6]=4;UF[6]=0;
+UMIN[7]=0;UMAX[7]=3;UDEF[7]=0;UST[7]=1;UL[7]=1;UF[7]=0;
+UMIN[8]=0;UMAX[8]=2;UDEF[8]=1;UST[8]=1;UL[8]=2;UF[8]=0;
+UMIN[9]=0;UMAX[9]=128;UDEF[9]=16;UST[9]=1;UL[9]=0;UF[9]=0;
+UMIN[10]=0;UMAX[10]=32768;UDEF[10]=0;UST[10]=64;UL[10]=0;UF[10]=0;
+UMIN[11]=0;UMAX[11]=2;UDEF[11]=2;UST[11]=1;UL[11]=3;UF[11]=0;
+UMIN[12]=0;UMAX[12]=500;UDEF[12]=0;UST[12]=5;UL[12]=0;UF[12]=1;
+UMIN[13]=1;UMAX[13]=100;UDEF[13]=10;UST[13]=1;UL[13]=0;UF[13]=3;
+UMIN[14]=0;UMAX[14]=100;UDEF[14]=0;UST[14]=2;UL[14]=0;UF[14]=2;
+UMIN[15]=0;UMAX[15]=100;UDEF[15]=0;UST[15]=2;UL[15]=0;UF[15]=2;
+UMIN[16]=0;UMAX[16]=6;UDEF[16]=0;UST[16]=1;UL[16]=5;UF[16]=0;
+UMIN[17]=0;UMAX[17]=100;UDEF[17]=65;UST[17]=2;UL[17]=0;UF[17]=2;
+UMIN[18]=20;UMAX[18]=500;UDEF[18]=120;UST[18]=5;UL[18]=0;UF[18]=4;
+UMIN[19]=30;UMAX[19]=150;UDEF[19]=80;UST[19]=2;UL[19]=0;UF[19]=1;
+UMIN[20]=0;UMAX[20]=100;UDEF[20]=0;UST[20]=2;UL[20]=0;UF[20]=2;
+UMIN[21]=40;UMAX[21]=800;UDEF[21]=200;UST[21]=10;UL[21]=0;UF[21]=4;
+UMIN[22]=0;UMAX[22]=100;UDEF[22]=0;UST[22]=2;UL[22]=0;UF[22]=2;
+UMIN[23]=0;UMAX[23]=1;UDEF[23]=0;UST[23]=1;UL[23]=4;UF[23]=0;
+UMIN[24]=0;UMAX[24]=100;UDEF[24]=0;UST[24]=2;UL[24]=0;UF[24]=2;
+UMIN[25]=50;UMAX[25]=2000;UDEF[25]=400;UST[25]=20;UL[25]=0;UF[25]=1;
+ui_sc = 1; ui_lastid = 0; ui_act = 0; ui_drag = 0; ui_hold = 0; ui_touch_n = 0; ui_commit = 0;
+gfx_ext_retina = 1;
+
+function rv_recalc() local(scale, seed, i, b, sz, base)
+(
+  scale = max(1, ctl_room);
+  seed = ctl_seed;
+  i = 0;
+  loop(16,
+    b = i % 8;
+    base = b == 0 ? 1116 : b == 1 ? 1188 : b == 2 ? 1277 : b == 3 ? 1356 : b == 4 ? 1422 : b == 5 ? 1491 : b == 6 ? 1557 : 1617;
+    ctl_seed > 0 ? ( seed = sv_lcg(seed, 12345); base = floor(base / 2) + ((floor(seed / 65536) & 32767) % base); );
+    sz = i < 8 ? base * scale : (base + 23) * scale;
+    C_SIZE[i] = floor(floor(sz * rv_delta / 2048) / 16);
+    i += 1;
+  );
+  i = 0;
+  loop(8,
+    b = i % 4;
+    base = b == 0 ? 556 : b == 1 ? 441 : b == 2 ? 341 : 225;
+    ctl_seed > 0 ? ( seed = sv_lcg(seed, 12345); base = floor(base / 2) + ((floor(seed / 65536) & 32767) % base); );
+    sz = i < 4 ? base * scale : (base + 23) * scale;
+    A_SIZE[i] = floor(floor(sz * rv_delta / 2048) / 16);
+    i += 1;
+  );
+);
+
+function rv_params() local(fb, dmp, lpf, rc, dt, alpha)
+(
+  ctl_freeze ? ( fb = 256; dmp = 256; ) : (
+    fb = floor(ctl_fb * 71 / 256) + 179;
+    lpf = (256 - ctl_damp) * 128 + 128;
+    rc = sv_f32(1 / (2 * $pi * lpf));       // 1.0F / ((2 * M_PI) * f): double maths, stored as float
+    dt = sv_f32(1 / sr_i);
+    alpha = sv_f32(dt / sv_f32(rc + dt));
+    dmp = sv_f2i(sv_f32(alpha * 256));
+  );
+  c_fb = fb / 256; c_d1 = dmp / 256; c_d2 = 1 - c_d1;
+);
+
+// ---- ORIGINAL SunVox bank (unchanged from SunVox_Reverb.jsfx)
+// one channel's comb bank + all-passes; first = first comb index (0 = left, 8 = right)
+function rv_bank(first, input) local(o, a, p, b, fo, fs, ab, bw)
+(
+  o = 0; a = first;
+  loop(ncomb,
+    p = C_PTR[a]; b = BUF0 + a * stride;
+    fo = b[p];
+    fs = sv_f32(sv_f32(fo * c_d1) + sv_f32(C_FS[a] * c_d2));
+    C_FS[a] = fs;
+    b[p] = sv_f32(input + sv_f32(fs * c_fb));
+    o = sv_f32(o + fo);
+    p += 1; p >= C_SIZE[a] ? ( p = 0; );
+    C_PTR[a] = p;
+    a += fadd;
+  );
+  ctl_allpass ? (
+    a = first / 2;
+    loop(nap,
+      p = A_PTR[a]; b = BUF0 + (16 + a) * stride;
+      ab = b[p];
+      ctl_allpass == 1 ? (
+        b[p] = sv_f32(o + sv_ftz(ab * 0.5));
+        o = sv_f32(-o + ab);
+      ) : (
+        bw = sv_f32(o + sv_ftz(ab * 0.5));
+        b[p] = bw;
+        o = sv_f32(sv_ftz(-bw * 0.5) + ab);
+      );
+      p += 1; p >= A_SIZE[a] ? ( p = 0; );
+      A_PTR[a] = p;
+      a += fadd;
+    );
+  );
+  sv_f32(sv_ftz(o / 16) * wet);
+);
+
+// ---- EXTENDED bank (plain doubles). Returns the unscaled wet sum (o / 16); the caller applies wet / ducking.
+function rvx_bank(first, input) local(o, a, p, b, fo, fs, sz, m, mi, mf, q, q2, ab, bw, s, lp)
+(
+  o = 0; a = first;
+  loop(ncomb,
+    p = C_PTR[a]; b = BUF0 + a * stride; sz = C_SIZE[a];
+    fo = b[p];
+    md_s > 0 ? (
+      // modulated delay: read m samples ahead of the oldest slot (delay = size - m), linear interpolation
+      m = md_amp * (1 + (lfo_sin * PCOS[a] + lfo_cos * PSIN[a]));
+      m < 0 ? m = 0;
+      m > sz * 0.5 ? m = sz * 0.5;
+      mi = floor(m); mf = m - mi;
+      q = p + mi; q >= sz ? q -= sz;
+      q2 = q + 1; q2 >= sz ? q2 = 0;
+      fo = b[q] + (b[q2] - b[q]) * mf;
+    );
+    fs = fo * cx_d1 + C_FS[a] * cx_d2;
+    C_FS[a] = fs;
+    s = fs;
+    lod_e > 0 ? ( lp = LOST[a]; lp += lo_a * (s - lp); LOST[a] = lp; s -= lod_e * lp; );
+    hid_s > 0 ? ( lp = HIST[a]; lp += hi_a * (s - lp); HIST[a] = lp; s += hix * (lp - s); );
+    b[p] = input + s * cx_fb;
+    o += fo;
+    p += 1; p >= sz ? ( p = 0; );
+    C_PTR[a] = p;
+    a += fadd;
+  );
+  ctl_allpass ? (
+    a = first / 2;
+    loop(nap,
+      p = A_PTR[a]; b = BUF0 + (16 + a) * stride;
+      ab = b[p];
+      ctl_allpass == 1 ? (
+        b[p] = o + ab * 0.5;
+        o = -o + ab;
+      ) : (
+        bw = o + ab * 0.5;
+        b[p] = bw;
+        o = -bw * 0.5 + ab;
+      );
+      p += 1; p >= A_SIZE[a] ? ( p = 0; );
+      A_PTR[a] = p;
+      a += fadd;
+    );
+  );
+  o / 16;
+);
+
+function sv_slew(x, t, k) ( x += (t - x) * k; abs(t - x) < 0.00001 ? t : x; );
+// soft limiter: linear up to t, then a smooth knee that saturates at l
+function sv_sclip(x, t, l) local(a, u, y)
+(
+  a = abs(x);
+  a <= t ? x : ( u = (a - t) / (l - t); y = t + (l - t) * u / (1 + u); x < 0 ? -y : y; );
+);
+// dual-head crossfaded pitch shifter (voice v): two read heads half a window apart, sine-window crossfade (the powers sum to 1);
+// ratio > 1 moves the read position faster than the write position (shift up), < 1 slower (down).
+function sh_run(v, x, ratio, Wn) local(buf, wp, d, d2, g1, g2, y, pos, i0, i1, fr)
+(
+  buf = SHBUF + v * sh_len; wp = SHS[v * 4]; d = SHS[v * 4 + 1];
+  d >= Wn ? d -= floor(d / Wn) * Wn;
+  buf[wp] = x;
+  d2 = d + Wn * 0.5; d2 >= Wn ? d2 -= Wn;
+  g1 = sin($pi * d / Wn); g2 = abs(cos($pi * d / Wn));   // sine windows: g1^2 + g2^2 = 1 (power-complementary, constant level for diffuse input)
+  pos = wp - d; pos < 0 ? pos += sh_len; i0 = floor(pos); fr = pos - i0; i1 = i0 + 1; i1 >= sh_len ? i1 = 0;
+  y = g1 * (buf[i0] + (buf[i1] - buf[i0]) * fr);
+  pos = wp - d2; pos < 0 ? pos += sh_len; i0 = floor(pos); fr = pos - i0; i1 = i0 + 1; i1 >= sh_len ? i1 = 0;
+  y += g2 * (buf[i0] + (buf[i1] - buf[i0]) * fr);
+  d -= ratio - 1;
+  d < 0 ? d += Wn : d >= Wn ? d -= Wn;
+  wp += 1; wp >= sh_len ? wp = 0;
+  SHS[v * 4] = wp; SHS[v * 4 + 1] = d;
+  y;
+);
+
+function rvp_apply()
+(
+sv_exact = sv_prec < 0.5 || sv_prec >= 1.5;
+ffm = sv_prec >= 1.5;
+ctl_dry = floor(sv_dry + 0.5);
+ctl_wet = floor(sv_wet + 0.5);
+ctl_fb = floor(sv_fb + 0.5);
+ctl_damp = floor(sv_damp + 0.5);
+ctl_width = floor(sv_width + 0.5);
+ctl_freeze = sv_freeze >= 0.5;
+ctl_mode = max(0, min(3, floor(sv_mode + 0.5)));
+ctl_allpass = max(0, min(2, floor(sv_allpass + 0.5)));
+ctl_room = floor(sv_room + 0.5);
+ctl_seed = floor(sv_seed + 0.5);
+// extensions
+ctl_pre = max(0, min(500, floor(sv_pre + 0.5)));
+ctl_mrate = max(1, min(100, floor(sv_mrate + 0.5)));
+ctl_mdep = max(0, min(100, floor(sv_mdep + 0.5)));
+ctl_sha = max(0, min(100, floor(sv_sha + 0.5)));
+ctl_shi = max(0, min(6, floor(sv_shi + 0.5)));
+ctl_sht = max(0, min(100, floor(sv_sht + 0.5)));
+ctl_shlo = max(20, min(500, floor(sv_shlo + 0.5)));
+ctl_shw = max(30, min(150, floor(sv_shw + 0.5)));
+ctl_lod = max(0, min(100, floor(sv_lod + 0.5)));
+ctl_lof = max(40, min(800, floor(sv_lof + 0.5)));
+ctl_hid = max(0, min(100, floor(sv_hid + 0.5)));
+ctl_hold = sv_hold >= 0.5;
+ctl_duck = max(0, min(100, floor(sv_duck + 0.5)));
+ctl_dr = max(50, min(2000, floor(sv_dr + 0.5)));
+reinit = 1;                                 // PS_CMD_SET_GLOBAL_CONTROLLER: filters_reinit_request
+);
+
+
+function ui_nm(id, s) (
+  id === 1 ? strcpy(s, "Dry") :
+  id === 2 ? strcpy(s, "Wet") :
+  id === 3 ? strcpy(s, "Feedback") :
+  id === 4 ? strcpy(s, "Damp") :
+  id === 5 ? strcpy(s, "Stereo width") :
+  id === 6 ? strcpy(s, "Freeze") :
+  id === 7 ? strcpy(s, "Mode") :
+  id === 8 ? strcpy(s, "All-pass filter") :
+  id === 9 ? strcpy(s, "Room size") :
+  id === 10 ? strcpy(s, "Random seed") :
+  id === 11 ? strcpy(s, "Precision") :
+  id === 12 ? strcpy(s, "Pre-delay") :
+  id === 13 ? strcpy(s, "Mod rate") :
+  id === 14 ? strcpy(s, "Mod depth") :
+  id === 15 ? strcpy(s, "Shimmer amount") :
+  id === 16 ? strcpy(s, "Shimmer interval") :
+  id === 17 ? strcpy(s, "Shimmer tone") :
+  id === 18 ? strcpy(s, "Shimmer low cut") :
+  id === 19 ? strcpy(s, "Shimmer window") :
+  id === 20 ? strcpy(s, "Low damp") :
+  id === 21 ? strcpy(s, "Low damp freq") :
+  id === 22 ? strcpy(s, "High damp") :
+  id === 23 ? strcpy(s, "Hold") :
+  id === 24 ? strcpy(s, "Duck amount") :
+  id === 25 ? strcpy(s, "Duck release") :
+  strcpy(s, "");
+);
+function ui_read() ( UV[1] = sv_dry; UV[2] = sv_wet; UV[3] = sv_fb; UV[4] = sv_damp; UV[5] = sv_width; UV[6] = sv_freeze; UV[7] = sv_mode; UV[8] = sv_allpass; UV[9] = sv_room; UV[10] = sv_seed; UV[11] = sv_prec; UV[12] = sv_pre; UV[13] = sv_mrate; UV[14] = sv_mdep; UV[15] = sv_sha; UV[16] = sv_shi; UV[17] = sv_sht; UV[18] = sv_shlo; UV[19] = sv_shw; UV[20] = sv_lod; UV[21] = sv_lof; UV[22] = sv_hid; UV[23] = sv_hold; UV[24] = sv_duck; UV[25] = sv_dr; );
+function ui_write(id, v) (
+  id === 1 ? ( sv_dry = v );
+  id === 2 ? ( sv_wet = v );
+  id === 3 ? ( sv_fb = v );
+  id === 4 ? ( sv_damp = v );
+  id === 5 ? ( sv_width = v );
+  id === 6 ? ( sv_freeze = v );
+  id === 7 ? ( sv_mode = v );
+  id === 8 ? ( sv_allpass = v );
+  id === 9 ? ( sv_room = v );
+  id === 10 ? ( sv_seed = v );
+  id === 11 ? ( sv_prec = v );
+  id === 12 ? ( sv_pre = v );
+  id === 13 ? ( sv_mrate = v );
+  id === 14 ? ( sv_mdep = v );
+  id === 15 ? ( sv_sha = v );
+  id === 16 ? ( sv_shi = v );
+  id === 17 ? ( sv_sht = v );
+  id === 18 ? ( sv_shlo = v );
+  id === 19 ? ( sv_shw = v );
+  id === 20 ? ( sv_lod = v );
+  id === 21 ? ( sv_lof = v );
+  id === 22 ? ( sv_hid = v );
+  id === 23 ? ( sv_hold = v );
+  id === 24 ? ( sv_duck = v );
+  id === 25 ? ( sv_dr = v );
+);
+function ui_notify(id, e) (   // slider_automate(var) = touch / change, (var, 1) = end touch
+  id === 1 ? ( e ? slider_automate(sv_dry, 1) : slider_automate(sv_dry) );
+  id === 2 ? ( e ? slider_automate(sv_wet, 1) : slider_automate(sv_wet) );
+  id === 3 ? ( e ? slider_automate(sv_fb, 1) : slider_automate(sv_fb) );
+  id === 4 ? ( e ? slider_automate(sv_damp, 1) : slider_automate(sv_damp) );
+  id === 5 ? ( e ? slider_automate(sv_width, 1) : slider_automate(sv_width) );
+  id === 6 ? ( e ? slider_automate(sv_freeze, 1) : slider_automate(sv_freeze) );
+  id === 7 ? ( e ? slider_automate(sv_mode, 1) : slider_automate(sv_mode) );
+  id === 8 ? ( e ? slider_automate(sv_allpass, 1) : slider_automate(sv_allpass) );
+  id === 9 ? ( e ? slider_automate(sv_room, 1) : slider_automate(sv_room) );
+  id === 10 ? ( e ? slider_automate(sv_seed, 1) : slider_automate(sv_seed) );
+  id === 11 ? ( e ? slider_automate(sv_prec, 1) : slider_automate(sv_prec) );
+  id === 12 ? ( e ? slider_automate(sv_pre, 1) : slider_automate(sv_pre) );
+  id === 13 ? ( e ? slider_automate(sv_mrate, 1) : slider_automate(sv_mrate) );
+  id === 14 ? ( e ? slider_automate(sv_mdep, 1) : slider_automate(sv_mdep) );
+  id === 15 ? ( e ? slider_automate(sv_sha, 1) : slider_automate(sv_sha) );
+  id === 16 ? ( e ? slider_automate(sv_shi, 1) : slider_automate(sv_shi) );
+  id === 17 ? ( e ? slider_automate(sv_sht, 1) : slider_automate(sv_sht) );
+  id === 18 ? ( e ? slider_automate(sv_shlo, 1) : slider_automate(sv_shlo) );
+  id === 19 ? ( e ? slider_automate(sv_shw, 1) : slider_automate(sv_shw) );
+  id === 20 ? ( e ? slider_automate(sv_lod, 1) : slider_automate(sv_lod) );
+  id === 21 ? ( e ? slider_automate(sv_lof, 1) : slider_automate(sv_lof) );
+  id === 22 ? ( e ? slider_automate(sv_hid, 1) : slider_automate(sv_hid) );
+  id === 23 ? ( e ? slider_automate(sv_hold, 1) : slider_automate(sv_hold) );
+  id === 24 ? ( e ? slider_automate(sv_duck, 1) : slider_automate(sv_duck) );
+  id === 25 ? ( e ? slider_automate(sv_dr, 1) : slider_automate(sv_dr) );
+);
+function ui_chg(id) ( id === 1 ? sliderchange(sv_dry); id === 2 ? sliderchange(sv_wet); id === 3 ? sliderchange(sv_fb); id === 4 ? sliderchange(sv_damp); id === 5 ? sliderchange(sv_width); id === 6 ? sliderchange(sv_freeze); id === 7 ? sliderchange(sv_mode); id === 8 ? sliderchange(sv_allpass); id === 9 ? sliderchange(sv_room); id === 10 ? sliderchange(sv_seed); id === 11 ? sliderchange(sv_prec); id === 12 ? sliderchange(sv_pre); id === 13 ? sliderchange(sv_mrate); id === 14 ? sliderchange(sv_mdep); id === 15 ? sliderchange(sv_sha); id === 16 ? sliderchange(sv_shi); id === 17 ? sliderchange(sv_sht); id === 18 ? sliderchange(sv_shlo); id === 19 ? sliderchange(sv_shw); id === 20 ? sliderchange(sv_lod); id === 21 ? sliderchange(sv_lof); id === 22 ? sliderchange(sv_hid); id === 23 ? sliderchange(sv_hold); id === 24 ? sliderchange(sv_duck); id === 25 ? sliderchange(sv_dr); );
+function ui_desc(id, s) (
+  id === 1 ? strcpy(s, "Dry: level of the unprocessed input (0-256, 256 = full)") :
+  id === 2 ? strcpy(s, "Wet: level of the reverb (0-256, default 40). Mode / all-pass change the internal gain as in SunVox") :
+  id === 3 ? strcpy(s, "Feedback: reverb decay, comb feedback (179 + 71 x fb / 256) / 256; 256 = very long tail") :
+  id === 4 ? strcpy(s, "Damp: one-pole low-pass inside the combs (SunVox); higher = darker, faster-dying highs") :
+  id === 5 ? strcpy(s, "Stereo width: 256 = full stereo, 0 = mono") :
+  id === 6 ? strcpy(s, "Freeze (SunVox): feedback 1 and no damping, but the input still feeds the reverb. See Hold for a true freeze") :
+  id === 7 ? strcpy(s, "Mode: HQ / HQ mono (left input only) / LQ (half the filters) / LQ mono") :
+  id === 8 ? strcpy(s, "All-pass filter: off / on / on (improved), as in SunVox") :
+  id === 9 ? strcpy(s, "Room size: scales every delay length (1-128, 16 = classic Freeverb)") :
+  id === 10 ? strcpy(s, "Random seed: 0 = classic Freeverb lengths, otherwise pseudo-random lengths") :
+  id === 11 ? strcpy(s, "Precision: bit-exact source order / fast (double) / bit-exact official SunVox build. Only matters while no extension is active") :
+  id === 12 ? strcpy(s, "Pre-delay: delays the signal going into the reverb (0-500 ms); the dry signal is not delayed") :
+  id === 13 ? strcpy(s, "Mod rate: speed of the delay-length modulation (0.05-5 Hz)") :
+  id === 14 ? strcpy(s, "Mod depth: modulates every comb delay (up to 10 ms, each comb out of phase) for a lush, moving tail; 0 = off") :
+  id === 15 ? strcpy(s, "Shimmer amount: how much pitch-shifted tail is fed back into the reverb (0-100%); each pass climbs by the interval") :
+  id === 16 ? strcpy(s, "Shimmer interval: +12 octave, +7 fifth, +12 & +7 (both), +5 fourth, -12 octave down, +24, -12 & +12") :
+  id === 17 ? strcpy(s, "Shimmer tone: low-pass of the shimmer path (0 = 800 Hz, 100 = 20 kHz); lower = softer, less fizz") :
+  id === 18 ? strcpy(s, "Shimmer low cut: high-pass in front of the shifter (20-500 Hz) keeps bass out of the climbing loop") :
+  id === 19 ? strcpy(s, "Shimmer window: shifter grain length (30-150 ms); longer = smoother, smearier; shorter = tighter, more flutter") :
+  id === 20 ? strcpy(s, "Low damp: in-loop low cut (0-100%); how fast the bass dies away relative to the mids") :
+  id === 21 ? strcpy(s, "Low damp frequency: crossover of the low damping (40-800 Hz)") :
+  id === 22 ? strcpy(s, "High damp: extra in-loop low-pass (0-100%, 20 kHz down to 3 kHz) on top of Damp; each trip around the loop gets darker") :
+  id === 23 ? strcpy(s, "Hold: infinite freeze. The input and shimmer are muted, feedback = 1, damping bypassed; the tail sustains forever") :
+  id === 24 ? strcpy(s, "Duck amount: lowers the wet signal while the dry input is playing (0-100%); the tail returns when you stop") :
+  id === 25 ? strcpy(s, "Duck release: how long the reverb takes to come back after the input stops (50-2000 ms)") :
+  strcpy(s, "");
+);
+function ui_lbl(set, v, s) (
+  set === 1 && v === 0 ? strcpy(s, "HQ");
+  set === 1 && v === 1 ? strcpy(s, "HQmono");
+  set === 1 && v === 2 ? strcpy(s, "LQ");
+  set === 1 && v === 3 ? strcpy(s, "LQmono");
+  set === 2 && v === 0 ? strcpy(s, "off");
+  set === 2 && v === 1 ? strcpy(s, "on");
+  set === 2 && v === 2 ? strcpy(s, "on (improved)");
+  set === 3 && v === 0 ? strcpy(s, "source");
+  set === 3 && v === 1 ? strcpy(s, "fast");
+  set === 3 && v === 2 ? strcpy(s, "official");
+  set === 4 && v === 0 ? strcpy(s, "off");
+  set === 4 && v === 1 ? strcpy(s, "on");
+  set === 5 && v === 0 ? strcpy(s, "+12 (octave)");
+  set === 5 && v === 1 ? strcpy(s, "+7 (fifth)");
+  set === 5 && v === 2 ? strcpy(s, "+12 & +7");
+  set === 5 && v === 3 ? strcpy(s, "+5 (fourth)");
+  set === 5 && v === 4 ? strcpy(s, "-12 (octave down)");
+  set === 5 && v === 5 ? strcpy(s, "+24 (2 octaves)");
+  set === 5 && v === 6 ? strcpy(s, "-12 & +12");
+  set === 6 && v === 0 ? strcpy(s, "+12");
+  set === 6 && v === 1 ? strcpy(s, "+7");
+  set === 6 && v === 2 ? strcpy(s, "+12 & +7");
+  set === 6 && v === 3 ? strcpy(s, "+5");
+  set === 6 && v === 4 ? strcpy(s, "-12");
+  set === 6 && v === 5 ? strcpy(s, "+24");
+  set === 6 && v === 6 ? strcpy(s, "-12 & +12");
+);
+
+// ======================================================================================================
+// Custom UI (@gfx) of Reverb+. All 25 sliders are hidden in REAPER's default panel; this panel edits them instead.
+// Slider access is by SLIDER NUMBER through the generated functions ui_read / ui_write / ui_notify / ui_chg / ui_lbl /
+// ui_desc / ui_nm and the metadata arrays (min, max, default, wheel step, label set, display format).
+// Editing protocol (as FMX / Vocal Filter / FFT): every change writes the slider, calls slider_automate() (automation /
+// touch recording) and asks @block to apply it (ui_commit: the sound follows the drag live); at the end of the gesture
+// (mouse release, or 0.4 s after the last wheel step) the touch ends, the host gets sliderchange() and one undo point.
+// Display: the level history (peak per 50 ms, written by the audio code) is only READ here; the decay estimate is computed from
+// the slider values. Layout (logical 640 x 400, scaled by ui_sc, nothing leaves the window): title bar, displays (wet level
+// history, decay estimate), five sections of control cells, status line with hover help.
+// ======================================================================================================
+function ui_px(v) ( max(0, floor(v * ui_sc + 0.5)); );
+function ui_fill(x, y, w, h) local(x0, y0)
+(
+  x0 = ui_px(x); y0 = ui_px(y);
+  gfx_rect(x0, y0, max(1, ui_px(x + w) - x0), max(1, ui_px(y + h) - y0));
+);
+function ui_col(r, g, b) ( gfx_set(r / 255, g / 255, b / 255, 1); );
+function ui_cola(r, g, b, a) ( gfx_set(r / 255, g / 255, b / 255, a); );
+// text in a logical rectangle; fl: 1 = centre, 2 = right, 4 = vertical centre (gfx_drawstr flags)
+function ui_text(s, x, y, w, h, fl) ( gfx_x = ui_px(x); gfx_y = ui_px(y); gfx_drawstr(s, fl, ui_px(x + w), ui_px(y + h)); );
+// formant colours F1..F5
+function ui_fcol(a, al) (
+  a === 0 ? gfx_set(1, 0.62, 0.24, al) : a === 1 ? gfx_set(0.95, 0.82, 0.28, al) : a === 2 ? gfx_set(0.40, 0.85, 0.55, al) :
+  a === 3 ? gfx_set(0.28, 0.73, 0.92, al) : gfx_set(0.72, 0.52, 0.96, al);
+);
+
+// ---- edit lifecycle
+function ui_edit_begin() ( ui_drag = 1; ui_hold = 0; );
+function ui_edit_set(id, nv)
+(
+  nv = floor(nv + 0.5);
+  nv < UMIN[id] ? ( nv = UMIN[id] );
+  nv > UMAX[id] ? ( nv = UMAX[id] );
+  nv !== floor(UV[id] + 0.5) ? (
+    ui_write(id, nv); UV[id] = nv;
+    ui_notify(id, 0);                           // slider_automate(): records automation / touch
+    UT[id] === 0 ? ( UT[id] = 1; ui_touch_n += 1; );
+    ui_commit = 1;                              // @block applies it (live)
+  );
+);
+function ui_edit_end() local(i)
+(
+  ui_drag = 0; ui_hold = 0;
+  ui_touch_n > 0 ? (
+    i = 1;
+    loop(25,
+      UT[i] ? ( ui_notify(i, 1); ui_chg(i); UT[i] = 0; );   // end touch, then sliderchange()
+      i += 1;
+    );
+    ui_touch_n = 0;
+    ui_commit = 1;
+    sliderchange(-1);                           // new undo point
+  );
+);
+function ui_set1(id, nv) ( ui_edit_begin(); ui_edit_set(id, nv); ui_edit_end(); );
+
+// ---- right-click menus (enum: pick a value; numeric: reset / min / max)
+function ui_menu(id, v) local(mn, mx, i, r)
+(
+  mn = UMIN[id]; mx = UMAX[id];
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  UL[id] > 0 ? (
+    strcpy(#ui_m, "");
+    i = mn;
+    while (i <= mx) (
+      i === v ? strcat(#ui_m, "!");
+      ui_lbl(UL[id], i - mn, #ui_t);
+      strcat(#ui_m, #ui_t);
+      i < mx ? strcat(#ui_m, "|");
+      i += 1;
+    );
+    r = gfx_showmenu(#ui_m);
+    r > 0 ? ui_set1(id, mn + r - 1);
+  ) : (
+    strcpy(#ui_m, "Reset to default|Minimum|Maximum");
+    r = gfx_showmenu(#ui_m);
+    r === 1 ? ui_set1(id, UDEF[id]) :
+    r === 2 ? ui_set1(id, mn) :
+    r === 3 ? ui_set1(id, mx);
+  );
+  ui_ignore = 1;                                // swallow the mouse-up that closed the menu
+);
+
+function ui_valstr(id, v, s) (
+  UL[id] > 0 ? ui_lbl(id === 16 ? 6 : UL[id], v - UMIN[id], s) :
+  UF[id] === 1 ? sprintf(s, "%d ms", v) : UF[id] === 2 ? sprintf(s, "%d%%", v) :
+  UF[id] === 3 ? sprintf(s, "%.2f Hz", v / 20) : UF[id] === 4 ? sprintf(s, "%d Hz", v) : sprintf(s, "%d", v);
+);
+
+// ---- one editable cell. bar = 1: tinted fill proportional to the value.
+//   drag (up / right = more; Shift or Ctrl = fine /10; both = /100), wheel (Shift/Ctrl = 1 unit),
+//   double-click = default, right-click = menu; enum cells: click = next (Shift: previous), wheel steps.
+function ui_cell(id, x, y, w, h, bar) local(hov, v, mn, mx, rng, isenum, fw, nv, act, d)
+(
+  v = floor(UV[id] + 0.5); mn = UMIN[id]; mx = UMAX[id]; rng = mx - mn; isenum = UL[id] > 0;
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && (ui_act === 0 || ui_act === id) && !ui_ignore;
+  hov ? ( ui_hot = id );
+  hov && ui_lpress ? (
+    (ui_lastid === id && ui_now - ui_lastt < 0.35) ? (
+      ui_lastid = 0;
+      ui_set1(id, UDEF[id]);                    // double-click: default
+    ) : (
+      ui_lastid = id; ui_lastt = ui_now;
+      isenum ? (
+        nv = v + (ui_shift ? -1 : 1);
+        nv > mx ? ( nv = mn ) : nv < mn ? ( nv = mx );
+        ui_set1(id, nv);
+      ) : (
+        ui_act = id; ui_v0 = v; ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; ui_edit_begin();
+      );
+    );
+  );
+  hov && ui_rpress ? ui_menu(id, v);
+  ui_act === id && ui_l ? (
+    ui_fine !== ui_m0 ? ( ui_v0 = floor(UV[id] + 0.5); ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; );
+    fw = (ui_shift && ui_ctrl) ? 0.01 : ui_fine ? 0.1 : 1;
+    ui_edit_set(id, ui_v0 + ((ui_mx - ui_x0) - (ui_my - ui_y0)) * rng / 250 * fw);
+  );
+  hov && mouse_wheel !== 0 && ui_act === 0 ? (
+    ui_edit_begin();
+    d = mouse_wheel > 0 ? 1 : -1;
+    ui_edit_set(id, floor(UV[id] + 0.5) + d * ((isenum || ui_fine) ? 1 : UST[id]));
+    ui_hold = ui_now + 0.4;                     // end of wheel gesture
+    mouse_wheel = 0;
+  );
+  act = ui_act === id;
+  v = floor(UV[id] + 0.5);
+  act ? ui_col(78, 98, 124) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  (bar && rng > 0) ? (
+    gfx_set(0.20, 0.50, 0.85, 0.50);
+    ui_fill(x, y, w * (v - mn) / rng, h);
+  );
+  ui_valstr(id, v, #ui_s);
+  ui_dim ? ui_col(125, 137, 150) : ui_col(228, 234, 240);
+  ui_text(#ui_s, x, y, w, h, 5);
+);
+
+// ---- displays
+function ui_rt60() local(fb, room, lm)
+(
+  ui_inf = UV[6] >= 0.5 || UV[23] >= 0.5;
+  fb = (floor(UV[3] * 71 / 256) + 179) / 256;
+  room = max(1, UV[9]);
+  lm = 1417 * room / 16 / 44100;                   // mean comb delay in seconds (lengths scale with the sample rate)
+  ui_rt = ui_inf ? 1000 : min(1000, -3 / log10(fb) * lm);
+);
+function ui_lvl(v) ( max(0, min(1, (20 * log10(max(v, 0.000001)) + 60) / 66)); );   // -60 .. +6 dB
+function ui_meter(x, y, w, h) local(i, idx, bw, bx, hh, wr, ii, dk, k, hov, py, ph)
+(
+  ui_col(15, 20, 27); ui_fill(x, y, w, h);
+  py = y + 14; ph = h - 14;
+  // grid: 0, -12, -24, -36, -48 dB
+  k = 0;
+  loop(5,
+    ui_col(34, 44, 56); ui_fill(x + 22, py + ph - ph * ui_lvl(pow(10, -12 * k / 20)) , w - 22, 1);
+    gfx_setfont(2); ui_col(90, 104, 120);
+    sprintf(#ui_t, "%d", -12 * k); ui_text(#ui_t, x + 1, py + ph - ph * ui_lvl(pow(10, -12 * k / 20)) - 5, 20, 10, 2);
+    k += 1;
+  );
+  bw = (w - 24) / 200;
+  i = 0;
+  loop(200,
+    idx = floor(UHW[0] + i + 0.5); idx >= 200 ? idx -= 200;
+    bx = x + 23 + i * bw;
+    ii = UHIN[idx]; wr = UHWET[idx]; dk = UHDK[idx];
+    hh = ph * ui_lvl(ii); hh > 0.5 ? ( ui_col(52, 66, 84); ui_fill(bx, py + ph - hh, bw, hh); );
+    hh = ph * ui_lvl(wr); hh > 0.5 ? (
+      gfx_set(0.20, 0.50, 0.85, 0.55); ui_fill(bx, py + ph - hh, bw, hh);
+      gfx_set(0.45, 0.76, 1.00, 1.00); ui_fill(bx, py + ph - hh, bw, max(1 / ui_sc, 1));
+    );
+    dk < 0.995 ? ( ui_col(255, 166, 48); ui_fill(bx, py, bw, max(1, (1 - dk) * ph * 0.5)); );
+    i += 1;
+  );
+  gfx_setfont(2); ui_col(150, 163, 178); ui_text("WET LEVEL, last 10 s (dB peak)", x + 6, y + 2, w - 130, 11, 0);
+  ui_col(52, 66, 84); ui_fill(x + w - 118, y + 4, 6, 6); ui_col(150, 163, 178); ui_text("input", x + w - 108, y + 2, 30, 11, 0);
+  ui_col(255, 166, 48); ui_fill(x + w - 70, y + 4, 6, 6); ui_col(150, 163, 178); ui_text("ducking", x + w - 60, y + 2, 56, 11, 0);
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && ui_act === 0 && !ui_ignore;
+  hov ? ( ui_hot = 0; ui_hotx = 1; );
+);
+function ui_decay(x, y, w, h) local(tmax, px, pw, py, ph, pre, k, xx, t0, t1, ys, ye, hov, tk, step)
+(
+  ui_rt60();
+  ui_col(15, 20, 27); ui_fill(x, y, w, h);
+  px = x + 24; pw = w - 32; py = y + 16; ph = h - 28;
+  pre = UV[12] / 1000;
+  tmax = ui_inf ? 10 : max(2, min(30, (pre + ui_rt) * 1.15));
+  tmax = tmax > 20 ? 30 : tmax > 10 ? 20 : tmax > 5 ? 10 : tmax > 2.5 ? 5 : tmax > 1.2 ? 2.5 : 1.25;
+  // dB grid (0, -20, -40, -60)
+  k = 0;
+  loop(4,
+    ui_col(34, 44, 56); ui_fill(px, py + ph * k / 3, pw, 1);
+    gfx_setfont(2); ui_col(90, 104, 120); sprintf(#ui_t, "%d", -20 * k); ui_text(#ui_t, x + 1, py + ph * k / 3 - 5, 21, 10, 2);
+    k += 1;
+  );
+  // time ticks
+  step = tmax / 5; k = 0;
+  loop(6,
+    xx = px + pw * k / 5; ui_col(34, 44, 56); ui_fill(xx, py, 1, ph);
+    ui_col(90, 104, 120); sprintf(#ui_t, "%.1f", step * k); ui_text(#ui_t, xx - 14, py + ph + 1, 28, 10, 1);
+    k += 1;
+  );
+  // estimated decay: 0 dB at the end of the pre-delay, falling to -60 dB after RT60 (low-frequency estimate)
+  t0 = pre / tmax; t1 = ui_inf ? 100 : (pre + ui_rt) / tmax;
+  ys = py; xx = px + pw * min(1, t0);
+  gfx_set(0.45, 0.76, 1.00, 1.0);
+  ui_fill(px, py + ph, max(0, pw * min(1, t0)), 1.5);                         // silence during the pre-delay
+  ui_inf ? ( ui_fill(xx, py, pw * (1 - min(1, t0)), 1.5); ) : (
+    k = 0;
+    loop(64,
+      t0 = pre / tmax + (t1 - pre / tmax) * k / 64; ys = py + ph * ((t0 - pre / tmax) / (t1 - pre / tmax));
+      ys <= py + ph ? ( gfx_set(0.20, 0.50, 0.85, 0.35); ui_fill(px + pw * t0, ys, pw * (t1 - pre / tmax) / 64 + 0.5, py + ph - ys); gfx_set(0.45, 0.76, 1.00, 1); ui_fill(px + pw * t0, ys, pw * (t1 - pre / tmax) / 64 + 0.5, 1.5); );
+      k += 1;
+    );
+  );
+  gfx_setfont(2); ui_col(150, 163, 178);
+  ui_inf ? sprintf(#ui_t, "TAIL ESTIMATE: infinite (%s)", UV[23] >= 0.5 ? "hold" : "freeze") :
+           sprintf(#ui_t, "TAIL ESTIMATE: RT60 %.1f s", ui_rt);
+  ui_text(#ui_t, x + 6, y + 2, w - 66, 11, 0);
+  UV[15] > 0 ? ( ui_col(255, 166, 48); ui_text("+ shimmer", x + w - 60, y + 2, 56, 11, 2); );
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && ui_act === 0 && !ui_ignore;
+  hov ? ( ui_hot = 0; ui_hotx = 2; );
+);
+function ui_sec(x, y, w, s) ( gfx_setfont(2); ui_col(255, 166, 48); ui_text(s, x, y, w, 11, 0); ui_col(48, 60, 76); ui_fill(x, y + 11, w, 1); );
+// one control: label above, cell below
+function ui_ctl(id, x, y, w, bar) ( gfx_setfont(2); ui_col(125, 137, 150); ui_nm(id, #ui_t); ui_text(#ui_t, x, y, w, 11, 4); gfx_setfont(1); ui_cell(id, x, y + 11, w, 22, bar); );
+
+// ---- the panel
+function ui_frame() local(gap, cw, k, cx, fy, ncl, i, y, rw)
+(
+  gfx_getchar();                                // flush keys; makes mouse_cap carry Shift / Ctrl without a click
+  ui_now = time_precise();
+  ui_sc = max(0.5, min(gfx_w / 640, gfx_h / 400));
+  ui_lw = gfx_w / ui_sc; ui_lh = gfx_h / ui_sc;
+  ui_mx = mouse_x / ui_sc; ui_my = mouse_y / ui_sc;
+  ui_l = (mouse_cap & 1) !== 0; ui_r = (mouse_cap & 2) !== 0;
+  ui_shift = (mouse_cap & 8) !== 0; ui_ctrl = (mouse_cap & 4) !== 0;
+  ui_fine = (ui_shift || ui_ctrl) ? 1 : 0;
+  (!ui_l && !ui_r) ? ( ui_ignore = 0 );
+  ui_lpress = ui_l && !ui_pl && !ui_ignore;
+  ui_rpress = ui_r && !ui_pr && !ui_ignore;
+  ui_hot = 0; ui_hotx = 0; ui_dim = 0;
+  ui_read();
+
+  gfx_clear = 22 + 28 * 256 + 36 * 65536;
+  ncl = ui_px(12);
+  ncl !== ui_fs_last ? (
+    gfx_setfont(1, "Arial", ncl);
+    gfx_setfont(2, "Arial", ui_px(10.5));
+    gfx_setfont(3, "Arial", ui_px(14), 'b');
+    ui_fs_last = ncl;
+  );
+  fy = ui_lh - 22;
+
+  // title bar
+  ui_col(30, 38, 50); ui_fill(0, 0, ui_lw, 24);
+  ui_col(255, 166, 48); ui_fill(0, 24, ui_lw, 1);
+  gfx_setfont(3); ui_col(236, 240, 244); ui_text("SunVox Reverb+ (port-based)", 10, 0, 320, 24, 4);
+  gfx_setfont(2); ui_col(125, 137, 150);
+  ui_lbl(1, floor(UV[7] + 0.5), #ui_t);
+  sprintf(#ui_s, "SunVox Reverb + extensions (not in SunVox) | %s, %d Hz", #ui_t, floor(srate + 0.5));
+  ui_text(#ui_s, ui_lw - 400, 0, 390, 24, 6);
+
+  // displays
+  rw = (ui_lw - 20 - 8);
+  ui_meter(10, 30, rw * 0.62, 84);
+  ui_decay(10 + rw * 0.62 + 8, 30, rw * 0.38, 84);
+
+  gap = 6; cw = (ui_lw - 20 - 5 * gap) / 6;
+  // REVERB CORE
+  ui_sec(10, 120, ui_lw - 20, "REVERB CORE (SunVox)");
+  ui_ctl(1, 10, 132, cw, 1); ui_ctl(2, 10 + (cw + gap), 132, cw, 1); ui_ctl(3, 10 + 2 * (cw + gap), 132, cw, 1);
+  ui_ctl(4, 10 + 3 * (cw + gap), 132, cw, 1); ui_ctl(5, 10 + 4 * (cw + gap), 132, cw, 1); ui_ctl(9, 10 + 5 * (cw + gap), 132, cw, 1);
+  ui_ctl(10, 10, 168, cw, 0); ui_ctl(7, 10 + (cw + gap), 168, cw, 0); ui_ctl(8, 10 + 2 * (cw + gap), 168, cw, 0);
+  ui_ctl(6, 10 + 3 * (cw + gap), 168, cw, 0); ui_ctl(11, 10 + 4 * (cw + gap), 168, cw, 0);
+  // PRE-DELAY / MOD, TONE
+  ui_sec(10, 205, 3 * cw + 2 * gap, "PRE-DELAY / MOD");
+  ui_sec(10 + 3 * (cw + gap), 205, 3 * cw + 2 * gap, "TONE (IN THE LOOP)");
+  ui_ctl(12, 10, 217, cw, 1);
+  UV[14] <= 0 ? ui_dim = 1; ui_ctl(13, 10 + (cw + gap), 217, cw, 1); ui_dim = 0;
+  ui_ctl(14, 10 + 2 * (cw + gap), 217, cw, 1);
+  ui_ctl(20, 10 + 3 * (cw + gap), 217, cw, 1);
+  UV[20] <= 0 ? ui_dim = 1; ui_ctl(21, 10 + 4 * (cw + gap), 217, cw, 1); ui_dim = 0;
+  ui_ctl(22, 10 + 5 * (cw + gap), 217, cw, 1);
+  // SHIMMER
+  ui_sec(10, 254, ui_lw - 20, "SHIMMER (not in SunVox)");
+  gfx_setfont(2); ui_col(125, 137, 150); ui_text("wet tap > low cut > pitch shifter > tone > limiter > back into the reverb input", 10, 254, ui_lw - 20, 11, 2);
+  ui_ctl(15, 10, 266, cw, 1);
+  ui_dim = UV[15] <= 0;
+  k = 1; loop(4, ui_ctl(15 + k, 10 + k * (cw + gap), 266, cw, k !== 1); k += 1; );
+  ui_dim = 0;
+  gfx_setfont(2); ui_col(125, 137, 150);
+  // FREEZE / DUCK
+  ui_sec(10, 303, ui_lw - 20, "HOLD / DUCK (not in SunVox)");
+  ui_ctl(23, 10, 315, cw, 0);
+  ui_ctl(24, 10 + (cw + gap), 315, cw, 1);
+  ui_dim = UV[24] <= 0; ui_ctl(25, 10 + 2 * (cw + gap), 315, cw, 1); ui_dim = 0;
+  gfx_setfont(2); ui_col(125, 137, 150);
+  ui_text("Hold: input and shimmer muted, the tail sustains.", 10 + 3 * (cw + gap), 315, 3 * cw + 2 * gap, 12, 0);
+  ui_text("Duck: the wet signal backs off while the dry input plays.", 10 + 3 * (cw + gap), 331, 3 * cw + 2 * gap, 12, 0);
+
+  // status line
+  ui_col(30, 38, 50); ui_fill(0, fy, ui_lw, 22);
+  gfx_setfont(2);
+  ui_hot ? ui_desc(ui_hot, #ui_s) :
+  ui_hotx === 1 ? strcpy(#ui_s, "Wet level: peak of the reverb output per 50 ms (blue) over the last 10 seconds, the input (grey) and the ducking (orange, top)") :
+  ui_hotx === 2 ? strcpy(#ui_s, "Tail estimate: 60 dB decay time from Feedback and Room size for the low frequencies (before Damp); shimmer and hold make the real tail longer") :
+  strcpy(#ui_s, "");
+  (ui_hot !== 0 || ui_hotx !== 0) ? (
+    ui_col(190, 200, 210); ui_text(#ui_s, 10, fy, ui_lw - 20, 22, 4);
+  ) : (
+    ui_col(190, 200, 210); ui_text("Hover a control for help", 10, fy, ui_lw * 0.3, 22, 4);
+    ui_col(125, 137, 150);
+    ui_text("drag / wheel | Shift or Ctrl: fine | double-click: default | right-click: menu", ui_lw * 0.3, fy, ui_lw * 0.7 - 10, 22, 6);
+  );
+
+  // end of gestures
+  ui_act !== 0 && !ui_l ? ( ui_act = 0; ui_edit_end(); );
+  (ui_act === 0 && ui_hold > 0 && ui_now >= ui_hold) ? ui_edit_end();
+  ui_pl = ui_l; ui_pr = ui_r;
+  mouse_wheel = 0;
+);
+
+
+@slider
+rvp_apply();
+
+@block
+ui_commit ? ( ui_commit = 0; rvp_apply(); );   // the panel edited a slider: apply it now
+// start of a SunVox render call
+reinit ? ( sv_exact = 1; rv_params(); rv_recalc(); sv_exact = sv_prec < 0.5 || sv_prec >= 1.5; reinit = 0; );  // parameters always exact
+mono = ctl_mode == 1 || ctl_mode == 3;
+fadd = ctl_mode < 2 ? 1 : 2;
+ncomb = 8 / fadd; nap = 4 / fadd;
+wet = ctl_wet / 256;
+fadd > 1 ? ( wet *= 2; );
+(ctl_allpass == 0 || ctl_allpass == 2) ? ( wet *= 4; );
+dry = ctl_dry / 256;
+w1 = floor(ctl_width / 2) + 128; fw1 = w1 / 256; fw2 = (256 - w1) / 256;
+
+// ---- Reverb+ block setup
+wetfac = (fadd > 1 ? 2 : 1) * (ctl_allpass == 1 ? 1 : 4);      // wet gain without the Wet slider
+pd_t = ctl_pre * 0.001 * sr_i; md_t = ctl_mdep / 100; sh_t = ctl_sha / 100; lod_t = ctl_lod / 100; hid_t = ctl_hid / 100;
+hold_t = ctl_hold ? 1 : 0; duck_t = ctl_duck / 100;
+fx_on = pd_t > 0 || md_t > 0 || sh_t > 0 || lod_t > 0 || hid_t > 0 || hold_t > 0 || duck_t > 0 ||
+        pd_cur > 0 || md_s > 0 || sh_s > 0 || lod_s > 0 || hid_s > 0 || hold_g > 0 || duck_s > 0;
+fx_on && !fx_was ? (                         // leaving the exact path: start the extension buffers clean
+  memset(PDBUF, 0, pd_len + 2 * sh_len); memset(LOST, 0, 32); memset(SHS, 0, 8);
+  sh_fb = 0; sh_hp = 0; sh_l1 = 0; sh_l2 = 0; duck_env = 0;
+);
+fx_was = fx_on;
+lfo_inc = 2 * $pi * (ctl_mrate / 20) / sr_i;
+md_amp = md_s * 0.005 * sr_i;
+lo_a = 1 - exp(-2 * $pi * ctl_lof / sr_i);
+hid_pc = -1;
+sh_fc = min(800 * pow(25, ctl_sht / 100), 0.45 * sr_i);
+sh_lpa = 1 - exp(-2 * $pi * sh_fc / sr_i);
+sh_hpa = 1 - exp(-2 * $pi * ctl_shlo / sr_i);
+sh_W = min(ctl_shw * 0.001 * sr_i, sh_len / 1.25 - 6);
+sh_W2 = sh_W * 1.17;
+// interval: voice ratios and gains (+12, +7, +12 & +7, +5, -12, +24, -12 & +12)
+sh_r1 = ctl_shi == 0 ? 2 : ctl_shi == 1 ? 1.4983070768766815 : ctl_shi == 2 ? 2 : ctl_shi == 3 ? 1.3348398541700344 : ctl_shi == 4 ? 0.5 : ctl_shi == 5 ? 4 : 0.5;
+sh_r2 = ctl_shi == 2 ? 1.4983070768766815 : ctl_shi == 6 ? 2 : 0;
+sh_g1 = sh_r2 > 0 ? 0.75 : 1; sh_g2 = 0.75;
+duck_rel = exp(-1 / (ctl_dr * 0.001 * sr_i));
+
+@sample
+inL = sv_ftz(sv_f32(spl0)); inR = sv_ftz(sv_f32(spl1));   // host doubles -> float32 (+DAZ)
+// dc_filter_run(): y = x - x[-1] + y[-1] * pole
+ffm ? ( dc_y0 = sv_f32(sv_f32(sv_f32(dc_y0 * dc_pole) - dc_x0) + inL); )   // -ffast-math order
+    : ( dc_y0 = sv_f32(sv_f32(inL - dc_x0) + sv_f32(dc_y0 * dc_pole)); ); dc_x0 = inL;
+mono ? (
+  rin = dc_y0;
+) : (
+  ffm ? ( dc_y1 = sv_f32(sv_f32(sv_f32(dc_y1 * dc_pole) - dc_x1) + inR); )
+      : ( dc_y1 = sv_f32(sv_f32(inR - dc_x1) + sv_f32(dc_y1 * dc_pole)); ); dc_x1 = inR;
+  rin = sv_ftz(sv_f32(dc_y0 + dc_y1) / 2);
+);
+fx_on ? (
+  // ================= extended path =================
+  pd_cur = sv_slew(pd_cur, pd_t, k_pd);
+  md_s = sv_slew(md_s, md_t, k_sl); sh_s = sv_slew(sh_s, sh_t, k_sl);
+  lod_s = sv_slew(lod_s, lod_t, k_sl); hid_s = sv_slew(hid_s, hid_t, k_sl);
+  hold_g = sv_slew(hold_g, hold_t, k_hold); duck_s = sv_slew(duck_s, duck_t, k_sl);
+  // modulation LFO (shared; every comb has its own phase offset)
+  md_s > 0 ? (
+    lfo_t += lfo_inc; lfo_t >= 2 * $pi ? lfo_t -= 2 * $pi;
+    lfo_sin = sin(lfo_t); lfo_cos = cos(lfo_t);
+    md_amp = md_s * 0.005 * sr_i;
+  );
+  // pre-delay
+  PDBUF[pdw] = rin;
+  pd_cur > 0 ? (
+    pos = pdw - pd_cur; pos < 0 ? pos += pd_len;
+    i0 = floor(pos); fr = pos - i0; i1 = i0 + 1; i1 >= pd_len ? i1 = 0;
+    xin = PDBUF[i0] + (PDBUF[i1] - PDBUF[i0]) * fr;
+  ) : ( xin = rin; );
+  pdw += 1; pdw >= pd_len ? pdw = 0;
+  xpd = xin;                                   // input after the pre-delay (also the shimmer's second source)
+  xin = (xpd + sh_fb) * (1 - hold_g);          // hold mutes the input AND the shimmer feedback
+  // loop coefficients (hold = feedback 1, no damping, no extra filtering)
+  cx_fb = c_fb + (1 - c_fb) * hold_g; cx_d1 = c_d1 + (1 - c_d1) * hold_g; cx_d2 = 1 - cx_d1;
+  lod_e = lod_s * (1 - hold_g); hix = 1 - hold_g;
+  hid_s !== hid_pc ? ( hid_pc = hid_s; hi_fc = min(20000 * pow(0.15, hid_s), 0.45 * sr_i); hi_a = 1 - exp(-2 * $pi * hi_fc / sr_i); );
+  rawL = rvx_bank(0, xin);
+  rawR = mono ? rawL : rvx_bank(8, xin);
+  // shimmer feedback for the next sample
+  sh_s > 0 ? (
+    // shimmer source = the tail (recirculating part, loop gain calibrated by SH_G and limited) + the pre-delayed dry input
+    // (a send, SH_IN), so the shimmer is clearly there at any Feedback / Wet setting, not only in a long, loud tail
+    tap = sv_sclip((mono ? rawL : (rawL + rawR) * 0.5) * wetfac * sh_s * SH_G, 0.5, 1.2) + xpd * sh_s * SH_IN;
+    sh_hp += sh_hpa * (tap - sh_hp);
+    t1 = tap - sh_hp;
+    y = sh_g1 * sh_run(0, t1, sh_r1, sh_W);
+    sh_r2 > 0 ? y += sh_g2 * sh_run(1, t1, sh_r2, sh_W2);
+    sh_l1 += sh_lpa * (y - sh_l1); sh_l2 += sh_lpa * (sh_l1 - sh_l2);
+    sh_fb = sv_sclip(sh_l2, 2, 4);              // backstop limiter
+  ) : ( sh_fb = 0; );
+  // ducking from the dry input
+  ein = max(abs(inL), abs(inR));
+  duck_env = ein > duck_env ? duck_env + (ein - duck_env) * duck_att : duck_env * duck_rel;
+  dg = 1 - duck_s * min(1, duck_env * 3);
+  wetx = wet * dg;
+  outL = sv_sclip(rawL * wetx, 4, 8);
+  outR = sv_sclip(rawR * wetx, 4, 8);
+  !(abs(outL) < 1000000 && abs(outR) < 1000000) ? (   // safety: never let a blow-up through
+    memset(BUF0, 0, 24 * stride); memset(C_PTR, 0, 32); memset(A_PTR, 0, 8); memset(LOST, 0, 32); memset(SHS, 0, 8); memset(PDBUF, 0, pd_len + 2 * sh_len);
+    sh_fb = 0; sh_hp = 0; sh_l1 = 0; sh_l2 = 0; outL = 0; outR = 0; rawL = 0; rawR = 0;
+  );
+  mtr_wl = abs(outL); mtr_wr = mono ? mtr_wl : abs(outR);
+  mono ? (
+    outL += inL * dry;
+    spl0 = outL; spl1 = outL;
+  ) : (
+    outL += inL * dry; outR += inR * dry;
+    ctl_width != 256 ? (
+      oL = outL * fw1 + outR * fw2;
+      outR = outR * fw1 + oL * fw2;
+      outL = oL;
+    );
+    spl0 = outL; spl1 = outR;
+  );
+) : (
+  // ================= original SunVox path (bit-identical to SunVox_Reverb.jsfx) =================
+  dg = 1;
+  mono ? (
+    outL = rv_bank(0, rin);
+    mtr_wl = abs(outL); mtr_wr = mtr_wl;
+    ctl_dry > 0 ? ( outL = ctl_dry == 256 ? sv_f32(outL + inL) : sv_f32(outL + sv_f32(inL * dry)); );
+    spl0 = outL; spl1 = outL;
+  ) : (
+    outL = rv_bank(0, rin);
+    outR = rv_bank(8, rin);
+    mtr_wl = abs(outL); mtr_wr = abs(outR);
+    ctl_dry > 0 ? (
+      ctl_dry == 256 ? ( outL = sv_f32(outL + inL); outR = sv_f32(outR + inR); )
+                     : ( outL = sv_f32(outL + sv_f32(inL * dry)); outR = sv_f32(outR + sv_f32(inR * dry)); );
+    );
+    ctl_width != 256 ? (
+      outL = sv_f32(sv_f32(outL * fw1) + sv_f32(outR * fw2));
+      outR = sv_f32(sv_f32(outR * fw1) + sv_f32(outL * fw2));   // uses the new left value, as SunVox does
+    );
+    spl0 = outL; spl1 = outR;
+  );
+);
+// meter history for the panel (peak per 50 ms; the audio result is not touched)
+mtr_pk = max(mtr_pk, max(mtr_wl, mtr_wr)); mtr_in = max(mtr_in, max(abs(inL), abs(inR))); mtr_dk = min(mtr_dk, dg);
+mtr_n += 1;
+mtr_n >= mtr_len ? (
+  UHIN[mtr_w] = mtr_in; UHWET[mtr_w] = mtr_pk; UHDK[mtr_w] = mtr_dk;
+  mtr_w += 1; mtr_w >= UH_N ? mtr_w = 0;
+  UHW[0] = mtr_w;
+  mtr_n = 0; mtr_pk = 0; mtr_in = 0; mtr_dk = 1;
+);
+
+@gfx 640 400
+ui_frame();
+// ---------------------------------------------------------------------------------------
+// SunVox library: Copyright (c) 2007-2025 Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+// and associated documentation files (the "Software"), to deal in the Software without
+// restriction, including without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions: The above copyright
+// notice and this permission notice shall be included in all copies or substantial portions of
+// the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+// PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+// LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+// Reverb+ extensions (pre-delay, shimmer, modulation, in-loop tone, hold, ducking, panel) are NOT part of SunVox.

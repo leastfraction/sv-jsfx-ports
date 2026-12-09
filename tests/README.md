@@ -13,7 +13,8 @@
   svref_fast, the official sunvox.so, and the JSFX in each precision mode. The comparison goes to `results.md` /
   `results.csv` (max abs error, RMS, number of differing frames) and the console log to `run.log`. Renders are deleted
   unless `--keep` is given.
-- `dbg/sv_table.py` was a numpy float32 model of SpectraVoice's table build, used while debugging. It is not in this tree.
+- `dbg/sv_table.py`: numpy float32 model of SpectraVoice's table build (source order). It reads `sunvox_lib/sunvox_lib/lib_sunvox/psynth/psynths_spectravoice.cpp` from a checkout at the repository root. That checkout is not in this tree.
+- `test_reverbplus.py`: Reverb+ checks in the offline EEL2 runner (needs `eel/jsfx_run` from `eel/build.sh`, not the SunVox C library). `identity` compares `SunVox/SunVox_ReverbPlus.jsfx` with `SunVox/SunVox_Reverb.jsfx` while every extension is neutral. `fade` also compares fade-in 0 with `baseline_reverbplus_v2/`.
 
 FMX: `run_tests_fmx.py` (92 cases -> `results_FMX.md/.csv`, renders in `work_fmx/`), `ui_test_fmx.py` (55 @gfx checks),
 `render_gfx_fmx.py` (offline mockup of the FMX panel). Inputs for the JSFX are fed one host block early (`in_*_js.f32`),

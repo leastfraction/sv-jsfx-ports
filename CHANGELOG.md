@@ -9,4 +9,6 @@ First public beta.
 - `variants/SunVox_FMX_5op.jsfx` is the earlier 5-operator FMX, the one that matches the SunVox module. Its FX browser name is "SunVox FMX 5-op classic (port)".
 - Reverb is the faithful port. Reverb+ adds pre-delay, tank modulation, Strymon-style shimmer with fade-in, low and high damping, hold and ducking. With those extensions neutral, Reverb+ is written to take the original Reverb path.
 - Offline EEL2 comparisons against the SunVox library are in `tests/`. C reference harnesses are in `ref/`. Development notes are in `docs/NOTES.md`.
+- Reverb+ generator, offline checks (`tests/test_reverbplus.py`), the frozen v2 baseline, and `tests/dbg/sv_table.py` are included. The Reverb+ identity check compares the two JSFX files and does not need a SunVox library checkout.
+- The 5-operator FMX panel title matches its browser name.
 - Panel renders (offline draws of each plugin's `@gfx` code, not REAPER screenshots) are in `images/`.

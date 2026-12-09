@@ -162,7 +162,7 @@ Headline results from the files in `tests/`. A parenthetical count is how many c
 
 `tests/results.md` still has an earlier Generator row of 31 cases, from before the drawn-wave cases. The 52-case file is the later one.
 
-Reverb+ is not in that table. The development notes record a 6-case bit-identity check against `SunVox_Reverb.jsfx` with every extension neutral, and further checks for shimmer level, fade-in and stability. The script that produced those checks was not in the bundle this repository was built from, so it is not here. The plugin header states the neutral-path claim.
+Reverb+ is not in that table. `python3 tests/test_reverbplus.py identity` compares it with `SunVox_Reverb.jsfx` in the offline EEL2 runner, with every extension left neutral. That script does not need the SunVox C library or `sunvox.so`. It does need `tests/eel/jsfx_run`, which `tests/eel/build.sh` builds from WDL. Run here, all six neutral cases were bit-identical (max difference 0), and the first two seconds stayed identical when the extensions were turned on at 2 seconds and off at 3. The same script's `fade` mode checks that fade-in 0 matches `tests/baseline_reverbplus_v2/` (also bit-identical on the six cases in that mode). Shimmer level, stability and CPU are the other modes (`shim`, `stab`, `cpu`); those passed as well. `tests/dbg/sv_table.py` is the one that needs a SunVox library checkout.
 
 Why a case fails to match, when it does, is written up in [docs/NOTES.md](docs/NOTES.md) (sinf versus libmvec, `-ffast-math` reassociation, clock-seeded noise, the SpectraVoice worker thread, the official library's 44.1 kHz floor).
 
