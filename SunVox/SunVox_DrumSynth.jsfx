@@ -1,0 +1,862 @@
+desc:SunVox DrumSynth (port)
+tags:instrument drums synthesizer sunvox
+//author: JSFX port for J. D., from SunVox library source psynths_drumsynth.cpp (+ psynth_dsp.cpp, psynth_net.cpp resampler)
+//
+// Port of the SunVox "DrumSynth" module (SunVox library (c) 2007-2025 Alexander Zolotov,
+// WarmPlace.ru, MIT license - see notice at the end of this file).
+//
+// MIDI drum synthesizer. Note N (any MIDI channel; SunVox note number = MIDI note number,
+// octave = N / 12, clamped to 0..119) selects a preset sound:
+//   C, C#, D, D#  - bass drum (integer sine oscillator with pitch/amplitude envelopes; octave 0..9 =
+//                   10 presets, C# / D / D# lengthen it)
+//   E, F, F#      - hi-hat (white noise, 1-2 highpass stages; octave = envelope preset)
+//   G, G#, A, A#, B - snare (noise through an integer state-variable filter; G/A/B band-pass,
+//                   G#/A# high-pass, A# / B use a second noise generator)
+// Velocity scales each hit (times the per-drum volume). Hits are one-shot: note-off is ignored.
+// Polyphony 1..8 voices; a new hit takes the next free voice (or steals the next one round-robin).
+// The synth runs at 44100 Hz internally, as SunVox does; at other sample rates its output goes
+// through SunVox's resampler (4-point spline), also ported.
+// Noise: every voice owns a 32-bit LCG state that starts at 0 when the plugin is (re)initialised and
+// is multiplied by 328753 at each new hit on that voice (A# / B set it to 0 / 1 instead), so the
+// noise is fully deterministic: it is not seeded from the clock or shared between voices or plugins.
+// CC120 (all sound off) = SunVox "clean" (stops all voices). Everything else is passed through.
+// Precision: the bit-exact modes emulate every float32 operation; the default ("official build") also uses
+// the operation order of the official x86_64 SunVox binary for the resampler spline (the only float maths
+// whose order differs); "source order" follows the C source literally (= a strict IEEE compile).
+// Render-call emulation: like SunVox, the plugin renders in segments split at MIDI events (and at
+// the host block boundaries); controller smoothing and the resampler work per segment, so output
+// depends on the host block size exactly as SunVox's depends on its audio buffer size.
+
+slider1:sv_vol=256<0,512,1>Volume
+slider2:sv_pan_ui=0<-128,128,1>Panning
+slider3:sv_poly=4<1,8,1>Polyphony (ch)
+slider4:sv_bd_vol=200<0,512,1>Bass volume
+slider5:sv_bd_power=256<0,256,1>Bass power
+slider6:sv_bd_tone=64<0,256,1>Bass tone
+slider7:sv_bd_len=64<0,256,1>Bass length
+slider8:sv_hh_vol=256<0,512,1>Hihat volume
+slider9:sv_hh_len=64<0,256,1>Hihat length
+slider10:sv_sd_vol=256<0,512,1>Snare volume
+slider11:sv_sd_tone=128<0,256,1>Snare tone
+slider12:sv_sd_len=64<0,256,1>Snare length
+slider13:sv_bd_pan_ui=0<-128,128,1>Bass panning
+slider14:sv_hh_pan_ui=0<-128,128,1>Hihat panning
+slider15:sv_sd_pan_ui=0<-128,128,1>Snare panning
+slider16:sv_prec=2<0,2,1{bit-exact: source order (strict IEEE build),fast (double),bit-exact: official SunVox x86_64 build (-ffast-math order)}>Precision
+
+in_pin:none
+out_pin:left
+out_pin:right
+
+import sunvox_lib/sv_common.jsfx-inc
+
+@init
+// ---- memory layout
+MAXV = 8; VSTRIDE = 64; VOX = 0;            // 8 voices x 64 fields
+F_playing = 0; F_bd = 1; F_ht = 2; F_type = 3; F_id = 4; F_vel = 5; F_sin_state = 6;
+F_sin_coef = 8; F_sin_amp = 12; F_sin_time = 16; F_sin_point = 20; F_sin_point_counter = 21;
+F_sin_point_coef = 22; F_sin_point_coef_delta = 23; F_sin_point_amp = 24; F_sin_point_amp_delta = 25;
+F_ht_q = 26; F_ht_type = 27; F_ht_random_type = 28; F_ht_state = 29; F_ht_coef = 31; F_ht_amp = 35;
+F_ht_time = 39; F_ht_point = 43; F_ht_point_counter = 44; F_ht_point_coef = 45; F_ht_point_coef_delta = 46;
+F_ht_point_amp = 47; F_ht_point_amp_delta = 48; F_ht_prev_val = 49; F_ht_random = 50; F_highpass = 51;
+F_hp_prev = 52; F_local_pan = 56; F_start = 57; F_sm_v = 58; F_sm_v2 = 60;
+SEGMAX = 8192;                              // longest render segment (output frames)
+RSMAX = 65536;
+RBUF = 1024;                                // one voice, 44.1 kHz domain
+RS_L = RBUF + RSMAX;                        // resampler input buffers: [0..3] tail, [4..] data
+RS_R = RS_L + RSMAX + 16;
+BLKMAX = 65536;
+OUT_L = RS_R + RSMAX + 16;                  // host-rate output of the current block
+OUT_R = OUT_L + BLKMAX;
+Q_OFS = OUT_R + BLKMAX; Q_M1 = Q_OFS + 4096; Q_M2 = Q_M1 + 4096; Q_M3 = Q_M2 + 4096; QMAX = 4096;
+sv_memtop = Q_M3 + 4096;
+freembuf(sv_memtop);
+memset(0, 0, sv_memtop);
+
+sr_i = floor(srate + 0.5);
+SFREQ = 44100;
+
+// drumsynth_reset_channel(); INIT also zeroes ht_random and the highpass memories (memset above)
+function ds_reset_voice(ch)
+(
+  ch[F_playing] = 0; ch[F_id] = -1;
+  ch[F_sin_state] = 32768; ch[F_sin_state + 1] = 0; ch[F_sin_point] = -1; ch[F_bd] = 0;
+  ch[F_ht_type] = 0; ch[F_ht_random_type] = 0; ch[F_ht_q] = 10000;
+  ch[F_ht_state] = 0; ch[F_ht_state + 1] = 0; ch[F_ht_point] = -1; ch[F_ht_prev_val] = 0;
+  ch[F_ht_random] = sv_umul32(ch[F_ht_random], 328753);
+  ch[F_ht] = 0; ch[F_highpass] = 0;
+);
+c = 0; loop(MAXV, ds_reset_voice(VOX + c * VSTRIDE); VOX[c * VSTRIDE + F_ht_random] = 0; c += 1; );
+no_active = 1; search_ptr = 0;
+
+// psmoother_init( 100 Hz, 44100 ): float b1 = exp( -2.0 * M_PI * ( 100.0f / 44100.0f ) ); a0 = 1.0 - b1
+sv_exact = 1;
+sm_b1 = sv_f32(exp(-2 * $pi * sv_f32(100 / 44100)));
+sm_a0 = sv_f32(1 - sm_b1);
+
+// resampler (psynth_resampler_new( pnet, mod, 44100, srate, 0, 0 ): mode 0, spline, tail 4)
+rs_on = sr_i != SFREQ;
+rs_ratio = floor(SFREQ * 65536 / sr_i);
+function rs_reset() ( rs_state = 0; rs_ptr = 4 * 65536; memset(RS_L, 0, 4); memset(RS_R, 0, 4); rs_tl0 = rs_tl1 = rs_tl2 = rs_tl3 = 0; rs_tr0 = rs_tr1 = rs_tr2 = rs_tr3 = 0; );
+rs_reset();
+
+function w32(x) ( x - floor((x + 2147483648) / 4294967296) * 4294967296; );
+
+// psynth_rand() / DrumSynth random1()
+function ds_random(ch) local(s)
+(
+  ch[F_ht_random_type] == 0 ? (
+    s = sv_lcg(ch[F_ht_random], 12345); ch[F_ht_random] = s; floor(s / 65536) & 32767;
+  ) : (
+    s = sv_lcg(ch[F_ht_random], 12); ch[F_ht_random] = s; s & 32767;
+  );
+);
+
+// ---- PS_CMD_NOTE_ON
+function ds_note_on(id, note, mvel) local(c, ch, n)
+(
+  no_active == 0 ? (
+    c = 0; while (c < MAXV && VOX[c * VSTRIDE + F_id] !== id) ( c += 1; );
+    c < MAXV ? ( VOX[c * VSTRIDE + F_id] = -1; );
+    c = 0;
+    while (c < ctl_channels && VOX[search_ptr * VSTRIDE + F_playing] != 0) (
+      search_ptr += 1; search_ptr >= ctl_channels ? ( search_ptr = 0; );
+      c += 1;
+    );
+    c == ctl_channels ? ( search_ptr += 1; search_ptr >= ctl_channels ? ( search_ptr = 0; ); );
+  ) : (
+    search_ptr = 0;
+  );
+  ch = VOX + search_ptr * VSTRIDE;
+  ds_reset_voice(ch);
+  ch[F_playing] = 1;
+  ch[F_vel] = floor(mvel * 128 / 127) * 2;      // MIDI velocity -> SunVox 0..256
+  ch[F_id] = id;
+  ch[F_local_pan] = 128;
+  ch[F_start] = 1;
+  n = max(0, min(119, note));                    // PS_PITCH_TO_NOTE( 30720 - note * 256 )
+  ds_oct = floor(n / 12);
+  ds_nn = n - ds_oct * 12;
+  ds_bd_env = ctl_bd_env;
+  ds_bd_tone = floor(ctl_bd_tone * ctl_bd_tone / 256);
+  ds_bd_len = ctl_bd_length;
+  ds_ht_len = ctl_ht_length;
+  ds_sd_len = ctl_sd_length;
+  ds_sd_tone = floor(ctl_sd_tone * ctl_sd_tone / 256);
+  // ---- generated by tools/drum_noteon_gen.py from psynths_drumsynth.cpp (PS_CMD_NOTE_ON, switch( nn ))
+  // fields written: bd highpass ht ht_amp ht_coef ht_q ht_random ht_random_type ht_time ht_type sin_amp sin_coef sin_time type vel
+  (ds_nn === 0 || ds_nn === 1 || ds_nn === 2 || ds_nn === 3) ? (
+    ch[F_type] = 0;
+    ch[F_vel] = sv_idiv((ch[F_vel] * ctl_bd_vol), 256);
+    ch[F_bd] = 1;
+    (ds_oct === 0) ? (
+      ch[F_sin_coef + 0] = 10000;
+      ch[F_sin_amp + 0] = 32768;
+      ch[F_sin_time + 0] = 0;
+      ch[F_sin_coef + 1] = (400 + sv_idiv((4000 * ds_bd_tone), 256));
+      ch[F_sin_amp + 1] = sv_idiv((32768 * ds_bd_env), 256);
+      ch[F_sin_time + 1] = 8;
+      ch[F_sin_coef + 2] = 0;
+      ch[F_sin_amp + 2] = 0;
+      ch[F_sin_time + 2] = ((ch[F_sin_time + 1] + 1) + sv_idiv((6000 * ds_bd_len), 128));
+      ch[F_sin_coef + 3] = 0;
+      ch[F_sin_amp + 3] = 0;
+      ch[F_sin_time + 3] = (ch[F_sin_time + 2] + 1);
+    ) : (ds_oct === 1) ? (
+      ch[F_sin_coef + 0] = 0;
+      ch[F_sin_amp + 0] = 32768;
+      ch[F_sin_time + 0] = 0;
+      ch[F_sin_coef + 1] = (400 + sv_idiv((4000 * ds_bd_tone), 256));
+      ch[F_sin_amp + 1] = sv_idiv((32768 * ds_bd_env), 256);
+      ch[F_sin_time + 1] = 8;
+      ch[F_sin_coef + 2] = 0;
+      ch[F_sin_amp + 2] = 0;
+      ch[F_sin_time + 2] = ((ch[F_sin_time + 1] + 1) + sv_idiv((6000 * ds_bd_len), 128));
+      ch[F_sin_coef + 3] = 0;
+      ch[F_sin_amp + 3] = 0;
+      ch[F_sin_time + 3] = (ch[F_sin_time + 2] + 1);
+    ) : (ds_oct === 2) ? (
+      ch[F_sin_coef + 0] = 5000;
+      ch[F_sin_amp + 0] = 32768;
+      ch[F_sin_time + 0] = 0;
+      ch[F_sin_coef + 1] = (400 + sv_idiv((4000 * ds_bd_tone), 256));
+      ch[F_sin_amp + 1] = sv_idiv((32768 * ds_bd_env), 256);
+      ch[F_sin_time + 1] = 8;
+      ch[F_sin_coef + 2] = 0;
+      ch[F_sin_amp + 2] = 0;
+      ch[F_sin_time + 2] = ((ch[F_sin_time + 1] + 1) + sv_idiv((6000 * ds_bd_len), 128));
+      ch[F_sin_coef + 3] = 0;
+      ch[F_sin_amp + 3] = 0;
+      ch[F_sin_time + 3] = (ch[F_sin_time + 2] + 1);
+    ) : (ds_oct === 3) ? (
+      ch[F_sin_coef + 0] = 32768;
+      ch[F_sin_amp + 0] = 32768;
+      ch[F_sin_time + 0] = 0;
+      ch[F_sin_coef + 1] = (400 + sv_idiv((4000 * ds_bd_tone), 256));
+      ch[F_sin_amp + 1] = sv_idiv((32768 * ds_bd_env), 256);
+      ch[F_sin_time + 1] = 8;
+      ch[F_sin_coef + 2] = 0;
+      ch[F_sin_amp + 2] = 0;
+      ch[F_sin_time + 2] = ((ch[F_sin_time + 1] + 1) + sv_idiv((6000 * ds_bd_len), 128));
+      ch[F_sin_coef + 3] = 0;
+      ch[F_sin_amp + 3] = 0;
+      ch[F_sin_time + 3] = (ch[F_sin_time + 2] + 1);
+    ) : (ds_oct === 4) ? (
+      ch[F_sin_coef + 0] = 32768;
+      ch[F_sin_amp + 0] = 32768;
+      ch[F_sin_time + 0] = 0;
+      ch[F_sin_coef + 1] = (200 + sv_idiv((4000 * ds_bd_tone), 256));
+      ch[F_sin_amp + 1] = sv_idiv((32768 * (128 + sv_idiv(ds_bd_env, 2))), 256);
+      ch[F_sin_time + 1] = 8;
+      ch[F_sin_coef + 2] = (100 + sv_idiv((2000 * ds_bd_tone), 256));
+      ch[F_sin_amp + 2] = sv_idiv((32768 * ds_bd_env), 256);
+      ch[F_sin_time + 2] = ((ch[F_sin_time + 1] + 1) + sv_idiv((6000 * ds_bd_len), 128));
+      ch[F_sin_coef + 3] = 0;
+      ch[F_sin_amp + 3] = 0;
+      ch[F_sin_time + 3] = ((ch[F_sin_time + 2] + 1) + sv_idiv((6000 * ds_bd_len), 128));
+    ) : (ds_oct === 5) ? (
+      ch[F_sin_coef + 0] = 32768;
+      ch[F_sin_amp + 0] = 32768;
+      ch[F_sin_time + 0] = 0;
+      ch[F_sin_coef + 1] = (200 + sv_idiv((4000 * ds_bd_tone), 256));
+      ch[F_sin_amp + 1] = sv_idiv((32768 * (128 + sv_idiv(ds_bd_env, 2))), 256);
+      ch[F_sin_time + 1] = 8;
+      ch[F_sin_coef + 2] = (90 + sv_idiv((2000 * ds_bd_tone), 256));
+      ch[F_sin_amp + 2] = sv_idiv((32768 * ds_bd_env), 256);
+      ch[F_sin_time + 2] = ((ch[F_sin_time + 1] + 1) + sv_idiv((6000 * ds_bd_len), 128));
+      ch[F_sin_coef + 3] = (400 + sv_idiv((15000 * ds_bd_tone), 256));
+      ch[F_sin_amp + 3] = 0;
+      ch[F_sin_time + 3] = ((ch[F_sin_time + 2] + 1) + sv_idiv((3000 * ds_bd_len), 128));
+    ) : (ds_oct === 6) ? (
+      ch[F_sin_coef + 0] = 32768;
+      ch[F_sin_amp + 0] = 0;
+      ch[F_sin_time + 0] = 0;
+      ch[F_sin_coef + 1] = (200 + sv_idiv((4000 * ds_bd_tone), 256));
+      ch[F_sin_amp + 1] = sv_idiv((32768 * (128 + sv_idiv(ds_bd_env, 2))), 256);
+      ch[F_sin_time + 1] = 8;
+      ch[F_sin_coef + 2] = (80 + sv_idiv((2000 * ds_bd_tone), 256));
+      ch[F_sin_amp + 2] = sv_idiv((32768 * ds_bd_env), 256);
+      ch[F_sin_time + 2] = ((ch[F_sin_time + 1] + 1) + sv_idiv((6000 * ds_bd_len), 128));
+      ch[F_sin_coef + 3] = 0;
+      ch[F_sin_amp + 3] = 0;
+      ch[F_sin_time + 3] = ((ch[F_sin_time + 2] + 1) + sv_idiv((6000 * ds_bd_len), 128));
+    ) : (ds_oct === 7) ? (
+      ch[F_sin_coef + 0] = 32768;
+      ch[F_sin_amp + 0] = 32768;
+      ch[F_sin_time + 0] = 0;
+      ch[F_sin_coef + 1] = (400 + sv_idiv((8000 * ds_bd_tone), 256));
+      ch[F_sin_amp + 1] = sv_idiv((32768 * (128 + sv_idiv(ds_bd_env, 2))), 256);
+      ch[F_sin_time + 1] = 8;
+      ch[F_sin_coef + 2] = (200 + sv_idiv((2000 * ds_bd_tone), 256));
+      ch[F_sin_amp + 2] = sv_idiv((32768 * ds_bd_env), 256);
+      ch[F_sin_time + 2] = ((ch[F_sin_time + 1] + 1) + sv_idiv((6000 * ds_bd_len), 128));
+      ch[F_sin_coef + 3] = 0;
+      ch[F_sin_amp + 3] = 0;
+      ch[F_sin_time + 3] = ((ch[F_sin_time + 2] + 1) + sv_idiv((6000 * ds_bd_len), 128));
+    ) : (ds_oct === 8) ? (
+      ch[F_sin_coef + 0] = 32768;
+      ch[F_sin_amp + 0] = 32768;
+      ch[F_sin_time + 0] = 0;
+      ch[F_sin_coef + 1] = (400 + sv_idiv((8000 * ds_bd_tone), 256));
+      ch[F_sin_amp + 1] = sv_idiv((20768 * (128 + sv_idiv(ds_bd_env, 2))), 256);
+      ch[F_sin_time + 1] = 8;
+      ch[F_sin_coef + 2] = (200 + sv_idiv((2000 * ds_bd_tone), 256));
+      ch[F_sin_amp + 2] = sv_idiv((10768 * ds_bd_env), 256);
+      ch[F_sin_time + 2] = ((ch[F_sin_time + 1] + 1) + sv_idiv((6000 * ds_bd_len), 128));
+      ch[F_sin_coef + 3] = 0;
+      ch[F_sin_amp + 3] = 0;
+      ch[F_sin_time + 3] = ((ch[F_sin_time + 2] + 1) + sv_idiv((6000 * ds_bd_len), 128));
+    ) : (ds_oct === 9) ? (
+      ch[F_sin_coef + 0] = (20 + sv_idiv((32768 * ds_bd_tone), 256));
+      ch[F_sin_amp + 0] = 32768;
+      ch[F_sin_time + 0] = 0;
+      ds_div = (2 + ds_nn);
+      ch[F_sin_coef + 1] = sv_idiv(ch[F_sin_coef + 0], ds_div);
+      ch[F_sin_amp + 1] = sv_idiv((sv_idiv((20 + 32768), ds_div) * ds_bd_env), 256);
+      ch[F_sin_time + 1] = (8 + sv_idiv((10000 * ds_bd_len), 128));
+      ch[F_sin_coef + 2] = 0;
+      ch[F_sin_amp + 2] = 0;
+      ch[F_sin_time + 2] = ((ch[F_sin_time + 1] + 1) + sv_idiv((10000 * ds_bd_len), 128));
+      ch[F_sin_coef + 3] = 0;
+      ch[F_sin_amp + 3] = 0;
+      ch[F_sin_time + 3] = (ch[F_sin_time + 2] + 1);
+    );
+    (ds_nn === 1) ? (
+      ch[F_sin_time + 1] += 50;
+      ch[F_sin_time + 2] += 50;
+      ch[F_sin_time + 3] += 50;
+    ) : (ds_nn === 2) ? (
+      ch[F_sin_time + 1] += 200;
+      ch[F_sin_time + 2] += 200;
+      ch[F_sin_time + 3] += 200;
+    ) : (ds_nn === 3) ? (
+      ch[F_sin_time + 1] += 400;
+      ch[F_sin_time + 2] += 400;
+      ch[F_sin_time + 3] += 400;
+    );
+  ) : (ds_nn === 4 || ds_nn === 5 || ds_nn === 6) ? (
+    ch[F_type] = 1;
+    ch[F_vel] = sv_idiv((ch[F_vel] * ctl_ht_vol), 256);
+    ch[F_ht] = 1;
+    ch[F_ht_q] = 20000;
+    ch[F_ht_coef + 0] = 22000;
+    ch[F_ht_coef + 1] = 22000;
+    ch[F_ht_coef + 2] = 22000;
+    ch[F_ht_coef + 3] = 0;
+    (ds_oct === 0) ? (
+      ch[F_ht_amp + 0] = 0;
+      ch[F_ht_time + 0] = 0;
+      ch[F_ht_amp + 1] = 32878;
+      ch[F_ht_time + 1] = (1 + sv_idiv((5000 * ds_ht_len), 128));
+      ch[F_ht_amp + 2] = 0;
+      ch[F_ht_time + 2] = (ch[F_ht_time + 1] + 1);
+      ch[F_ht_amp + 3] = 0;
+      ch[F_ht_time + 3] = ((ch[F_ht_time + 2] + 1) + 0);
+    ) : (ds_oct === 1) ? (
+      ch[F_ht_amp + 0] = 32768;
+      ch[F_ht_time + 0] = 0;
+      ch[F_ht_amp + 1] = 32878;
+      ch[F_ht_time + 1] = (1 + sv_idiv((5000 * ds_ht_len), 128));
+      ch[F_ht_amp + 2] = 1000;
+      ch[F_ht_time + 2] = (ch[F_ht_time + 1] + 1);
+      ch[F_ht_amp + 3] = 0;
+      ch[F_ht_time + 3] = ((ch[F_ht_time + 2] + 1) + 5000);
+    ) : (ds_oct === 2) ? (
+      ch[F_ht_amp + 0] = 32768;
+      ch[F_ht_time + 0] = 0;
+      ch[F_ht_amp + 1] = 0;
+      ch[F_ht_time + 1] = (1 + sv_idiv((1000 * ds_ht_len), 128));
+      ch[F_ht_amp + 2] = 32878;
+      ch[F_ht_time + 2] = (ch[F_ht_time + 1] + 1);
+      ch[F_ht_amp + 3] = 0;
+      ch[F_ht_time + 3] = ((ch[F_ht_time + 2] + 1) + sv_idiv((1000 * ds_ht_len), 128));
+    ) : (ds_oct === 3) ? (
+      ch[F_ht_amp + 0] = 32768;
+      ch[F_ht_time + 0] = 0;
+      ch[F_ht_amp + 1] = sv_idiv(32768, 4);
+      ch[F_ht_time + 1] = (1 + sv_idiv((3000 * ds_ht_len), 128));
+      ch[F_ht_amp + 2] = 0;
+      ch[F_ht_time + 2] = ((ch[F_ht_time + 1] + 1) + sv_idiv((50000 * ds_ht_len), 128));
+      ch[F_ht_amp + 3] = 0;
+      ch[F_ht_time + 3] = (ch[F_ht_time + 2] + 1);
+    ) : (ds_oct === 4) ? (
+      ch[F_ht_amp + 0] = 32768;
+      ch[F_ht_time + 0] = 0;
+      ch[F_ht_amp + 1] = sv_idiv(32768, 2);
+      ch[F_ht_time + 1] = (1 + sv_idiv((5000 * ds_ht_len), 128));
+      ch[F_ht_amp + 2] = 0;
+      ch[F_ht_time + 2] = ((ch[F_ht_time + 1] + 1) + sv_idiv((30000 * ds_ht_len), 128));
+      ch[F_ht_amp + 3] = 0;
+      ch[F_ht_time + 3] = (ch[F_ht_time + 2] + 1);
+    ) : (ds_oct === 5) ? (
+      ch[F_ht_amp + 0] = 0;
+      ch[F_ht_time + 0] = 0;
+      ch[F_ht_amp + 1] = 32768;
+      ch[F_ht_time + 1] = (1 + sv_idiv((2000 * ds_ht_len), 128));
+      ch[F_ht_amp + 2] = 0;
+      ch[F_ht_time + 2] = ((ch[F_ht_time + 1] + 1) + sv_idiv((2000 * ds_ht_len), 128));
+      ch[F_ht_amp + 3] = 0;
+      ch[F_ht_time + 3] = (ch[F_ht_time + 2] + 1);
+    ) : (ds_oct === 6) ? (
+      ch[F_ht_amp + 0] = 0;
+      ch[F_ht_time + 0] = 0;
+      ch[F_ht_amp + 1] = sv_idiv(32878, 3);
+      ch[F_ht_time + 1] = (1 + sv_idiv((30000 * ds_ht_len), 128));
+      ch[F_ht_amp + 2] = 32768;
+      ch[F_ht_time + 2] = ((ch[F_ht_time + 1] + 1) + sv_idiv((60000 * ds_ht_len), 128));
+      ch[F_ht_amp + 3] = 0;
+      ch[F_ht_time + 3] = ((ch[F_ht_time + 2] + 1) + sv_idiv((2000 * ds_ht_len), 128));
+    ) : (ds_oct === 7 || ds_oct === 8 || ds_oct === 9) ? (
+      ch[F_ht_amp + 0] = 32768;
+      ch[F_ht_time + 0] = 0;
+      ch[F_ht_amp + 1] = 0;
+      ch[F_ht_time + 1] = (1 + sv_idiv((2000 * ds_ht_len), 128));
+      ch[F_ht_amp + 2] = 32768;
+      (ds_oct === 8) ? (
+        ch[F_ht_amp + 2] = sv_idiv(ch[F_ht_amp + 2], 3);
+      );
+      (ds_oct === 9) ? (
+        ch[F_ht_amp + 2] = sv_idiv(ch[F_ht_amp + 2], 6);
+      );
+      ch[F_ht_time + 2] = ((ch[F_ht_time + 1] + 1) + sv_idiv((2000 * ds_ht_len), 128));
+      ch[F_ht_amp + 3] = 0;
+      ch[F_ht_time + 3] = ((ch[F_ht_time + 2] + 1) + sv_idiv((2000 * ds_ht_len), 128));
+    );
+    (ds_nn === 4) ? (
+      ch[F_ht_type] = 8;
+      ch[F_highpass] = 1;
+    ) : (ds_nn === 5) ? (
+      ch[F_ht_type] = 8;
+      ch[F_highpass] = 2;
+    ) : (ds_nn === 6) ? (
+      ch[F_ht_type] = 8;
+      ch[F_highpass] = 2;
+      ch[F_ht_time + 1] = sv_idiv(ch[F_ht_time + 1], 4);
+      ch[F_ht_time + 1] += 1;
+      ch[F_ht_time + 2] = sv_idiv(ch[F_ht_time + 2], 4);
+      ch[F_ht_time + 2] += 4;
+      ch[F_ht_time + 3] = sv_idiv(ch[F_ht_time + 3], 4);
+      ch[F_ht_time + 3] += 8;
+    );
+  ) : (ds_nn === 7 || ds_nn === 8 || ds_nn === 9 || ds_nn === 10 || ds_nn === 11) ? (
+    ch[F_type] = 2;
+    ch[F_vel] = sv_idiv((ch[F_vel] * ctl_sd_vol), 256);
+    ch[F_ht] = 1;
+    ((ds_nn - 7) & 1) ? (
+      ch[F_ht_type] = 1;
+    ) : (
+      ch[F_ht_type] = 0;
+    );
+    (ds_nn === 11) ? (
+      ch[F_ht_random_type] = 1;
+      ch[F_ht_random] = 1;
+      ch[F_ht_type] = 0;
+    );
+    (ds_nn === 10) ? (
+      ch[F_ht_random_type] = 1;
+      ch[F_ht_random] = 0;
+      ch[F_ht_type] = 0;
+    );
+    (ds_nn === 9) ? (
+      ch[F_ht_q] = 40000;
+    ) : (
+      ch[F_ht_q] = 20000;
+    );
+    (ds_oct === 0) ? (
+      ch[F_ht_coef + 0] = (100 + sv_idiv((22000 * ds_sd_tone), 256));
+      ch[F_ht_amp + 0] = 32768;
+      ch[F_ht_time + 0] = 0;
+      ch[F_ht_coef + 1] = ch[F_ht_coef + 0];
+      ch[F_ht_amp + 1] = 32768;
+      ch[F_ht_time + 1] = (1 + sv_idiv((8000 * ds_sd_len), 128));
+      ch[F_ht_coef + 2] = ch[F_ht_coef + 0];
+      ch[F_ht_amp + 2] = 5000;
+      ch[F_ht_time + 2] = (ch[F_ht_time + 1] + 1);
+      ch[F_ht_coef + 3] = ch[F_ht_coef + 0];
+      ch[F_ht_amp + 3] = 0;
+      ch[F_ht_time + 3] = ((ch[F_ht_time + 2] + 1) + sv_idiv((30000 * ds_sd_len), 128));
+    ) : (ds_oct === 1) ? (
+      ch[F_ht_coef + 0] = (100 + sv_idiv((22000 * ds_sd_tone), 256));
+      ch[F_ht_amp + 0] = 32768;
+      ch[F_ht_time + 0] = 0;
+      ch[F_ht_coef + 1] = 0;
+      ch[F_ht_amp + 1] = 0;
+      ch[F_ht_time + 1] = (1 + sv_idiv((10000 * ds_sd_len), 128));
+      ch[F_ht_coef + 2] = 0;
+      ch[F_ht_amp + 2] = 0;
+      ch[F_ht_time + 2] = (ch[F_ht_time + 1] + 1);
+      ch[F_ht_coef + 3] = 0;
+      ch[F_ht_amp + 3] = 0;
+      ch[F_ht_time + 3] = (ch[F_ht_time + 2] + 1);
+    ) : (ds_oct === 2 || ds_oct === 3) ? (
+      ch[F_ht_coef + 0] = (100 + sv_idiv((22000 * ds_sd_tone), 256));
+      ch[F_ht_amp + 0] = 32768;
+      ch[F_ht_time + 0] = 0;
+      ch[F_ht_coef + 1] = 100;
+      ch[F_ht_amp + 1] = 0;
+      ch[F_ht_time + 1] = (1 + sv_idiv((5000 * ds_sd_len), 128));
+      ch[F_ht_coef + 2] = (100 + sv_idiv((11000 * ds_sd_tone), 256));
+      ch[F_ht_amp + 2] = 20000;
+      (ds_oct === 3) ? (
+        ch[F_ht_time + 2] = ((ch[F_ht_time + 1] + 1) + sv_idiv((5000 * ds_sd_len), 128));
+      ) : (
+        ch[F_ht_time + 2] = ((ch[F_ht_time + 1] + 1) + sv_idiv((12000 * ds_sd_len), 128));
+      );
+      ch[F_ht_coef + 3] = 0;
+      ch[F_ht_amp + 3] = 0;
+      (ds_oct === 3) ? (
+        ch[F_ht_time + 3] = ((ch[F_ht_time + 2] + 1) + sv_idiv((5000 * ds_sd_len), 128));
+      ) : (
+        ch[F_ht_time + 3] = ((ch[F_ht_time + 2] + 1) + sv_idiv((15000 * ds_sd_len), 128));
+      );
+    ) : (ds_oct === 4 || ds_oct === 5) ? (
+      ch[F_ht_coef + 0] = (100 + sv_idiv((22000 * ds_sd_tone), 256));
+      ch[F_ht_amp + 0] = 32768;
+      ch[F_ht_time + 0] = 0;
+      (ds_oct === 4) ? (
+        ch[F_ht_coef + 1] = sv_idiv(ch[F_ht_coef + 0], 2);
+      ) : (
+        ch[F_ht_coef + 1] = ch[F_ht_coef + 0];
+      );
+      ch[F_ht_amp + 1] = sv_idiv(32768, 2);
+      ch[F_ht_time + 1] = (1 + sv_idiv((10000 * ds_sd_len), 128));
+      (ds_oct === 4) ? (
+        ch[F_ht_coef + 2] = sv_idiv(ch[F_ht_coef + 1], 2);
+      ) : (
+        ch[F_ht_coef + 2] = ch[F_ht_coef + 0];
+      );
+      ch[F_ht_amp + 2] = sv_idiv(32768, 4);
+      ch[F_ht_time + 2] = ((ch[F_ht_time + 1] + 1) + sv_idiv((10000 * ds_sd_len), 128));
+      (ds_oct === 4) ? (
+        ch[F_ht_coef + 3] = 1;
+      ) : (
+        ch[F_ht_coef + 3] = ch[F_ht_coef + 0];
+      );
+      ch[F_ht_amp + 3] = 0;
+      ch[F_ht_time + 3] = ((ch[F_ht_time + 2] + 1) + sv_idiv((15000 * ds_sd_len), 128));
+    ) : (ds_oct === 6) ? (
+      ch[F_ht_coef + 0] = (100 + sv_idiv((22000 * ds_sd_tone), 256));
+      ch[F_ht_amp + 0] = 32768;
+      ch[F_ht_time + 0] = 0;
+      ch[F_ht_coef + 1] = ch[F_ht_coef + 0];
+      ch[F_ht_amp + 1] = 5000;
+      ch[F_ht_time + 1] = (1 + sv_idiv((5000 * ds_sd_len), 128));
+      ch[F_ht_coef + 2] = ch[F_ht_coef + 0];
+      ch[F_ht_amp + 2] = 2000;
+      ch[F_ht_time + 2] = ((ch[F_ht_time + 1] + 1) + sv_idiv((10000 * ds_sd_len), 128));
+      ch[F_ht_coef + 3] = ch[F_ht_coef + 0];
+      ch[F_ht_amp + 3] = 0;
+      ch[F_ht_time + 3] = ((ch[F_ht_time + 2] + 1) + sv_idiv((20000 * ds_sd_len), 128));
+    ) : (ds_oct === 7) ? (
+      ch[F_ht_coef + 0] = 1;
+      ch[F_ht_amp + 0] = 0;
+      ch[F_ht_time + 0] = 0;
+      ch[F_ht_coef + 1] = (100 + sv_idiv((22000 * ds_sd_tone), 256));
+      ch[F_ht_amp + 1] = 32768;
+      ch[F_ht_time + 1] = (1 + sv_idiv((5000 * ds_sd_len), 128));
+      ch[F_ht_coef + 2] = 0;
+      ch[F_ht_amp + 2] = 0;
+      ch[F_ht_time + 2] = ((ch[F_ht_time + 1] + 1) + sv_idiv((5000 * ds_sd_len), 128));
+      ch[F_ht_coef + 3] = 0;
+      ch[F_ht_amp + 3] = 0;
+      ch[F_ht_time + 3] = (ch[F_ht_time + 2] + 1);
+    ) : (ds_oct === 8 || ds_oct === 9) ? (
+      ch[F_ht_coef + 0] = (100 + sv_idiv((22000 * ds_sd_tone), 256));
+      ch[F_ht_amp + 0] = 32768;
+      ch[F_ht_time + 0] = 0;
+      ch[F_ht_coef + 1] = 0;
+      (ds_oct === 8) ? (
+        ch[F_ht_amp + 1] = 0;
+      ) : (
+        ch[F_ht_amp + 1] = 32768;
+      );
+      ch[F_ht_time + 1] = (1 + sv_idiv((2000 * ds_sd_len), 128));
+      ch[F_ht_coef + 2] = (100 + sv_idiv((22000 * ds_sd_tone), 256));
+      ch[F_ht_amp + 2] = 32768;
+      ch[F_ht_time + 2] = (ch[F_ht_time + 1] + 1);
+      ch[F_ht_coef + 3] = 0;
+      (ds_oct === 8) ? (
+        ch[F_ht_amp + 3] = 0;
+      ) : (
+        ch[F_ht_amp + 3] = 32768;
+      );
+      ch[F_ht_time + 3] = ((ch[F_ht_time + 2] + 1) + sv_idiv((2000 * ds_sd_len), 128));
+    );
+  );
+  no_active = 0;
+);
+
+function ds_clean() local(c)
+(
+  c = 0; loop(MAXV, ds_reset_voice(VOX + c * VSTRIDE); c += 1; );
+  no_active = 1;
+  rs_on ? rs_reset();
+);
+
+// ---- one voice into RBUF[0..n): bass drum oscillator
+function ds_render_bd(ch, n) local(i, cnt, sp, s0, s1, coef, cd, amp, ad, ci, iv, go)
+(
+  ch[F_sin_point] < 0 ? (
+    ch[F_sin_point] = 0;
+    ch[F_sin_point_counter] = ch[F_sin_time + 1] - ch[F_sin_time];
+    ch[F_sin_point_coef_delta] = sv_idiv((ch[F_sin_coef + 1] - ch[F_sin_coef]) * 32768, ch[F_sin_point_counter]);
+    ch[F_sin_point_coef] = ch[F_sin_coef] * 32768;
+    ch[F_sin_point_amp_delta] = sv_idiv((ch[F_sin_amp + 1] - ch[F_sin_amp]) * 32768, ch[F_sin_point_counter]);
+    ch[F_sin_point_amp] = ch[F_sin_amp] * 32768;
+  );
+  sp = ch[F_sin_point]; cnt = ch[F_sin_point_counter];
+  coef = ch[F_sin_point_coef]; cd = ch[F_sin_point_coef_delta];
+  amp = ch[F_sin_point_amp]; ad = ch[F_sin_point_amp_delta];
+  s0 = ch[F_sin_state]; s1 = ch[F_sin_state + 1];
+  i = 0; go = 1;
+  while (go) (
+    while (i < n && cnt > 0) (
+      ci = floor(coef / 32768);
+      s0 = w32(s0 - floor(w32(ci * s1) / 32768));
+      s1 = w32(s1 + floor(w32(ci * s0) / 32768));
+      iv = floor(w32(s1 * floor(amp / 32768)) / 32768);
+      RBUF[i] = sv_f32(iv) / 32768;
+      coef = w32(coef + cd); amp = w32(amp + ad);
+      cnt -= 1; i += 1;
+    );
+    cnt > 0 ? ( go = 0; ) : (
+      sp += 1;
+      sp > 2 ? (
+        ch[F_playing] = 0;
+        while (i < n) ( RBUF[i] = 0; i += 1; );
+        go = 0;
+      ) : (
+        cnt = ch[F_sin_time + sp + 1] - ch[F_sin_time + sp];
+        cd = cnt != 0 ? sv_idiv((ch[F_sin_coef + sp + 1] - ch[F_sin_coef + sp]) * 32768, cnt) : 0;
+        ad = cnt != 0 ? sv_idiv((ch[F_sin_amp + sp + 1] - ch[F_sin_amp + sp]) * 32768, cnt) : 0;
+      );
+    );
+  );
+  ch[F_sin_point] = sp; ch[F_sin_point_counter] = cnt;
+  ch[F_sin_point_coef] = coef; ch[F_sin_point_coef_delta] = cd;
+  ch[F_sin_point_amp] = amp; ch[F_sin_point_amp_delta] = ad;
+  ch[F_sin_state] = s0; ch[F_sin_state + 1] = s1;
+);
+
+// hi-hat / snare: noise (+ integer state-variable filter)
+function ds_render_ht(ch, n) local(i, cnt, sp, coef, cd, amp, ad, ci, iv, go, q, type, d1, d2, low, high, band)
+(
+  q = ch[F_ht_q]; type = ch[F_ht_type];
+  d1 = ch[F_ht_state]; d2 = ch[F_ht_state + 1];
+  ch[F_ht_point] < 0 ? (
+    ch[F_ht_point] = 0;
+    ch[F_ht_point_counter] = ch[F_ht_time + 1] - ch[F_ht_time];
+    ch[F_ht_point_coef_delta] = sv_idiv((ch[F_ht_coef + 1] - ch[F_ht_coef]) * 32768, ch[F_ht_point_counter]);
+    ch[F_ht_point_coef] = ch[F_ht_coef] * 32768;
+    ch[F_ht_point_amp_delta] = sv_idiv((ch[F_ht_amp + 1] - ch[F_ht_amp]) * 32768, ch[F_ht_point_counter]);
+    ch[F_ht_point_amp] = ch[F_ht_amp] * 32768;
+  );
+  sp = ch[F_ht_point]; cnt = ch[F_ht_point_counter];
+  coef = ch[F_ht_point_coef]; cd = ch[F_ht_point_coef_delta];
+  amp = ch[F_ht_point_amp]; ad = ch[F_ht_point_amp_delta];
+  i = 0; go = 1;
+  while (go) (
+    type == 8 ? (
+      while (i < n && cnt > 0) (
+        iv = ds_random(ch) * 2 - 32768;
+        iv = floor(w32(iv * floor(amp / 65536)) / 16384);
+        RBUF[i] = sv_f32(iv) / 32768;
+        amp = w32(amp + ad);
+        cnt -= 1; i += 1;
+      );
+    ) : (
+      while (i < n && cnt > 0) (
+        ci = floor(coef / 32768);
+        iv = sv_idiv(ds_random(ch) * 2 - 32768, 2);
+        low = w32(d2 + floor(w32(ci * d1) / 32768));
+        high = w32(w32(iv - low) - floor(w32(q * d1) / 32768));
+        band = w32(floor(w32(ci * high) / 32768) + d1);
+        d1 = band; d2 = low;
+        iv = type == 0 ? band : high;
+        iv = w32(iv * 2);
+        iv = floor(w32(iv * floor(amp / 65536)) / 16384);
+        RBUF[i] = sv_f32(iv) / 32768;
+        coef = w32(coef + cd); amp = w32(amp + ad);
+        cnt -= 1; i += 1;
+      );
+    );
+    cnt > 0 ? ( go = 0; ) : (
+      sp += 1;
+      sp > 2 ? (
+        ch[F_playing] = 0;
+        while (i < n) ( RBUF[i] = 0; i += 1; );
+        go = 0;
+      ) : (
+        cnt = ch[F_ht_time + sp + 1] - ch[F_ht_time + sp];
+        cd = cnt != 0 ? sv_idiv((ch[F_ht_coef + sp + 1] - ch[F_ht_coef + sp]) * 32768, cnt) : 0;
+        ad = cnt != 0 ? sv_idiv((ch[F_ht_amp + sp + 1] - ch[F_ht_amp + sp]) * 32768, cnt) : 0;
+      );
+    );
+  );
+  ch[F_ht_point] = sp; ch[F_ht_point_counter] = cnt;
+  ch[F_ht_point_coef] = coef; ch[F_ht_point_coef_delta] = cd;
+  ch[F_ht_point_amp] = amp; ch[F_ht_point_amp_delta] = ad;
+  ch[F_ht_state] = d1; ch[F_ht_state + 1] = d2;
+);
+
+// psynth_renderbuf2output( retval, outs, 2, 0, n, RBUF, NULL, n, volume, pan, ... ) into dL / dR
+function ds_rb2out(retval, dL, dR, n, volume, pan, ch) local(empty, smoothing, chn, out, vol, tgt, ptr, size, i, v, v2, t, vol2)
+(
+  empty = retval == 0 || retval == 2;
+  smoothing = 0;
+  chn = 0;
+  loop(2,
+    out = chn ? dR : dL;
+    vol = volume;
+    pan != 32768 ? (
+      pan < 32768 ? (
+        chn == 1 ? ( pan < 0 ? ( pan = 0; ); vol = floor(volume * pan / 32768); );
+      ) : (
+        chn == 0 ? ( pan > 65536 ? ( pan = 65536; ); vol = floor(volume * (32768 - (pan - 32768)) / 32768); );
+      );
+    );
+    ch[F_start] ? ( ch[F_sm_v + chn] = vol / 32768; ch[F_sm_v2 + chn] = vol / 32768; );
+    tgt = vol / 32768;
+    v = ch[F_sm_v + chn]; v2 = ch[F_sm_v2 + chn];
+    ptr = 0;
+    while (ptr < n && abs(sv_f32(v2 - tgt)) > 1 / 32768) (
+      size = min(64, n - ptr);
+      smoothing = 1;
+      i = ptr;
+      loop(size,
+        v = sv_f32(sv_f32(tgt * sm_a0) + sv_f32(v * sm_b1));
+        v2 = sv_f32(sv_f32(v * sm_a0) + sv_f32(v2 * sm_b1));
+        t = sv_f32(RBUF[i] * v2);
+        out[i] = empty ? t : sv_f32(out[i] + t);
+        i += 1;
+      );
+      ptr += size;
+    );
+    ch[F_sm_v + chn] = v; ch[F_sm_v2 + chn] = v2;
+    ptr < n ? (
+      i = ptr;
+      vol === 32768 ? (
+        empty ? ( loop(n - ptr, out[i] = RBUF[i]; i += 1; ); ) : ( loop(n - ptr, out[i] = sv_f32(out[i] + RBUF[i]); i += 1; ); );
+      ) : vol === 0 ? (
+        empty ? ( loop(n - ptr, out[i] = 0; i += 1; ); );
+      ) : (
+        vol2 = vol / 32768;
+        empty ? ( loop(n - ptr, out[i] = sv_f32(RBUF[i] * vol2); i += 1; ); )
+              : ( loop(n - ptr, out[i] = sv_f32(out[i] + sv_f32(RBUF[i] * vol2)); i += 1; ); );
+      );
+    );
+    chn += 1;
+  );
+  ch[F_start] = 0;
+  (empty && volume == 0 && !smoothing) ? 2 : 1;
+);
+
+// spline of psynth_resampler_end() (PSYNTH_RESAMP_INTERP_SPLINE)
+function rs_spline(buf, p, mu) local(v0, v1, v2, v3, a, b, c2, t1, t2)
+(
+  v0 = buf[p - 1]; v1 = buf[p]; v2 = buf[p + 1]; v3 = buf[p + 2];
+  ffm ? (
+    // official x86_64 binary (-ffast-math): ((mu*0.5 * (3*(v1-v2) + (v3-v0)) - (5*v1 + v3)*0.5) + (2*v2 + v0)) * mu ...
+    a = sv_f32(sv_f32(3 * sv_f32(v1 - v2)) + sv_f32(v3 - v0));
+    t1 = sv_f32(sv_f32(sv_ftz(mu * 0.5) * a) - sv_ftz(sv_f32(sv_f32(5 * v1) + v3) * 0.5));
+    t1 = sv_f32(t1 + sv_f32(sv_f32(2 * v2) + v0));
+    c2 = sv_ftz(sv_f32(v2 - v0) * 0.5);
+    sv_f32(sv_f32(sv_f32(sv_f32(t1 * mu) + c2) * mu) + v1);
+  ) : (
+  a = sv_ftz(sv_f32(sv_f32(sv_f32(3 * sv_f32(v1 - v2)) - v0) + v3) / 2);
+  t1 = sv_f32(sv_f32(2 * v2) + v0);
+  t2 = sv_ftz(sv_f32(sv_f32(5 * v1) + v3) / 2);
+  b = sv_f32(t1 - t2);
+  c2 = sv_ftz(sv_f32(v2 - v0) / 2);
+  sv_f32(sv_f32(sv_f32(sv_f32(sv_f32(sv_f32(a * mu) + b) * mu) + c2) * mu) + v1);
+  );
+);
+
+// ---- one SunVox render call (PS_CMD_RENDER_REPLACE) for output frames [off, off + n)
+function ds_render(off, n) local(rf, dL, dR, retval, c, ch, volume, pan, ifp, last, i, pfp, filled, hp, j, v)
+(
+  rs_on ? (
+    // psynth_resampler_begin( r, 0, n )
+    ifp = n * rs_ratio;
+    last = floor(sv_u32(rs_ptr + ifp - rs_ratio) / 65536) + 2;
+    rf = (last + 1 - 4) & 65535;
+    dL = RS_L + 4; dR = RS_R + 4;
+  ) : (
+    rf = n; dL = OUT_L + off; dR = OUT_R + off;
+  );
+  retval = 0;
+  no_active = 1;
+  c = 0;
+  loop(ctl_channels,
+    ch = VOX + c * VSTRIDE;
+    ch[F_playing] ? (
+      no_active = 0;
+      ch[F_bd] ? ds_render_bd(ch, rf);
+      ch[F_ht] ? ds_render_ht(ch, rf);
+      i = 0;
+      loop(ch[F_highpass],
+        hp = ch[F_hp_prev + i]; j = 0;
+        loop(rf, v = RBUF[j]; RBUF[j] = sv_ftz(sv_f32(v - hp) / 2); hp = v; j += 1; );
+        ch[F_hp_prev + i] = hp;
+        i += 1;
+      );
+      ch[F_playing] == 0 ? ( ch[F_id] = -1; );
+      pan = ctl_pan + (ch[F_local_pan] - 128);
+      ch[F_type] == 0 ? ( pan += ctl_bd_pan - 128; ) : ch[F_type] == 1 ? ( pan += ctl_ht_pan - 128; ) : ch[F_type] == 2 ? ( pan += ctl_sd_pan - 128; );
+      volume = floor(ctl_volume * ch[F_vel] / 2);
+      retval = ds_rb2out(retval, dL, dR, rf, volume, pan * 256, ch);
+    );
+    c += 1;
+  );
+  rs_on ? (
+    // psynth_resampler_end( r, retval, bufs, outputs, 2, off )
+    filled = retval;
+    (filled == 1 || filled == 3) ? ( rs_state = 1; );
+    rs_state ? (
+      filled == 0 ? ( memset(RS_L + 4, 0, rf); memset(RS_R + 4, 0, rf); );
+      RS_L[0] = rs_tl0; RS_L[1] = rs_tl1; RS_L[2] = rs_tl2; RS_L[3] = rs_tl3;
+      RS_R[0] = rs_tr0; RS_R[1] = rs_tr1; RS_R[2] = rs_tr2; RS_R[3] = rs_tr3;
+      pfp = rs_ptr; i = 0;
+      loop(n,
+        OUT_L[off + i] = rs_spline(RS_L, floor(pfp / 65536), (pfp & 65535) / 65536);
+        OUT_R[off + i] = rs_spline(RS_R, floor(pfp / 65536), (pfp & 65535) / 65536);
+        pfp += rs_ratio; i += 1;
+      );
+      rf ? (
+        rs_tl0 = RS_L[rf]; rs_tl1 = RS_L[rf + 1]; rs_tl2 = RS_L[rf + 2]; rs_tl3 = RS_L[rf + 3];
+        rs_tr0 = RS_R[rf]; rs_tr1 = RS_R[rf + 1]; rs_tr2 = RS_R[rf + 2]; rs_tr3 = RS_R[rf + 3];
+      );
+      retval = 1;
+      rs_ptr = sv_u32(rs_ptr + ifp - rf * 65536);
+      ((filled == 0 || filled == 2) && rf >= 4) ? rs_reset();
+    ) : (
+      retval = 0;
+    );
+  );
+  retval == 0 ? ( memset(OUT_L + off, 0, n); memset(OUT_R + off, 0, n); );
+);
+
+@slider
+sv_exact = sv_prec < 0.5 || sv_prec >= 1.5;
+ffm = sv_prec >= 1.5;
+ctl_volume = floor(sv_vol + 0.5);
+ctl_pan = floor(sv_pan_ui + 0.5) + 128;
+ctl_channels = max(1, min(8, floor(sv_poly + 0.5)));
+ctl_bd_vol = floor(sv_bd_vol + 0.5);
+ctl_bd_env = floor(sv_bd_power + 0.5);
+ctl_bd_tone = floor(sv_bd_tone + 0.5);
+ctl_bd_length = floor(sv_bd_len + 0.5);
+ctl_ht_vol = floor(sv_hh_vol + 0.5);
+ctl_ht_length = floor(sv_hh_len + 0.5);
+ctl_sd_vol = floor(sv_sd_vol + 0.5);
+ctl_sd_tone = floor(sv_sd_tone + 0.5);
+ctl_sd_length = floor(sv_sd_len + 0.5);
+ctl_bd_pan = floor(sv_bd_pan_ui + 0.5) + 128;
+ctl_ht_pan = floor(sv_hh_pan_ui + 0.5) + 128;
+ctl_sd_pan = floor(sv_sd_pan_ui + 0.5) + 128;
+
+@block
+qn = 0;
+while (midirecv(ofs, m1, m2, m3)) (
+  qn < QMAX ? ( Q_OFS[qn] = ofs; Q_M1[qn] = m1; Q_M2[qn] = m2; Q_M3[qn] = m3; qn += 1; );
+  midisend(ofs, m1, m2, m3);
+);
+nblk = min(samplesblock, BLKMAX);
+pos = 0; qi = 0;
+while (pos < nblk) (
+  while (qi < qn && Q_OFS[qi] <= pos) (
+    st = Q_M1[qi] & 240; mch = Q_M1[qi] & 15;
+    (st == 144 && Q_M3[qi] > 0) ? (
+      ds_note_on(mch * 128 + Q_M2[qi], Q_M2[qi], Q_M3[qi]);
+    ) : (st == 176 && Q_M2[qi] == 120) ? (
+      ds_clean();
+    );
+    qi += 1;
+  );
+  nxt = nblk;
+  (qi < qn && Q_OFS[qi] < nxt) ? ( nxt = Q_OFS[qi]; );
+  nxt - pos > SEGMAX ? ( nxt = pos + SEGMAX; );
+  ds_render(pos, nxt - pos);
+  pos = nxt;
+);
+spos = 0;
+
+@sample
+spos < BLKMAX ? (
+  spl0 = OUT_L[spos]; spl1 = OUT_R[spos];
+) : ( spl0 = spl1 = 0; );
+spos += 1;
+// ---------------------------------------------------------------------------------------
+// SunVox library: Copyright (c) 2007-2025 Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+// and associated documentation files (the "Software"), to deal in the Software without
+// restriction, including without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions: The above copyright
+// notice and this permission notice shall be included in all copies or substantial portions of
+// the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+// PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+// LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.

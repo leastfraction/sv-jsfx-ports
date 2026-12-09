@@ -1,0 +1,167 @@
+desc:SunVox Pitch Shifter (port)
+tags:pitch shift sunvox
+//author: JSFX port for J. D., from SunVox library source psynths_pitch_shifter.cpp
+//
+// Port of the SunVox "Pitch shifter" module (SunVox library (c) 2007-2025 Alexander Zolotov,
+// WarmPlace.ru, MIT license - see notice at the end of this file).
+//
+// Two-grain delay-line pitch shifter. The input is written into a circular buffer; two read heads,
+// half a grain apart, move through the last grain at speed (pitch ratio - 1) relative to the write
+// head (32.15 fixed point) and are cross-faded with a triangular window (HQ: linear interpolation
+// between buffer samples; LQ: none). Feedback adds the output back into the buffer.
+// Pitch: semitone = 10, octave = 120, -600..+600 (shown as SunVox shows it). "Pitch scale" (0..200 %)
+// multiplies the pitch; the ratio comes from SunVox's own frequency table (integer maths, as SunVox).
+// Grain size: 0..256 = up to srate/4 frames (min srate/5512).
+// "Bypass if pitch=0": when the pitch ratio is 1 and Feedback is 0, cross-fades to the dry input
+// (slow: 1 s, fast: 0.25 s) and back when the pitch changes.
+// MIDI: a note-on sets Pitch so that the note's pitch relative to C5 (MIDI note 60) becomes the shift
+// (SunVox's note-receiver behaviour, divided by Pitch scale); the Pitch slider follows. Notes off are ignored.
+// Buffer: round_up_pow2(2 * floor(srate/4)) frames per channel (32768 @44.1/48k, 65536 @96k,
+// 131072 @192k); peak memory = 2 buffers + MIDI queue (sv_memtop, see NOTES.md).
+// Mono modes process the left input only and send the result to both outputs.
+// Precision: the bit-exact modes emulate every float32 operation; the official x86_64 SunVox binary
+// computes this module in source order, so "source order" and "official build" are identical here.
+// The input is treated as always present (as when SunVox's Input module feeds the module), so SunVox's
+// stop-on-silent-input shortcut never triggers.
+
+slider1:sv_vol=256<0,512,1>Volume
+slider2:sv_pitch_ui=0<-600,600,1>Pitch (semitone = 10)
+slider3:sv_scale=100<0,200,1>Pitch scale (%)
+slider4:sv_fb=0<0,256,1>Feedback
+slider5:sv_grain=64<0,256,1>Grain size
+slider6:sv_mode=0<0,3,1{HQ,HQmono,LQ,LQmono}>Mode
+slider7:sv_ret=0<0,2,1{off,slow transition,fast transition}>Bypass if pitch=0
+slider8:sv_prec=2<0,2,1{bit-exact: source order (strict IEEE build),fast (double),bit-exact: official SunVox x86_64 build (= source order here)}>Precision
+
+in_pin:left input
+in_pin:right input
+out_pin:left output
+out_pin:right output
+
+import sunvox_lib/sv_common.jsfx-inc
+import sunvox_lib/sv_tables.jsfx-inc
+
+@init
+sr_i = floor(srate + 0.5);
+FT = 0;                                   // g_linear_freq_tab[768]
+max_grain = floor(sr_i / 4);
+min_grain = floor(sr_i / 5512);
+buf_size = 1; while (buf_size < max_grain * 2) ( buf_size *= 2; );   // round_to_power_of_two()
+BUF0 = 1024; BUF1 = BUF0 + buf_size;
+sv_memtop = BUF1 + buf_size;
+freembuf(sv_memtop);
+memset(0, 0, sv_memtop);
+sv_fill_freq_tab(FT);
+buf_ptr = 0; out_ptr = 0; out_delta = 0;
+mix_step0 = floor(32768 * 32768 / sr_i);
+MIXMAX = 32768 * 32768;
+setup_done = 0; recalc_req = 0;
+
+// recalc_delta(): ratio from the frequency table, 32.15 fixed point, minus 1.0
+function ps_recalc() local(pitch, base_freq, freq, t)
+(
+  pitch = ctl_pitch - 600;
+  base_freq = sv_get_freq(FT, 3840);
+  t = sv_idiv(sv_idiv(pitch * ctl_scale * 64, 100), 10);            // ((pitch*scale*64)/100)/10
+  freq = sv_get_freq(FT, 3840 - t);
+  out_delta = floor(freq * 32768 / base_freq) - 32768;            // positive operands: floor = C division
+);
+function ps_set_mix() ( mix = MIXMAX; (ctl_ret && out_delta == 0 && ctl_fb == 0) ? mix = 0; );
+
+@slider
+sv_exact = sv_prec < 0.5 || sv_prec >= 1.5;
+ctl_vol = floor(sv_vol + 0.5);
+new_pitch = floor(sv_pitch_ui + 0.5) + 600;
+new_scale = floor(sv_scale + 0.5);
+ctl_fb = floor(sv_fb + 0.5);
+ctl_grain = floor(sv_grain + 0.5);
+ctl_mode = max(0, min(3, floor(sv_mode + 0.5)));
+ctl_ret = max(0, min(2, floor(sv_ret + 0.5)));
+(new_pitch != ctl_pitch || new_scale != ctl_scale) ? recalc_req = 1;   // SET_CONTROLLER 1 / 2
+ctl_pitch = new_pitch; ctl_scale = new_scale;
+!setup_done ? (                            // PS_CMD_SETUP_FINISHED
+  ps_recalc(); ps_set_mix(); recalc_req = 0; setup_done = 1;
+);
+mono = ctl_mode == 1 || ctl_mode == 3;
+hq = ctl_mode <= 1;
+fbf = ctl_fb; volf = ctl_vol;
+
+@block
+// MIDI note-on -> Pitch (PS_CMD_NOTE_ON / SET_FREQ). Applied at the block start.
+while (midirecv(ofs, m1, m2, m3)) (
+  ((m1 & 240) == 144 && m3 > 0) ? (
+    sc = max(1, ctl_scale);
+    np = sv_idiv(sv_idiv((15360 - (30720 - m2 * 256)) * 1000, sc), 256) + 600;   // (NOTE_TO_PITCH(60) - pitch)*10*100/scale/256
+    np != ctl_pitch ? (
+      ctl_pitch = np; recalc_req = 1;
+      sv_pitch_ui = np - 600; sliderchange(sv_pitch_ui);
+    );
+  );
+  midisend(ofs, m1, m2, m3);
+);
+// start of a SunVox render call
+recalc_req ? ( ps_recalc(); recalc_req = 0; );
+len = floor(ctl_grain * max_grain / 256);
+len < min_grain ? len = min_grain;
+len2 = floor(len / 2);
+len3 = len2 * 32768;
+mask = buf_size - 1;
+mix_target = MIXMAX; mix_step = mix_step0;
+ctl_ret ? (
+  (out_delta == 0 && ctl_fb == 0) ? mix_target = 0;
+  ctl_ret == 2 ? mix_step *= 4;
+);
+nch = mono ? 1 : 2;
+
+@sample
+in0 = sv_ftz(sv_f32(spl0)); in1 = sv_ftz(sv_f32(spl1));    // host doubles -> float32 (+DAZ)
+// read-head position (shared by both channels)
+out_ptr > 0 ? ( out_ptr -= sv_udiv(out_ptr, len3) * len3; ) : ( while (out_ptr < 0) ( out_ptr += len3; ); );
+op2 = floor(out_ptr / 32768);
+op3 = (buf_ptr - len2 + op2 + buf_size) & mask;
+op4 = (op3 - len2 + buf_size) & mask;
+hq ? ( fc1 = out_ptr & 32767; fc2 = 32768 - fc1; );
+wc1 = floor(op2 * 32768 / len2); wc2 = 32768 - wc1;
+mixv = floor(mix / 32768);
+c = 0;
+loop(nch,
+  B = c ? BUF1 : BUF0;
+  x = c ? in1 : in0;
+  B[buf_ptr] = x;
+  hq ? (
+    v1 = sv_ftz(sv_f32(sv_f32(B[op3] * fc2) + sv_f32(B[(op3 + 1) & mask] * fc1)) / 32768);
+    v2 = sv_ftz(sv_f32(sv_f32(B[op4] * fc2) + sv_f32(B[(op4 + 1) & mask] * fc1)) / 32768);
+    v = sv_ftz(sv_f32(sv_f32(v1 * wc2) + sv_f32(v2 * wc1)) / 32768);
+  ) : (
+    v = sv_ftz(sv_f32(sv_f32(B[op3] * wc2) + sv_f32(B[op4] * wc1)) / 32768);
+  );
+  ctl_fb ? ( B[buf_ptr] = sv_f32(B[buf_ptr] + sv_ftz(sv_f32(v * fbf) / 256)); );
+  ctl_vol != 256 ? ( v = sv_ftz(sv_f32(v * volf) / 256); );
+  // dry/wet transition ("Bypass if pitch=0")
+  (mix == mix_target && mix == 0) ? ( v = x; ) : (mix != mix_target || mix < MIXMAX) ? (
+    v = sv_f32(sv_ftz(sv_f32(v * mixv) / 32768) + sv_ftz(sv_f32(x * (32768 - mixv)) / 32768));
+  );
+  c ? ( o1 = v; ) : ( o0 = v; );
+  c += 1;
+);
+mix != mix_target ? (
+  mix < mix_target ? ( mix += mix_step; mix >= mix_target ? mix = mix_target; )
+                   : ( mix -= mix_step; mix < mix_target ? mix = mix_target; );
+);
+buf_ptr = (buf_ptr + 1) & mask;
+out_ptr += out_delta;
+spl0 = o0; spl1 = mono ? o0 : o1;
+// ---------------------------------------------------------------------------------------
+// SunVox library: Copyright (c) 2007-2025 Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+// and associated documentation files (the "Software"), to deal in the Software without
+// restriction, including without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions: The above copyright
+// notice and this permission notice shall be included in all copies or substantial portions of
+// the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+// PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+// LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.

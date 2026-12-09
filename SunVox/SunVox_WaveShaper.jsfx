@@ -1,0 +1,609 @@
+desc:SunVox WaveShaper (port)
+tags:waveshaper distortion sunvox
+//author: JSFX port for J. D., from SunVox library source psynths_waveshaper.cpp (+ psynths_dc_blocker.cpp)
+//
+// Port of the SunVox "WaveShaper" module (SunVox library (c) 2007-2025 Alexander Zolotov,
+// WarmPlace.ru, MIT license - see notice at the end of this file).
+//
+// Maps each input sample through a 256-point, 16-bit unsigned curve (Y = f(X)). Signal chain
+// per channel, in SunVox's order: Input volume -> the shaper (HQ interpolates neighbouring
+// curve points; LQ holds one point; Symmetric mirrors the curve around zero, otherwise the
+// full curve covers -1..+1) -> Mix with the dry (pre-volume) input -> Output volume ->
+// optional 5 Hz DC blocker (the same one-pole filter as the Reverb / DC Blocker modules).
+// Mono modes process the left input only and send the result to both outputs.
+// Default curve: identity, shape[i] = i * 256 (0, 256, ..., 65280), as in SunVox.
+//
+// The curve is drawn in the @gfx panel (drag to draw, with interpolation between points as
+// in SunVox; double-click or Reset restores the linear default; Smooth is SunVox's 4-pass
+// neighbour average). It is stored with the project via @serialize (not as 256 sliders).
+// Edits call slider_automate() on a hidden revision slider and create an undo point on
+// release, same protocol as the SpectraVoice panel. All other sliders are hidden too and
+// edited in this panel (@gfx 640 400, scales with the window, HiDPI via gfx_ext_retina).
+//
+// Precision: the bit-exact modes emulate every float32 operation. The default ("official
+// build") uses the operation order of the official x86_64 SunVox binary: the DC blocker
+// ((y*pole - x[-1]) + x) and the HQ interpolator (1-frac as (1-v)+iv, and for the
+// non-symmetric path 32768 is subtracted from res1*(1-frac) before adding res2*frac).
+// "source order" follows the C source literally (= a strict IEEE compile). Fast = doubles.
+// The input is treated as always present (as when SunVox's Input module feeds the
+// WaveShaper), so SunVox's 1 s silence auto-stop never triggers; a curve that maps silence
+// to a DC offset therefore keeps producing that offset (and the DC blocker, when on,
+// continues to settle it).
+
+slider1:sv_invol=256<0,512,1>-Input volume
+slider2:sv_mix=256<0,256,1>-Mix
+slider3:sv_outvol=256<0,512,1>-Output volume
+slider4:sv_sym=1<0,1,1{off,on}>-Symmetric
+slider5:sv_mode=0<0,3,1{HQ,HQmono,LQ,LQmono}>-Mode
+slider6:sv_dc=1<0,1,1{off,on}>-DC blocker
+slider7:sv_prec=2<0,2,1{bit-exact: source order (strict IEEE build),fast (double),bit-exact: official SunVox x86_64 build (-ffast-math order)}>-Precision
+slider8:sv_curve_rev=0<0,16777215,1>-Curve revision
+
+in_pin:left input
+in_pin:right input
+out_pin:left output
+out_pin:right output
+
+import sunvox_lib/sv_common.jsfx-inc
+
+@init
+// ---- memory: 256 curve points (uint16 as doubles), then UI arrays indexed by slider number
+shape = 0;                                      // SHAPE_SIZE = 256
+UI = 256;
+UV = UI; UMIN = UI + 16; UMAX = UI + 32; UDEF = UI + 48; UST = UI + 64; UT = UI + 80; UL = UI + 96;
+sv_memtop = UI + 128;
+freembuf(sv_memtop);
+ws_inited ? : (
+  i = 0; loop(256, shape[i] = i * 256; i += 1; );   // i * (65536 / SHAPE_SIZE)
+  ws_inited = 1;
+);
+// UI metadata (re-applied every @init: sliders keep their values)
+//          invol  mix  outvol  sym  mode  dc  prec
+UMIN[1] = 0;     UMIN[2] = 0;   UMIN[3] = 0;    UMIN[4] = 0; UMIN[5] = 0; UMIN[6] = 0; UMIN[7] = 0;
+UMAX[1] = 512;   UMAX[2] = 256; UMAX[3] = 512;  UMAX[4] = 1; UMAX[5] = 3; UMAX[6] = 1; UMAX[7] = 2;
+UDEF[1] = 256;   UDEF[2] = 256; UDEF[3] = 256;  UDEF[4] = 1; UDEF[5] = 0; UDEF[6] = 1; UDEF[7] = 2;
+UST[1] = 8;      UST[2] = 8;    UST[3] = 8;     UST[4] = 1;  UST[5] = 1;  UST[6] = 1;  UST[7] = 1;
+UL[1] = 0;       UL[2] = 0;     UL[3] = 0;      UL[4] = 1;   UL[5] = 2;   UL[6] = 1;   UL[7] = 3;
+
+sr_i = floor(srate + 0.5);
+// dc_filter_init(): pole = 1 - (2*pi*5)/srate (computed in double, stored as float)
+dc_pole = sv_f32(1 - sv_f32(2 * $pi * 5 / sr_i));
+dc_x0 = 0; dc_y0 = 0; dc_x1 = 0; dc_y1 = 0;
+// HQ constants: (32767-128)/32768, (65535-256)/32768, 0x1.FEp-62, 1/65536, 1/32768
+ws_sym_hi = sv_f32(32639 / 32768);
+ws_sym_lo = -ws_sym_hi;
+ws_ns_hi = sv_f32(65279 / 32768);
+ws_denorm = sv_f32(510 / (2 ^ 70));             // 0x1.FEp-62 (added when shape[0] != 0, HQ symmetric)
+ws_inv65536 = 1 / 65536;
+ws_inv32768 = 1 / 32768;
+ui_sc = 1; ui_lastid = 0; ui_act = 0; ui_drag = 0; ui_hold = 0; ui_touch_n = 0;
+ws_ser = 1;
+gfx_ext_retina = 1;
+
+function ws_scale(v, c) ( c === 256 ? v : c === 0 ? 0 : sv_f32(sv_f32(v * c) / 256); );
+
+function ws_mix(dry, wet) local(v1, v2)
+(
+  v2 = sv_f32(sv_f32(wet * ctl_mix) / 256);
+  v1 = sv_f32(sv_f32(dry * (256 - ctl_mix)) / 256);
+  sv_f32(v1 + v2);
+);
+
+// LQ, Symmetric: reduce to int16, index = |v16| / 128, output = +/- shape[i] / 2 as a float
+function ws_lq_sym(v) local(v16, res)
+(
+  v16 = sv_f2i(sv_f32(v * 32768));
+  v16 > 32767 ? ( v16 = 32767; ) : v16 < -32768 ? ( v16 = -32768; );
+  v16 > 0 ? (
+    res = sv_idiv(shape[sv_idiv(v16, 128)], 2);
+    sv_f32(res / 32768);
+  ) : (
+    v16 = -v16;
+    v16 === 32768 ? ( v16 = 32767; );
+    res = sv_idiv(-shape[sv_idiv(v16, 128)], 2);
+    sv_f32(res / 32768);
+  );
+);
+
+// LQ, not symmetric: bias to 0..65535, one curve point, then un-bias
+function ws_lq_ns(v) local(v16, res)
+(
+  v16 = sv_f2i(sv_f32(v * 32768));
+  v16 > 32767 ? ( v16 = 32767; ) : v16 < -32768 ? ( v16 = -32768; );
+  v16 += 32768;
+  res = shape[sv_idiv(v16, 256)] - 32768;
+  sv_f32(res / 32768);
+);
+
+// HQ, Symmetric: linear interpolation between shape[iv] and shape[iv+1], then / 65536
+function ws_hq_sym(v) local(iv, frac, r1, r2)
+(
+  shape0z ? : ( v = sv_f32(v + ws_denorm); );
+  v < ws_sym_lo ? ( v = ws_sym_lo; ) : v > ws_sym_hi ? ( v = ws_sym_hi; );
+  v = sv_f32(v * 256);
+  v > 0 ? (
+    iv = sv_f2i(v);
+    frac = sv_f32(v - iv);
+    r1 = shape[iv]; r2 = shape[iv + 1];
+    sv_f32(sv_f32(sv_f32(r1 * sv_f32(1 - frac)) + sv_f32(r2 * frac)) * ws_inv65536);
+  ) : (
+    v = -v;
+    iv = sv_f2i(v);
+    frac = sv_f32(v - iv);
+    r1 = shape[iv]; r2 = shape[iv + 1];
+    -sv_f32(sv_f32(sv_f32(r1 * sv_f32(1 - frac)) + sv_f32(r2 * frac)) * ws_inv65536);
+  );
+);
+
+// HQ, not symmetric: shift to 0..2, interpolate, then un-bias by 32768 and / 32768
+function ws_hq_ns(v) local(iv, frac, r1, r2)
+(
+  v = sv_f32(v + 1);
+  v < 0 ? ( v = 0; ) : v > ws_ns_hi ? ( v = ws_ns_hi; );
+  v = sv_f32(v * 128);
+  iv = sv_f2i(v);
+  frac = sv_f32(v - iv);
+  r1 = shape[iv]; r2 = shape[iv + 1];
+  sv_f32(sv_f32(sv_f32(sv_f32(r1 * sv_f32(1 - frac)) + sv_f32(r2 * frac)) - 32768) * ws_inv32768);
+);
+
+// Official x86_64 / -ffast-math HQ (from svref_fast / sunvox.so disassembly):
+//   1-frac is computed as (1 - v) + iv, not 1 - (v - iv);
+//   non-symmetric subtracts 32768 from res1*(1-frac) before adding res2*frac;
+//   limits are applied to the raw input (same bounds) with precomputed end-point fracs.
+function ws_hq_sym_ffm(v) local(iv, frac, onem, r1, r2)
+(
+  shape0z ? : ( v = sv_f32(v + ws_denorm); );
+  v < ws_sym_lo ? ( v = ws_sym_lo; ) : v > ws_sym_hi ? ( v = ws_sym_hi; );
+  v = sv_f32(v * 256);
+  v > 0 ? (
+    iv = sv_f2i(v);
+    onem = sv_f32(sv_f32(1 - v) + iv);
+    frac = sv_f32(v - iv);
+    r1 = shape[iv]; r2 = shape[iv + 1];
+    sv_f32(sv_f32(sv_f32(r1 * onem) + sv_f32(r2 * frac)) * ws_inv65536);
+  ) : (
+    v = -v;
+    iv = sv_f2i(v);
+    frac = sv_f32(v - iv);
+    onem = sv_f32(frac - 1);
+    r1 = shape[iv]; r2 = shape[iv + 1];
+    sv_f32(sv_f32(sv_f32(r1 * onem) - sv_f32(r2 * frac)) * ws_inv65536);
+  );
+);
+
+function ws_hq_ns_ffm(v) local(iv, frac, onem, r1, r2)
+(
+  v = sv_f32(v + 1);
+  v < 0 ? ( v = 0; ) : v > ws_ns_hi ? ( v = ws_ns_hi; );
+  v = sv_f32(v * 128);
+  iv = sv_f2i(v);
+  onem = sv_f32(sv_f32(1 - v) + iv);
+  frac = sv_f32(v - iv);
+  r1 = shape[iv]; r2 = shape[iv + 1];
+  sv_f32(sv_f32(sv_f32(sv_f32(r1 * onem) - 32768) + sv_f32(r2 * frac)) * ws_inv32768);
+);
+
+function ws_shape(v)
+(
+  ctl_mode < 2 ? (
+    ffm ? ( ctl_sym ? ws_hq_sym_ffm(v) : ws_hq_ns_ffm(v); )
+        : ( ctl_sym ? ws_hq_sym(v) : ws_hq_ns(v); );
+  ) : ( ctl_sym ? ws_lq_sym(v) : ws_lq_ns(v); );
+);
+
+function ws_dc(y, x, px, py, ch)                // ch 0 = use / write left state, 1 = right
+(
+  ffm ? ( y = sv_f32(sv_f32(sv_f32(py * dc_pole) - px) + x); )
+      : ( y = sv_f32(sv_f32(x - px) + sv_f32(py * dc_pole)); );
+  ch ? ( dc_x1 = x; dc_y1 = y; ) : ( dc_x0 = x; dc_y0 = y; );
+  y;
+);
+
+// ---- curve helpers (also used by the UI)
+function ws_reset_curve() local(i)
+(
+  i = 0; loop(256, shape[i] = i * 256; i += 1; );
+);
+
+function ws_smooth_curve() local(a, i, v1, v2)
+(
+  a = 0;
+  loop(4,
+    i = 1;
+    loop(254,
+      v1 = shape[i - 1]; v2 = shape[i + 1];
+      shape[i] = sv_idiv(v1 + v2, 2);
+      i += 1;
+    );
+    a += 1;
+  );
+);
+
+// ======================================================================================================
+// Custom UI (@gfx). All 8 sliders are hidden in REAPER's default panel; this panel edits them instead.
+// Editing protocol (see NOTES.md / SpectraVoice): while a control is being dragged (or the wheel is
+// turning) the value is written and sent with slider_automate() on every change; on mouse release (or
+// 0.4 s after the last wheel step) the touch is ended and sliderchange(-1) opens an undo point.
+// Curve edits use the same protocol via the hidden sv_curve_rev slider; the 256 points themselves
+// live in memory and are saved with @serialize.
+// ======================================================================================================
+function ui_px(v) ( max(0, floor(v * ui_sc + 0.5)); );
+function ui_fill(x, y, w, h) local(x0, y0)
+(
+  x0 = ui_px(x); y0 = ui_px(y);
+  gfx_rect(x0, y0, max(1, ui_px(x + w) - x0), max(1, ui_px(y + h) - y0));
+);
+function ui_col(r, g, b) ( gfx_set(r / 255, g / 255, b / 255, 1); );
+function ui_text(s, x, y, w, h, fl) ( gfx_x = ui_px(x); gfx_y = ui_px(y); gfx_drawstr(s, fl, ui_px(x + w), ui_px(y + h)); );
+
+function ui_edit_begin() ( ui_drag = 1; ui_hold = 0; );
+function ui_notify(id, e)
+(
+  id === 1 ? ( e ? slider_automate(sv_invol, 1) : slider_automate(sv_invol); ) :
+  id === 2 ? ( e ? slider_automate(sv_mix, 1)    : slider_automate(sv_mix); ) :
+  id === 3 ? ( e ? slider_automate(sv_outvol, 1) : slider_automate(sv_outvol); ) :
+  id === 4 ? ( e ? slider_automate(sv_sym, 1)    : slider_automate(sv_sym); ) :
+  id === 5 ? ( e ? slider_automate(sv_mode, 1)   : slider_automate(sv_mode); ) :
+  id === 6 ? ( e ? slider_automate(sv_dc, 1)     : slider_automate(sv_dc); ) :
+  id === 7 ? ( e ? slider_automate(sv_prec, 1)   : slider_automate(sv_prec); ) :
+  id === 8 ? ( e ? slider_automate(sv_curve_rev, 1) : slider_automate(sv_curve_rev); );
+);
+function ui_write(id, v)
+(
+  id === 1 ? ( sv_invol = v; ) : id === 2 ? ( sv_mix = v; ) : id === 3 ? ( sv_outvol = v; ) :
+  id === 4 ? ( sv_sym = v; ) : id === 5 ? ( sv_mode = v; ) : id === 6 ? ( sv_dc = v; ) :
+  id === 7 ? ( sv_prec = v; ) : id === 8 ? ( sv_curve_rev = v; );
+);
+function ui_read()
+(
+  UV[1] = sv_invol; UV[2] = sv_mix; UV[3] = sv_outvol; UV[4] = sv_sym;
+  UV[5] = sv_mode; UV[6] = sv_dc; UV[7] = sv_prec; UV[8] = sv_curve_rev;
+);
+function ui_edit_set(id, nv)
+(
+  nv = floor(nv + 0.5);
+  nv < UMIN[id] ? ( nv = UMIN[id]; );
+  nv > UMAX[id] ? ( nv = UMAX[id]; );
+  nv !== floor(UV[id] + 0.5) ? (
+    ui_write(id, nv); UV[id] = nv;
+    ui_notify(id, 0);
+    UT[id] === 0 ? ( UT[id] = 1; ui_touch_n += 1; );
+  );
+);
+function ui_edit_end() local(i)
+(
+  ui_drag = 0; ui_hold = 0; ui_curve = 0;
+  ui_touch_n > 0 ? (
+    i = 1;
+    loop(8,
+      UT[i] ? ( ui_notify(i, 1); UT[i] = 0; );
+      i += 1;
+    );
+    ui_touch_n = 0;
+    sliderchange(-1);
+  );
+);
+function ui_set1(id, nv) ( ui_edit_begin(); ui_edit_set(id, nv); ui_edit_end(); );
+
+function ui_lbl(set, idx, s)
+(
+  set === 1 ? ( idx === 0 ? strcpy(s, "off") : strcpy(s, "on"); ) :
+  set === 2 ? (
+    idx === 0 ? strcpy(s, "HQ") : idx === 1 ? strcpy(s, "HQmono") :
+    idx === 2 ? strcpy(s, "LQ") : strcpy(s, "LQmono");
+  ) : (
+    idx === 0 ? strcpy(s, "source") : idx === 1 ? strcpy(s, "fast") : strcpy(s, "official");
+  );
+);
+function ui_valstr(id, v, s)
+(
+  UL[id] > 0 ? ui_lbl(UL[id], v - UMIN[id], s) : sprintf(s, "%d", v);
+);
+function ui_menu(id, v) local(mn, mx, i, r)
+(
+  mn = UMIN[id]; mx = UMAX[id];
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  UL[id] > 0 ? (
+    strcpy(#ui_m, "");
+    i = mn;
+    while (i <= mx) (
+      i === v ? strcat(#ui_m, "!");
+      ui_lbl(UL[id], i - mn, #ui_t);
+      strcat(#ui_m, #ui_t);
+      i < mx ? strcat(#ui_m, "|");
+      i += 1;
+    );
+    r = gfx_showmenu(#ui_m);
+    r > 0 ? ui_set1(id, mn + r - 1);
+  ) : (
+    strcpy(#ui_m, "Reset to default|Minimum|Maximum");
+    r = gfx_showmenu(#ui_m);
+    r === 1 ? ui_set1(id, UDEF[id]) : r === 2 ? ui_set1(id, mn) : r === 3 ? ui_set1(id, mx);
+  );
+  ui_ignore = 1;
+);
+
+function ui_cell(id, x, y, w, h, bar) local(hov, v, mn, mx, rng, isenum, fw, nv, act, d)
+(
+  v = floor(UV[id] + 0.5); mn = UMIN[id]; mx = UMAX[id]; rng = mx - mn; isenum = UL[id] > 0;
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && (ui_act === 0 || ui_act === id) && !ui_ignore && !ui_curve;
+  hov ? ( ui_hot = id; );
+  hov && ui_lpress ? (
+    (ui_lastid === id && ui_now - ui_lastt < 0.35) ? (
+      ui_lastid = 0;
+      ui_set1(id, UDEF[id]);
+    ) : (
+      ui_lastid = id; ui_lastt = ui_now;
+      isenum ? (
+        nv = v + (ui_shift ? -1 : 1);
+        nv > mx ? ( nv = mn; ) : nv < mn ? ( nv = mx; );
+        ui_set1(id, nv);
+      ) : (
+        ui_act = id; ui_v0 = v; ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; ui_edit_begin();
+      );
+    );
+  );
+  hov && ui_rpress ? ui_menu(id, v);
+  ui_act === id && ui_l ? (
+    ui_fine !== ui_m0 ? ( ui_v0 = floor(UV[id] + 0.5); ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; );
+    fw = (ui_shift && ui_ctrl) ? 0.01 : ui_fine ? 0.1 : 1;
+    ui_edit_set(id, ui_v0 + ((ui_mx - ui_x0) - (ui_my - ui_y0)) * rng / 250 * fw);
+  );
+  hov && mouse_wheel !== 0 && ui_act === 0 ? (
+    ui_edit_begin();
+    d = mouse_wheel > 0 ? 1 : -1;
+    ui_edit_set(id, floor(UV[id] + 0.5) + d * ((isenum || ui_fine) ? 1 : UST[id]));
+    ui_hold = ui_now + 0.4;
+    mouse_wheel = 0;
+  );
+  act = ui_act === id;
+  v = floor(UV[id] + 0.5);
+  act ? ui_col(78, 98, 124) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  (bar && rng > 0) ? (
+    gfx_set(0.00, 0.42, 1.00, 0.45);
+    ui_fill(x, y, w * (v - mn) / rng, h);
+  );
+  ui_valstr(id, v, #ui_s);
+  ui_col(228, 234, 240);
+  ui_text(#ui_s, x, y, w, h, 5);
+);
+
+function ui_btn(lab, x, y, w, h) local(hov)
+(
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && ui_act === 0 && !ui_ignore && !ui_curve;
+  hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  ui_col(228, 234, 240); ui_text(lab, x, y, w, h, 5);
+  hov && ui_lpress;
+);
+
+function ui_curve_touch()
+(
+  ui_edit_begin();
+  sv_curve_rev >= 16777215 ? ( sv_curve_rev = 0; ) : ( sv_curve_rev += 1; );
+  UV[8] = sv_curve_rev;
+  ui_notify(8, 0);
+  UT[8] === 0 ? ( UT[8] = 1; ui_touch_n += 1; );
+);
+
+// draw / interpolate the curve at logical point (cx, cy) inside the curve rect (as SunVox, plus the live point)
+function ui_curve_at(cx, cy) local(i, vel, i2, i2e, vel2, dv)
+(
+  i = floor((cx - ui_cx) * 256 / ui_cw);
+  i < 0 ? ( i = 0; ) : i > 255 ? ( i = 255; );
+  vel = floor((ui_ch - (cy - ui_cy)) * 65536 / ui_ch);
+  vel < 0 ? ( vel = 0; ) : vel > 65535 ? ( vel = 65535; );
+  ui_cur_down ? (
+    shape[i] = vel;
+  ) : i !== ui_prev_i ? (
+    i > ui_prev_i ? (
+      i2 = ui_prev_i; i2e = i;
+      vel2 = ui_prev_vel * 32768;
+      dv = sv_idiv((vel - ui_prev_vel) * 32768, i - ui_prev_i);
+    ) : (
+      i2 = i; i2e = ui_prev_i;
+      vel2 = vel * 32768;
+      dv = sv_idiv((ui_prev_vel - vel) * 32768, ui_prev_i - i);
+    );
+    while (i2 < i2e) (
+      (i2 >= 0 && i2 < 256) ? ( shape[i2] = floor(vel2 / 32768); );
+      vel2 += dv;
+      i2 += 1;
+    );
+    shape[i] = vel;                              // also write the live point (SunVox leaves it to the next column)
+  ) : (
+    shape[i] = vel;
+  );
+  ui_prev_i = i; ui_prev_vel = vel; ui_cur_down = 0;
+);
+
+function ui_frame() local(gap, cw, k, cx, cy, fy, i, vel, ysize, x, xd, x0, y0, bw, in_curve)
+(
+  gfx_getchar();
+  ui_now = time_precise();
+  ui_sc = max(0.5, min(gfx_w / 640, gfx_h / 400));
+  ui_lw = gfx_w / ui_sc; ui_lh = gfx_h / ui_sc;
+  ui_mx = mouse_x / ui_sc; ui_my = mouse_y / ui_sc;
+  ui_l = (mouse_cap & 1) !== 0; ui_r = (mouse_cap & 2) !== 0;
+  ui_shift = (mouse_cap & 8) !== 0; ui_ctrl = (mouse_cap & 4) !== 0;
+  ui_fine = (ui_shift || ui_ctrl) ? 1 : 0;
+  (!ui_l && !ui_r) ? ( ui_ignore = 0; );
+  ui_lpress = ui_l && !ui_pl && !ui_ignore;
+  ui_rpress = ui_r && !ui_pr && !ui_ignore;
+  ui_hot = 0;
+  ui_read();
+
+  gfx_clear = 22 + 28 * 256 + 36 * 65536;
+  ncl = ui_px(12);
+  ncl !== ui_fs_last ? (
+    gfx_setfont(1, "Arial", ncl);
+    gfx_setfont(2, "Arial", ui_px(10.5));
+    gfx_setfont(3, "Arial", ui_px(14), 'b');
+    ui_fs_last = ncl;
+  );
+
+  // title bar
+  ui_col(30, 38, 50); ui_fill(0, 0, ui_lw, 24);
+  ui_col(0, 107, 255); ui_fill(0, 24, ui_lw, 1);
+  gfx_setfont(3); ui_col(236, 240, 244); ui_text("SunVox WaveShaper (port)", 10, 0, 320, 24, 4);
+  gfx_setfont(2); ui_col(125, 137, 150);
+  ui_drag ? strcpy(#ui_s, "editing") : strcpy(#ui_s, "256-point curve, 16-bit");
+  ui_text(#ui_s, ui_lw - 240, 0, 230, 24, 6);
+
+  // header controls
+  gap = 8; cw = (ui_lw - 20 - 6 * gap) / 7;
+  k = 1;
+  loop(7,
+    cx = 10 + (k - 1) * (cw + gap); cy = 31;
+    gfx_setfont(2); ui_col(125, 137, 150);
+    k === 1 ? strcpy(#ui_t, "Input volume") : k === 2 ? strcpy(#ui_t, "Mix") :
+    k === 3 ? strcpy(#ui_t, "Output volume") : k === 4 ? strcpy(#ui_t, "Symmetric") :
+    k === 5 ? strcpy(#ui_t, "Mode") : k === 6 ? strcpy(#ui_t, "DC blocker") : strcpy(#ui_t, "Precision");
+    ui_text(#ui_t, cx, cy, cw, 12, 4);
+    gfx_setfont(1);
+    ui_cell(k, cx, cy + 13, cw, 24, k <= 3);
+    k += 1;
+  );
+
+  // Reset / Smooth
+  gfx_setfont(1);
+  ui_btn("Reset", 10, 76, 70, 22) ? ( ui_curve_touch(); ws_reset_curve(); ui_edit_end(); );
+  ui_btn("Smooth", 86, 76, 70, 22) ? ( ui_curve_touch(); ws_smooth_curve(); ui_edit_end(); );
+  gfx_setfont(2); ui_col(125, 137, 150);
+  ui_text("drag to draw   double-click: reset   Smooth: 4-pass neighbour average", 166, 76, ui_lw - 176, 22, 4);
+
+  // curve area
+  fy = ui_lh - 22;
+  ui_cx = 10; ui_cy = 106; ui_cw = ui_lw - 20; ui_ch = fy - 4 - ui_cy;
+  ui_ch < 40 ? ( ui_ch = 40; );
+  ui_col(18, 24, 32); ui_fill(ui_cx, ui_cy, ui_cw, ui_ch);
+  // grid
+  ui_col(36, 46, 60);
+  ui_fill(ui_cx, ui_cy + ui_ch * 0.25, ui_cw, 1);
+  ui_fill(ui_cx, ui_cy + ui_ch * 0.50, ui_cw, 1);
+  ui_fill(ui_cx, ui_cy + ui_ch * 0.75, ui_cw, 1);
+  ui_fill(ui_cx + ui_cw * 0.25, ui_cy, 1, ui_ch);
+  ui_fill(ui_cx + ui_cw * 0.50, ui_cy, 1, ui_ch);
+  ui_fill(ui_cx + ui_cw * 0.75, ui_cy, 1, ui_ch);
+  // 256 bars
+  i = 0; x = 0; xd = ui_cw / 256;
+  loop(256,
+    vel = shape[i];
+    vel === 65535 ? ( vel = 65536; );
+    ysize = ui_ch * vel / 65536;
+    gfx_set(0.00, 0.42, 1.00, 0.55);
+    x0 = ui_cx + x; bw = (ui_cx + x + xd) - x0;
+    bw < 1 ? ( bw = 1; );
+    y0 = ui_cy + ui_ch - ysize;
+    ui_fill(x0, y0, bw, ysize);
+    x += xd; i += 1;
+  );
+  // identity guide (linear default)
+  gfx_set(1, 1, 1, 0.18);
+  i = 0;
+  loop(64,
+    x0 = ui_cx + ui_cw * i / 64;
+    y0 = ui_cy + ui_ch - ui_ch * (i * 4 * 256) / 65536;
+    ui_fill(x0, y0, 2, 2);
+    i += 1;
+  );
+
+  in_curve = ui_mx >= ui_cx && ui_mx < ui_cx + ui_cw && ui_my >= ui_cy && ui_my < ui_cy + ui_ch && ui_act === 0 && !ui_ignore;
+  in_curve && ui_lpress ? (
+    (ui_now - ui_lastt < 0.35 && ui_lastid === -1) ? (
+      ui_lastid = 0;
+      ui_curve_touch(); ws_reset_curve(); ui_edit_end();
+    ) : (
+      ui_lastid = -1; ui_lastt = ui_now;
+      ui_curve = 1; ui_cur_down = 1; ui_curve_touch();
+      ui_curve_at(ui_mx, ui_my);
+    );
+  );
+  ui_curve && ui_l ? ui_curve_at(ui_mx, ui_my);
+
+  // status
+  ui_col(30, 38, 50); ui_fill(0, fy, ui_lw, 22);
+  gfx_setfont(2);
+  ui_hot === 1 ? strcpy(#ui_s, "Input volume (0..512, 256 = 1x) before the shaper") :
+  ui_hot === 2 ? strcpy(#ui_s, "Mix of shaped and dry (pre-volume) input; 256 = wet only") :
+  ui_hot === 3 ? strcpy(#ui_s, "Output volume (0..512, 256 = 1x) after Mix") :
+  ui_hot === 4 ? strcpy(#ui_s, "On: the curve is a unipolar transfer, mirrored for negative samples") :
+  ui_hot === 5 ? strcpy(#ui_s, "HQ interpolates curve points; LQ does not. Mono processes the left input only") :
+  ui_hot === 6 ? strcpy(#ui_s, "5 Hz one-pole DC blocker, after Output volume") :
+  ui_hot === 7 ? strcpy(#ui_s, "source = strict IEEE; official = x86_64 SunVox binary order; fast = double") :
+  ui_curve ? strcpy(#ui_s, "Drawing the transfer curve (X = input, Y = output)") :
+  strcpy(#ui_s, "Hover a control for help");
+  ui_col(190, 200, 210); ui_text(#ui_s, 10, fy, ui_lw * 0.55, 22, 4);
+  ui_col(125, 137, 150);
+  ui_text("drag / wheel | Shift or Ctrl: fine | double-click: default | right-click: menu", ui_lw * 0.50, fy, ui_lw * 0.50 - 10, 22, 6);
+
+  ui_act !== 0 && !ui_l ? ( ui_act = 0; ui_edit_end(); );
+  ui_curve && !ui_l ? ( ui_curve = 0; ui_edit_end(); );
+  (ui_act === 0 && !ui_curve && ui_hold > 0 && ui_now >= ui_hold) ? ui_edit_end();
+  ui_pl = ui_l; ui_pr = ui_r;
+  mouse_wheel = 0;
+);
+
+@slider
+sv_exact = sv_prec < 0.5 || sv_prec >= 1.5;
+ffm = sv_prec >= 1.5;
+ctl_invol = floor(sv_invol + 0.5);
+ctl_mix = floor(sv_mix + 0.5);
+ctl_outvol = floor(sv_outvol + 0.5);
+ctl_sym = sv_sym >= 0.5;
+ctl_mode = max(0, min(3, floor(sv_mode + 0.5)));
+ctl_dc = sv_dc >= 0.5;
+
+@block
+mono = ctl_mode === 1 || ctl_mode === 3;
+shape0z = shape[0] === 0;
+
+@sample
+inL = sv_ftz(sv_f32(spl0)); inR = sv_ftz(sv_f32(spl1));
+dryL = inL; dryR = inR;
+ctl_invol !== 256 ? (
+  inL = ws_scale(inL, ctl_invol);
+  mono ? : ( inR = ws_scale(inR, ctl_invol); );
+);
+oL = ws_shape(inL);
+mono ? ( oR = oL; ) : ( oR = ws_shape(inR); );
+ctl_mix !== 256 ? (
+  oL = ws_mix(dryL, oL);
+  mono ? ( oR = oL; ) : ( oR = ws_mix(dryR, oR); );
+);
+ctl_outvol !== 256 ? (
+  oL = ws_scale(oL, ctl_outvol);
+  mono ? ( oR = oL; ) : ( oR = ws_scale(oR, ctl_outvol); );
+);
+ctl_dc ? (
+  oL = ws_dc(0, oL, dc_x0, dc_y0, 0);
+  mono ? ( oR = oL; ) : ( oR = ws_dc(0, oR, dc_x1, dc_y1, 1); );
+);
+spl0 = oL; spl1 = oR;
+
+@serialize
+file_var(0, ws_ser);
+file_avail(0) < 0 ? (                            // writing
+  file_mem(0, shape, 256);
+) : (                                            // reading (ignore unknown future versions, keep @init default)
+  ws_ser === 1 ? file_mem(0, shape, 256);
+);
+
+@gfx 640 400
+ui_frame();
+// ---------------------------------------------------------------------------------------
+// SunVox library: Copyright (c) 2007-2025 Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+// and associated documentation files (the "Software"), to deal in the Software without
+// restriction, including without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions: The above copyright
+// notice and this permission notice shall be included in all copies or substantial portions of
+// the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+// PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+// LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.

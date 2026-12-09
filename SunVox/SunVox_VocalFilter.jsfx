@@ -1,0 +1,951 @@
+desc:SunVox Vocal Filter (port)
+tags:filter formant vocal vowel sunvox
+//author: JSFX port for J. D., from SunVox library source psynths_vocal_filter.cpp
+//
+// Port of the SunVox "Vocal filter" module (SunVox library (c) 2007-2025 Alexander Zolotov, WarmPlace.ru,
+// MIT license - see notice at the end of this file).
+//
+// A formant filter: up to 5 parallel band-pass filters (RBJ constant-0-dB-peak biquads) whose centre frequency,
+// bandwidth and gain follow the formants of a sung vowel. 4 voice types (soprano, alto, tenor, bass) have a
+// table of 5 vowels (a e i o u) x 5 formants (frequency Hz, bandwidth Hz, level 0..256). "Vowel" (0..256)
+// slides along the sequence Vowel1 .. Vowel5 (each slot picks one of the five vowels of the table, default
+// a e i o u) and interpolates frequency, bandwidth and level of every formant linearly between neighbours.
+//   Volume           0..512 (256 = 1x), scales every formant level
+//   Formant width    0..256: bandwidth = table bandwidth * width / 128 (128 = the table's)
+//   Intensity        0..256: added to every formant's table level (clipped at 256) before Volume
+//   Formants         1..5 formants in use (the higher ones are dropped)
+//   Vowel            0..256 position along Vowel1..Vowel5
+//   Voice type       soprano, alto, tenor, bass
+//   Channels         stereo, or mono (processes the LEFT input only and sends it to both outputs)
+//   Random frequency / Random seed   moves every formant's frequency by up to +-(1024/random * 4096)/1024 Hz,
+//                    reproducibly per (seed, voice type, vowel, formant); mirrored at 100 Hz and 8000 Hz
+// Like SunVox, a formant whose level rounds to 0 is skipped, and the module goes silent after 4 seconds of
+// silent input (the ringing of the filters has long decayed by then).
+//
+// USER INTERFACE: all sliders are hidden ('-' name prefix: still real sliders, saved in the project and
+// automatable) and edited in the custom @gfx panel (@gfx 640 400, scales to fit the window, HiDPI via
+// gfx_ext_retina): the live frequency response of the formant bank (every formant's peak, labelled in Hz), a
+// vowel strip with the five vowel slots, and a F1/F2 vowel map. Drag = change (Shift/Ctrl = fine, both =
+// finest), wheel, double-click = default, click / Shift-click = next / previous for enum cells, right-click =
+// menu. Every edit calls slider_automate() and is heard at once; at the end of the gesture sliderchange() makes
+// one undo point. Slider n = SunVox controller n-1 (1..14), 15 = Precision.
+//
+// Precision: the two bit-exact modes emulate every float32 operation of SunVox's 32-bit float build; mode 0 follows
+// the C source literally (= a strict IEEE compile), mode 2 (default) follows the official x86_64 library. "Fast"
+// uses plain doubles. See NOTES.md for the accuracy tests and for what "official" can and cannot match.
+
+slider1:sv_vol=256<0,512,1>-Volume
+slider2:sv_bw=128<0,256,1>-Formant width
+slider3:sv_int=128<0,256,1>-Intensity
+slider4:sv_nform=5<1,5,1>-Formants
+slider5:sv_vowel=0<0,256,1>-Vowel (a,e,i,o,u)
+slider6:sv_voice=0<0,3,1{soprano,alto,tenor,bass}>-Voice type
+slider7:sv_chan=0<0,1,1{stereo,mono}>-Channels
+slider8:sv_rnd=0<0,1024,1>-Random frequency
+slider9:sv_seed=0<0,32768,1>-Random seed
+slider10:sv_v1=0<0,4,1{a,e,i,o,u}>-Vowel1
+slider11:sv_v2=1<0,4,1{a,e,i,o,u}>-Vowel2
+slider12:sv_v3=2<0,4,1{a,e,i,o,u}>-Vowel3
+slider13:sv_v4=3<0,4,1{a,e,i,o,u}>-Vowel4
+slider14:sv_v5=4<0,4,1{a,e,i,o,u}>-Vowel5
+slider15:sv_prec=2<0,2,1{bit-exact: source order (strict IEEE build),fast (double),bit-exact: official SunVox x86_64 build (-ffast-math order)}>-Precision
+
+in_pin:left
+in_pin:right
+out_pin:left
+out_pin:right
+
+import sunvox_lib/sv_common.jsfx-inc
+import sunvox_lib/sv_synth.jsfx-inc
+
+@init
+// ---- memory layout
+VOW = 0;                                       // 4 voice types x 5 vowels x (5 freq, 5 bandwidth, 5 level)
+FX1 = 300; FX2 = 310; FY1 = 320; FY2 = 330;    // filter state [MODULE_OUTPUTS * a + ch]
+CB0 = 340; CB2 = 350; CA1 = 360; CA2 = 370;    // b0/a0, b2/a0, a1/a0, a2/a0
+ACT = 380; CAMF = 390;                         // running formants (list), level / 256 (float32)
+PF = 400;                                      // current formant table (5 x f, bw, amp): PF + a, PF + 5 + a, PF + 10 + a
+PVM = 420;                                     // vowel map (v1..v5)
+UI = 440;
+UV = UI; UMIN = UI + 24; UMAX = UI + 48; UDEF = UI + 72; UST = UI + 96; UT = UI + 120; UL = UI + 144;
+UX = UI + 168;                                 // display cache: UX + 0.. = response curves
+UCUR = UX; USLOT = UX + 16; UFC = UX + 100; UCACHE = UX + 130; UCURVE = UX + 160; UROW = UX + 360;   // UI display model
+sv_memtop = UX + 8 * 512;
+freembuf(sv_memtop);
+// vowel tables = g_vowels1..4 of psynths_vocal_filter.cpp (soprano, alto, tenor, bass)
+VOW[0]=800; VOW[1]=1150; VOW[2]=2900; VOW[3]=3900; VOW[4]=4950; VOW[5]=80; VOW[6]=90; VOW[7]=120; VOW[8]=130; VOW[9]=140; VOW[10]=256; VOW[11]=128; VOW[12]=6; VOW[13]=25; VOW[14]=0;
+VOW[15]=350; VOW[16]=2000; VOW[17]=2800; VOW[18]=3600; VOW[19]=4950; VOW[20]=60; VOW[21]=100; VOW[22]=120; VOW[23]=150; VOW[24]=200; VOW[25]=256; VOW[26]=25; VOW[27]=45; VOW[28]=2; VOW[29]=0;
+VOW[30]=270; VOW[31]=2140; VOW[32]=2950; VOW[33]=3900; VOW[34]=4950; VOW[35]=60; VOW[36]=90; VOW[37]=100; VOW[38]=120; VOW[39]=120; VOW[40]=256; VOW[41]=64; VOW[42]=12; VOW[43]=12; VOW[44]=1;
+VOW[45]=450; VOW[46]=800; VOW[47]=2830; VOW[48]=3800; VOW[49]=4950; VOW[50]=70; VOW[51]=80; VOW[52]=100; VOW[53]=130; VOW[54]=135; VOW[55]=256; VOW[56]=72; VOW[57]=20; VOW[58]=20; VOW[59]=0;
+VOW[60]=325; VOW[61]=700; VOW[62]=2700; VOW[63]=3800; VOW[64]=4950; VOW[65]=50; VOW[66]=60; VOW[67]=170; VOW[68]=180; VOW[69]=200; VOW[70]=256; VOW[71]=40; VOW[72]=4; VOW[73]=2; VOW[74]=0;
+VOW[75]=800; VOW[76]=1150; VOW[77]=2800; VOW[78]=3500; VOW[79]=4950; VOW[80]=80; VOW[81]=90; VOW[82]=120; VOW[83]=130; VOW[84]=140; VOW[85]=256; VOW[86]=161; VOW[87]=25; VOW[88]=4; VOW[89]=0;
+VOW[90]=400; VOW[91]=1600; VOW[92]=2700; VOW[93]=3300; VOW[94]=4950; VOW[95]=60; VOW[96]=80; VOW[97]=120; VOW[98]=150; VOW[99]=200; VOW[100]=256; VOW[101]=16; VOW[102]=8; VOW[103]=4; VOW[104]=0;
+VOW[105]=350; VOW[106]=1700; VOW[107]=2700; VOW[108]=3700; VOW[109]=4950; VOW[110]=50; VOW[111]=100; VOW[112]=120; VOW[113]=150; VOW[114]=200; VOW[115]=256; VOW[116]=25; VOW[117]=8; VOW[118]=4; VOW[119]=0;
+VOW[120]=450; VOW[121]=800; VOW[122]=2830; VOW[123]=3500; VOW[124]=4950; VOW[125]=70; VOW[126]=80; VOW[127]=100; VOW[128]=130; VOW[129]=135; VOW[130]=256; VOW[131]=90; VOW[132]=40; VOW[133]=10; VOW[134]=0;
+VOW[135]=325; VOW[136]=700; VOW[137]=2530; VOW[138]=3500; VOW[139]=4950; VOW[140]=50; VOW[141]=60; VOW[142]=170; VOW[143]=180; VOW[144]=200; VOW[145]=256; VOW[146]=64; VOW[147]=8; VOW[148]=2; VOW[149]=0;
+VOW[150]=650; VOW[151]=1080; VOW[152]=2650; VOW[153]=2900; VOW[154]=3250; VOW[155]=80; VOW[156]=90; VOW[157]=120; VOW[158]=130; VOW[159]=140; VOW[160]=256; VOW[161]=128; VOW[162]=114; VOW[163]=101; VOW[164]=20;
+VOW[165]=400; VOW[166]=1700; VOW[167]=2600; VOW[168]=3200; VOW[169]=3580; VOW[170]=70; VOW[171]=80; VOW[172]=100; VOW[173]=120; VOW[174]=120; VOW[175]=256; VOW[176]=51; VOW[177]=64; VOW[178]=51; VOW[179]=25;
+VOW[180]=290; VOW[181]=1870; VOW[182]=2800; VOW[183]=3250; VOW[184]=3540; VOW[185]=40; VOW[186]=90; VOW[187]=100; VOW[188]=120; VOW[189]=120; VOW[190]=256; VOW[191]=45; VOW[192]=32; VOW[193]=25; VOW[194]=8;
+VOW[195]=400; VOW[196]=800; VOW[197]=2600; VOW[198]=2800; VOW[199]=3000; VOW[200]=40; VOW[201]=80; VOW[202]=100; VOW[203]=120; VOW[204]=120; VOW[205]=256; VOW[206]=80; VOW[207]=64; VOW[208]=64; VOW[209]=12;
+VOW[210]=350; VOW[211]=600; VOW[212]=2700; VOW[213]=2900; VOW[214]=3300; VOW[215]=40; VOW[216]=60; VOW[217]=100; VOW[218]=120; VOW[219]=120; VOW[220]=256; VOW[221]=25; VOW[222]=36; VOW[223]=51; VOW[224]=12;
+VOW[225]=600; VOW[226]=1040; VOW[227]=2250; VOW[228]=2450; VOW[229]=2750; VOW[230]=60; VOW[231]=70; VOW[232]=110; VOW[233]=120; VOW[234]=130; VOW[235]=256; VOW[236]=114; VOW[237]=90; VOW[238]=90; VOW[239]=25;
+VOW[240]=400; VOW[241]=1620; VOW[242]=2400; VOW[243]=2800; VOW[244]=3100; VOW[245]=40; VOW[246]=80; VOW[247]=100; VOW[248]=120; VOW[249]=120; VOW[250]=256; VOW[251]=64; VOW[252]=90; VOW[253]=64; VOW[254]=32;
+VOW[255]=250; VOW[256]=1750; VOW[257]=2600; VOW[258]=3050; VOW[259]=3340; VOW[260]=60; VOW[261]=90; VOW[262]=100; VOW[263]=120; VOW[264]=120; VOW[265]=256; VOW[266]=8; VOW[267]=40; VOW[268]=20; VOW[269]=10;
+VOW[270]=400; VOW[271]=750; VOW[272]=2400; VOW[273]=2600; VOW[274]=2900; VOW[275]=40; VOW[276]=80; VOW[277]=100; VOW[278]=120; VOW[279]=120; VOW[280]=256; VOW[281]=72; VOW[282]=22; VOW[283]=25; VOW[284]=2;
+VOW[285]=350; VOW[286]=600; VOW[287]=2400; VOW[288]=2675; VOW[289]=2950; VOW[290]=40; VOW[291]=80; VOW[292]=100; VOW[293]=120; VOW[294]=120; VOW[295]=256; VOW[296]=25; VOW[297]=6; VOW[298]=10; VOW[299]=4;
+
+sr_i = floor(srate + 0.5);
+empty_max = sr_i * 4;                          // SunVox: empty_frames_counter_max = sampling_freq * 4 (float build)
+zero_run = empty_max;                          // SunVox starts "empty": silent until input arrives
+i = 0; loop(10, FX1[i] = 0; FX2[i] = 0; FY1[i] = 0; FY2[i] = 0; CB0[i] = 0; CB2[i] = 0; CA1[i] = 0; CA2[i] = 0; ACT[i] = 0; CAMF[i] = 0; i += 1; );
+coef_dirty = 1; ui_commit = 0; nact = 0;
+// UI metadata (re-applied every @init: sliders keep their values)
+UMIN[1]=0;UMAX[1]=512;UDEF[1]=256;UST[1]=8;UL[1]=0;
+UMIN[2]=0;UMAX[2]=256;UDEF[2]=128;UST[2]=4;UL[2]=0;
+UMIN[3]=0;UMAX[3]=256;UDEF[3]=128;UST[3]=4;UL[3]=0;
+UMIN[4]=1;UMAX[4]=5;UDEF[4]=5;UST[4]=1;UL[4]=0;
+UMIN[5]=0;UMAX[5]=256;UDEF[5]=0;UST[5]=4;UL[5]=0;
+UMIN[6]=0;UMAX[6]=3;UDEF[6]=0;UST[6]=1;UL[6]=2;
+UMIN[7]=0;UMAX[7]=1;UDEF[7]=0;UST[7]=1;UL[7]=1;
+UMIN[8]=0;UMAX[8]=1024;UDEF[8]=0;UST[8]=16;UL[8]=0;
+UMIN[9]=0;UMAX[9]=32768;UDEF[9]=0;UST[9]=64;UL[9]=0;
+UMIN[10]=0;UMAX[10]=4;UDEF[10]=0;UST[10]=1;UL[10]=3;
+UMIN[11]=0;UMAX[11]=4;UDEF[11]=1;UST[11]=1;UL[11]=3;
+UMIN[12]=0;UMAX[12]=4;UDEF[12]=2;UST[12]=1;UL[12]=3;
+UMIN[13]=0;UMAX[13]=4;UDEF[13]=3;UST[13]=1;UL[13]=3;
+UMIN[14]=0;UMAX[14]=4;UDEF[14]=4;UST[14]=1;UL[14]=3;
+UMIN[15]=0;UMAX[15]=2;UDEF[15]=2;UST[15]=1;UL[15]=4;
+ui_sc = 1; ui_srate_c = 0; ui_lastid = 0; ui_act = 0; ui_drag = 0; ui_hold = 0; ui_touch_n = 0; ui_dirty = 1;
+gfx_ext_retina = 1;
+
+// C-style integer helpers: sv_idiv (truncating division) comes from sv_common
+
+// ---- SunVox's table interpolation INTERP(v1, v2, p) = (v1*(256-p) + v2*p) / 256 (C int division)
+function vf_interp(v1, v2, p) ( sv_idiv(v1 * (256 - p) + v2 * p, 256); );
+
+// ---- the formant set of the current controllers (the integer part of PS_CMD_RENDER_REPLACE's CHANGED_PARS block).
+// Writes PF[]: f, bandwidth (before the Width control) and level (after Intensity and Volume) of formant a.
+function vf_formants() local(vn, pos, pos2, pos3, a, f1, f2, base, rs, r1, r2, p8, i2, i3)
+(
+  vn = ctl_vowel; vn >= 256 ? vn = 255;
+  pos = 4 * vn;                                 // ((256 * (VOWELS_NUM-1)) * vn) / 256
+  pos2 = floor(pos / 256); pos3 = pos2 + 1;
+  p8 = pos & 255;
+  base = ctl_voice * 75;
+  pos2 = PVM[pos2]; pos3 = PVM[pos3];           // vmap[]
+  a = 0;
+  loop(ctl_nform,
+    f1 = VOW[base + pos2 * 15 + a];
+    f2 = VOW[base + pos3 * 15 + a];
+    ctl_rnd ? (
+      rs = (ctl_seed + ctl_voice) * 32768 + pos2 * 15 + a;
+      r1 = floor(sv_lcg(rs, 12345) / 65536) & 32767;
+      rs = (ctl_seed + ctl_voice) * 32768 + pos3 * 15 + a;
+      r2 = floor(sv_lcg(rs, 12345) / 65536) & 32767;
+      r1 = sv_idiv((r1 - 16384) * ctl_rnd, 1024);
+      r2 = sv_idiv((r2 - 16384) * ctl_rnd, 1024);
+      f1 += sv_idiv(r1, 4);
+      f2 += sv_idiv(r2, 4);
+      f1 < 100 ? f1 = 200 - f1;
+      f2 < 100 ? f2 = 200 - f2;
+      f1 > 8000 ? f1 = 16000 - f1;
+      f2 > 8000 ? f2 = 16000 - f2;
+    );
+    PF[a] = vf_interp(f1, f2, p8);
+    PF[5 + a] = vf_interp(VOW[base + pos2 * 15 + 5 + a], VOW[base + pos3 * 15 + 5 + a], p8);
+    r1 = vf_interp(VOW[base + pos2 * 15 + 10 + a], VOW[base + pos3 * 15 + 10 + a], p8);
+    r1 += ctl_int;
+    r1 > 256 ? r1 = 256;
+    PF[10 + a] = sv_idiv(r1 * ctl_vol, 256);
+    a += 1;
+  );
+);
+
+// glibc 2.41 sincosf() (s_sincosf.c, sincosf_poly) as an exact port, for the official x86_64 library: it computes
+// sin and cos of the float32 angle y with double-precision polynomials and rounds both to float32.
+// The constants are the ones of svs_sinf (sv_synth.jsfx-inc); c0 = 1. Results: vf_sn, vf_cs.
+function vf_sincosf(y) local(ay, r, n, x, x2, x3, x4, x5, x6, s, c, c1, c2, s1, sg, sinq, cosq)
+(
+  ay = abs(y);
+  ay < 0.75 ? (
+    ay < 0.000244140625 ? ( vf_sn = y; vf_cs = 1; ) : (       // |y| < 2^-12
+      x = y; x2 = x * x; x3 = x2 * x; x4 = x2 * x2; x5 = x3 * x2; x6 = x4 * x2;
+      s1 = SVS_S2 + x2 * SVS_S3;
+      c2 = SVS_C3 + x2 * SVS_C4;
+      c1 = 1 + x2 * SVS_C1;
+      s = x + x3 * SVS_S1;
+      c = c1 + x4 * SVS_C2;
+      vf_sn = sv_f32(s + x5 * s1);
+      vf_cs = sv_f32(c + x6 * c2);
+    );
+  ) : ay < 120 ? (
+    r = y * SVS_HPIINV;
+    n = floor(((r < 0 ? ceil(r) : floor(r)) + 8388608) / 16777216);   // ((int32_t)r + 0x800000) >> 24
+    x = y - n * SVS_HPI;
+    n = n - floor(n / 4) * 4;                                         // n & 3
+    sg = (n == 1 || n == 2) ? -1 : 1;                                 // sign[n & 3] = {1, -1, -1, 1}
+    x = x * sg; x2 = x * x;                                           // sincosf_poly(x * s, x * x, ...)
+    x3 = x2 * x; x4 = x2 * x2; x5 = x3 * x2; x6 = x4 * x2;
+    cosq = n >= 2 ? -1 : 1;                                           // the 2nd table (n & 2) has negated cosine coefficients
+    s1 = SVS_S2 + x2 * SVS_S3;
+    c2 = cosq * SVS_C3 + x2 * (cosq * SVS_C4);
+    c1 = cosq + x2 * (cosq * SVS_C1);
+    s = x + x3 * SVS_S1;
+    c = c1 + x4 * (cosq * SVS_C2);
+    sinq = sv_f32(s + x5 * s1);
+    c = sv_f32(c + x6 * c2);
+    (n & 1) ? ( vf_sn = c; vf_cs = sinq; ) : ( vf_sn = sinq; vf_cs = c; );   // odd quadrant: sin and cos swap
+  ) : (
+    vf_sn = sv_f32(sin(y)); vf_cs = sv_f32(cos(y));
+  );
+);
+
+// ---- ff_set(): RBJ band-pass (constant 0 dB peak) coefficients of formant a for both channels
+//   prec 0: the C source literally (the float overloads of sin / cos = glibc sinf / cosf, divisions as written)
+//   prec 2: the official x86_64 library (gcc -ffast-math): glibc sincosf(), alpha = (bw * sin) * (0.5 / f0),
+//           one reciprocal r = 1 / (1 + alpha) shared by the four coefficients
+function vf_coefs(a) local(f0, fs, bw, w0, cs, sn, q, alpha, a0, a1, a2, c0, c1, c2, c3, ch, k, r)
+(
+  f0 = PF[a]; fs = sr_i;
+  // the one deliberate deviation: SunVox lets a formant go to or past Nyquist (only possible below 16.4 kHz sample rates), where the
+  // filter turns unstable and blows up to inf / NaN. Keep it just under Nyquist instead.
+  f0 * 2 > fs * 0.98 ? f0 = floor(fs * 0.49);
+  bw = sv_idiv(PF[5 + a] * ctl_bw, 128);
+  w0 = sv_f32(2 * $pi * sv_f32(f0 / fs));
+  bw >= sv_idiv(fs, 2) ? bw = sv_idiv(fs, 2);
+  bw <= 0 ? bw = 1;
+  ffm ? (
+    vf_sincosf(w0); sn = vf_sn; cs = vf_cs;
+    alpha = sv_f32(sv_f32(bw * sn) * sv_f32(0.5 / f0));
+    r = sv_f32(1 / sv_f32(alpha + 1));
+    c0 = sv_f32(r * alpha);
+    c2 = sv_f32(sv_f32(-2 * cs) * r);
+    c3 = sv_f32(sv_f32(1 - alpha) * r);
+  ) : (
+    prec == 0 ? ( vf_sincosf(w0); sn = vf_sn; cs = vf_cs; ) : ( cs = cos(w0); sn = sin(w0); );
+    q = sv_f32(f0 / bw);
+    alpha = sv_f32(sn / (2 * q));
+    a0 = sv_f32(1 + alpha);
+    a1 = sv_f32(-2 * cs);
+    a2 = sv_f32(1 - alpha);
+    c0 = sv_f32(alpha / a0);
+    c2 = sv_f32(a1 / a0);
+    c3 = sv_f32(a2 / a0);
+  );
+  c1 = -c0;
+  ch = 0;
+  loop(2,
+    k = 2 * a + ch;
+    CB0[k] = c0; CB2[k] = c1; CA1[k] = c2; CA2[k] = c3;
+    ch += 1;
+  );
+);
+
+// ---- the CHANGED_PARS block: all formants -> filter coefficients and levels. ACT[] lists the formants that run
+// (SunVox skips a formant whose level is 0 and leaves its state untouched).
+function vf_set_all() local(a, amp)
+(
+  vf_formants();
+  a = 0; nact = 0;
+  loop(ctl_nform,
+    vf_coefs(a);
+    amp = PF[10 + a];
+    CAMF[2 * a] = amp / 256; CAMF[2 * a + 1] = amp / 256;     // exact in float32
+    amp != 0 ? ( ACT[nact] = a; nact += 1; );
+    a += 1;
+  );
+);
+
+// one formant filter (ff_do for one sample); returns the filter output scaled by its level
+function vf_ff(k, inp) local(x1, x2, y1, y2, v)
+(
+  x2 = FX2[k]; y1 = FY1[k]; y2 = FY2[k];
+  ffm ? (
+    // official x86_64 build (-ffast-math): (b2*x2 - a2*y2) + (b0*x - a1*y1)
+    v = sv_f32(sv_f32(sv_f32(CB2[k] * x2) - sv_f32(CA2[k] * y2)) + sv_f32(sv_f32(CB0[k] * inp) - sv_f32(CA1[k] * y1)));
+  ) : (
+    v = sv_f32(sv_f32(sv_f32(sv_f32(CB0[k] * inp) + sv_f32(CB2[k] * x2)) - sv_f32(CA1[k] * y1)) - sv_f32(CA2[k] * y2));
+  );
+  FX2[k] = FX1[k]; FX1[k] = inp;
+  FY2[k] = y1; FY1[k] = v;
+  sv_f32(v * CAMF[k]);
+);
+
+// parse the sliders (also called from @block after a UI edit)
+function sv_apply()
+(
+  prec = floor(sv_prec + 0.5);
+  sv_exact = prec != 1;
+  ffm = prec == 2;
+  ctl_vol = floor(sv_vol + 0.5);
+  ctl_bw = floor(sv_bw + 0.5);
+  ctl_int = floor(sv_int + 0.5);
+  ctl_nform = max(1, min(5, floor(sv_nform + 0.5)));
+  ctl_vowel = floor(sv_vowel + 0.5);
+  ctl_voice = max(0, min(3, floor(sv_voice + 0.5)));
+  ctl_mono = sv_chan >= 0.5;
+  ctl_rnd = floor(sv_rnd + 0.5);
+  ctl_seed = floor(sv_seed + 0.5);
+  PVM[0] = floor(sv_v1 + 0.5); PVM[1] = floor(sv_v2 + 0.5); PVM[2] = floor(sv_v3 + 0.5);
+  PVM[3] = floor(sv_v4 + 0.5); PVM[4] = floor(sv_v5 + 0.5);
+  coef_dirty = 1; ui_dirty = 1;
+);
+
+function ui_read() ( UV[1] = sv_vol; UV[2] = sv_bw; UV[3] = sv_int; UV[4] = sv_nform; UV[5] = sv_vowel; UV[6] = sv_voice; UV[7] = sv_chan; UV[8] = sv_rnd; UV[9] = sv_seed; UV[10] = sv_v1; UV[11] = sv_v2; UV[12] = sv_v3; UV[13] = sv_v4; UV[14] = sv_v5; UV[15] = sv_prec; );
+function ui_write(id, v) (
+  id === 1 ? ( sv_vol = v );
+  id === 2 ? ( sv_bw = v );
+  id === 3 ? ( sv_int = v );
+  id === 4 ? ( sv_nform = v );
+  id === 5 ? ( sv_vowel = v );
+  id === 6 ? ( sv_voice = v );
+  id === 7 ? ( sv_chan = v );
+  id === 8 ? ( sv_rnd = v );
+  id === 9 ? ( sv_seed = v );
+  id === 10 ? ( sv_v1 = v );
+  id === 11 ? ( sv_v2 = v );
+  id === 12 ? ( sv_v3 = v );
+  id === 13 ? ( sv_v4 = v );
+  id === 14 ? ( sv_v5 = v );
+  id === 15 ? ( sv_prec = v );
+);
+function ui_notify(id, e) (   // slider_automate(var) = touch / change, (var, 1) = end touch
+  id === 1 ? ( e ? slider_automate(sv_vol, 1) : slider_automate(sv_vol) );
+  id === 2 ? ( e ? slider_automate(sv_bw, 1) : slider_automate(sv_bw) );
+  id === 3 ? ( e ? slider_automate(sv_int, 1) : slider_automate(sv_int) );
+  id === 4 ? ( e ? slider_automate(sv_nform, 1) : slider_automate(sv_nform) );
+  id === 5 ? ( e ? slider_automate(sv_vowel, 1) : slider_automate(sv_vowel) );
+  id === 6 ? ( e ? slider_automate(sv_voice, 1) : slider_automate(sv_voice) );
+  id === 7 ? ( e ? slider_automate(sv_chan, 1) : slider_automate(sv_chan) );
+  id === 8 ? ( e ? slider_automate(sv_rnd, 1) : slider_automate(sv_rnd) );
+  id === 9 ? ( e ? slider_automate(sv_seed, 1) : slider_automate(sv_seed) );
+  id === 10 ? ( e ? slider_automate(sv_v1, 1) : slider_automate(sv_v1) );
+  id === 11 ? ( e ? slider_automate(sv_v2, 1) : slider_automate(sv_v2) );
+  id === 12 ? ( e ? slider_automate(sv_v3, 1) : slider_automate(sv_v3) );
+  id === 13 ? ( e ? slider_automate(sv_v4, 1) : slider_automate(sv_v4) );
+  id === 14 ? ( e ? slider_automate(sv_v5, 1) : slider_automate(sv_v5) );
+  id === 15 ? ( e ? slider_automate(sv_prec, 1) : slider_automate(sv_prec) );
+);
+function ui_chg(id) ( id === 1 ? sliderchange(sv_vol); id === 2 ? sliderchange(sv_bw); id === 3 ? sliderchange(sv_int); id === 4 ? sliderchange(sv_nform); id === 5 ? sliderchange(sv_vowel); id === 6 ? sliderchange(sv_voice); id === 7 ? sliderchange(sv_chan); id === 8 ? sliderchange(sv_rnd); id === 9 ? sliderchange(sv_seed); id === 10 ? sliderchange(sv_v1); id === 11 ? sliderchange(sv_v2); id === 12 ? sliderchange(sv_v3); id === 13 ? sliderchange(sv_v4); id === 14 ? sliderchange(sv_v5); id === 15 ? sliderchange(sv_prec); );
+function ui_desc(id, s) (
+  id === 1 ? strcpy(s, "Volume: scales every formant level (0-512, 256 = 1x)") :
+  id === 2 ? strcpy(s, "Formant width: bandwidth = table bandwidth x width / 128 (0-256, 128 = the table)") :
+  id === 3 ? strcpy(s, "Intensity: added to every formant level, up to 256, before Volume (0-256)") :
+  id === 4 ? strcpy(s, "Formants: how many formant filters run (1-5); the higher ones are dropped") :
+  id === 5 ? strcpy(s, "Vowel: position along the five vowel slots below (0-256); drag the bar") :
+  id === 6 ? strcpy(s, "Voice type: which formant table is used (soprano, alto, tenor, bass); click = next") :
+  id === 7 ? strcpy(s, "Channels: stereo, or mono (left input only, sent to both outputs)") :
+  id === 8 ? strcpy(s, "Random frequency: moves every formant by a seeded random amount (0-1024, 0 = off)") :
+  id === 9 ? strcpy(s, "Random seed: the same seed gives the same offsets (0-32768); no effect while Random frequency is 0") :
+  id === 15 ? strcpy(s, "Precision: bit-exact source order / fast (double) / bit-exact official SunVox x86_64 build") :
+  id === 10 ? strcpy(s, "Vowel 1: the vowel of the table (a e i o u) that sits at position 0 of the Vowel bar") :
+  id === 11 ? strcpy(s, "Vowel 2: the vowel of the table (a e i o u) that sits at position 64 of the Vowel bar") :
+  id === 12 ? strcpy(s, "Vowel 3: the vowel of the table (a e i o u) that sits at position 128 of the Vowel bar") :
+  id === 13 ? strcpy(s, "Vowel 4: the vowel of the table (a e i o u) that sits at position 192 of the Vowel bar") :
+  id === 14 ? strcpy(s, "Vowel 5: the vowel of the table (a e i o u) that sits at position 256 of the Vowel bar") :
+  strcpy(s, "");
+);
+function ui_lbl(set, v, s) (
+  set === 1 && v === 0 ? strcpy(s, "stereo");
+  set === 1 && v === 1 ? strcpy(s, "mono");
+  set === 2 && v === 0 ? strcpy(s, "soprano");
+  set === 2 && v === 1 ? strcpy(s, "alto");
+  set === 2 && v === 2 ? strcpy(s, "tenor");
+  set === 2 && v === 3 ? strcpy(s, "bass");
+  set === 3 && v === 0 ? strcpy(s, "a");
+  set === 3 && v === 1 ? strcpy(s, "e");
+  set === 3 && v === 2 ? strcpy(s, "i");
+  set === 3 && v === 3 ? strcpy(s, "o");
+  set === 3 && v === 4 ? strcpy(s, "u");
+  set === 4 && v === 0 ? strcpy(s, "source");
+  set === 4 && v === 1 ? strcpy(s, "fast");
+  set === 4 && v === 2 ? strcpy(s, "official");
+);
+
+// ======================================================================================================
+// Custom UI (@gfx). All 15 sliders are hidden in REAPER's default panel; this panel edits them instead.
+// Slider access is by SLIDER NUMBER through the generated functions ui_read / ui_write / ui_notify / ui_chg /
+// ui_lbl / ui_desc and the generated metadata arrays (min, max, default, wheel step, label set).
+// Editing protocol (as SpectraVoice / FMX): every change writes the slider, calls slider_automate() (automation /
+// touch recording) and asks @block to apply it (ui_commit: the sound follows the drag live); at the end of the
+// gesture (mouse release, or 0.4 s after the last wheel step) the touch ends, the host gets sliderchange() and one
+// undo point (sliderchange(-1)).
+// Display: everything the panel shows is computed HERE from the slider values (never from the audio code's
+// variables), only when a value changed, so it is thread safe, works with the transport stopped and costs nothing
+// while idle. EEL2 locals are static, so the panel has its own copies of the few helpers it shares with the DSP.
+// Layout (logical units, scaled by ui_sc to the window; nothing ever leaves the window): title bar, formant display
+// (frequency response of the filter bank, formant peaks) + F1/F2 vowel map, vowel bar with its five slots, control
+// grid, status line.
+// ======================================================================================================
+function ui_px(v) ( max(0, floor(v * ui_sc + 0.5)); );
+function ui_fill(x, y, w, h) local(x0, y0)
+(
+  x0 = ui_px(x); y0 = ui_px(y);
+  gfx_rect(x0, y0, max(1, ui_px(x + w) - x0), max(1, ui_px(y + h) - y0));
+);
+function ui_col(r, g, b) ( gfx_set(r / 255, g / 255, b / 255, 1); );
+function ui_cola(r, g, b, a) ( gfx_set(r / 255, g / 255, b / 255, a); );
+// text in a logical rectangle; fl: 1 = centre, 2 = right, 4 = vertical centre (gfx_drawstr flags)
+function ui_text(s, x, y, w, h, fl) ( gfx_x = ui_px(x); gfx_y = ui_px(y); gfx_drawstr(s, fl, ui_px(x + w), ui_px(y + h)); );
+// formant colours F1..F5
+function ui_fcol(a, al) (
+  a === 0 ? gfx_set(1, 0.62, 0.24, al) : a === 1 ? gfx_set(0.95, 0.82, 0.28, al) : a === 2 ? gfx_set(0.40, 0.85, 0.55, al) :
+  a === 3 ? gfx_set(0.28, 0.73, 0.92, al) : gfx_set(0.72, 0.52, 0.96, al);
+);
+
+// ---- edit lifecycle
+function ui_edit_begin() ( ui_drag = 1; ui_hold = 0; );
+function ui_edit_set(id, nv)
+(
+  nv = floor(nv + 0.5);
+  nv < UMIN[id] ? ( nv = UMIN[id] );
+  nv > UMAX[id] ? ( nv = UMAX[id] );
+  nv !== floor(UV[id] + 0.5) ? (
+    ui_write(id, nv); UV[id] = nv;
+    ui_notify(id, 0);                           // slider_automate(): records automation / touch
+    UT[id] === 0 ? ( UT[id] = 1; ui_touch_n += 1; );
+    ui_commit = 1;                              // @block applies it (live)
+  );
+);
+function ui_edit_end() local(i)
+(
+  ui_drag = 0; ui_hold = 0;
+  ui_touch_n > 0 ? (
+    i = 1;
+    loop(15,
+      UT[i] ? ( ui_notify(i, 1); ui_chg(i); UT[i] = 0; );   // end touch, then sliderchange()
+      i += 1;
+    );
+    ui_touch_n = 0;
+    ui_commit = 1;
+    sliderchange(-1);                           // new undo point
+  );
+);
+function ui_set1(id, nv) ( ui_edit_begin(); ui_edit_set(id, nv); ui_edit_end(); );
+
+// ---- right-click menus (enum: pick a value; numeric: reset / min / max)
+function ui_menu(id, v) local(mn, mx, i, r)
+(
+  mn = UMIN[id]; mx = UMAX[id];
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  UL[id] > 0 ? (
+    strcpy(#ui_m, "");
+    i = mn;
+    while (i <= mx) (
+      i === v ? strcat(#ui_m, "!");
+      ui_lbl(UL[id], i - mn, #ui_t);
+      strcat(#ui_m, #ui_t);
+      i < mx ? strcat(#ui_m, "|");
+      i += 1;
+    );
+    r = gfx_showmenu(#ui_m);
+    r > 0 ? ui_set1(id, mn + r - 1);
+  ) : (
+    strcpy(#ui_m, "Reset to default|Minimum|Maximum");
+    r = gfx_showmenu(#ui_m);
+    r === 1 ? ui_set1(id, UDEF[id]) :
+    r === 2 ? ui_set1(id, mn) :
+    r === 3 ? ui_set1(id, mx);
+  );
+  ui_ignore = 1;                                // swallow the mouse-up that closed the menu
+);
+
+function ui_valstr(id, v, s) ( UL[id] > 0 ? ui_lbl(UL[id], v - UMIN[id], s) : sprintf(s, "%d", v); );
+
+// ---- one editable cell. bar = 1: tinted fill proportional to the value.
+//   drag (up / right = more; Shift or Ctrl = fine /10; both = /100), wheel (Shift/Ctrl = 1 unit),
+//   double-click = default, right-click = menu; enum cells: click = next (Shift: previous), wheel steps.
+function ui_cell(id, x, y, w, h, bar) local(hov, v, mn, mx, rng, isenum, fw, nv, act, d)
+(
+  v = floor(UV[id] + 0.5); mn = UMIN[id]; mx = UMAX[id]; rng = mx - mn; isenum = UL[id] > 0;
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && (ui_act === 0 || ui_act === id) && !ui_ignore;
+  hov ? ( ui_hot = id );
+  hov && ui_lpress ? (
+    (ui_lastid === id && ui_now - ui_lastt < 0.35) ? (
+      ui_lastid = 0;
+      ui_set1(id, UDEF[id]);                    // double-click: default
+    ) : (
+      ui_lastid = id; ui_lastt = ui_now;
+      isenum ? (
+        nv = v + (ui_shift ? -1 : 1);
+        nv > mx ? ( nv = mn ) : nv < mn ? ( nv = mx );
+        ui_set1(id, nv);
+      ) : (
+        ui_act = id; ui_v0 = v; ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; ui_edit_begin();
+      );
+    );
+  );
+  hov && ui_rpress ? ui_menu(id, v);
+  ui_act === id && ui_l ? (
+    ui_fine !== ui_m0 ? ( ui_v0 = floor(UV[id] + 0.5); ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; );
+    fw = (ui_shift && ui_ctrl) ? 0.01 : ui_fine ? 0.1 : 1;
+    ui_edit_set(id, ui_v0 + ((ui_mx - ui_x0) - (ui_my - ui_y0)) * rng / 250 * fw);
+  );
+  hov && mouse_wheel !== 0 && ui_act === 0 ? (
+    ui_edit_begin();
+    d = mouse_wheel > 0 ? 1 : -1;
+    ui_edit_set(id, floor(UV[id] + 0.5) + d * ((isenum || ui_fine) ? 1 : UST[id]));
+    ui_hold = ui_now + 0.4;                     // end of wheel gesture
+    mouse_wheel = 0;
+  );
+  act = ui_act === id;
+  v = floor(UV[id] + 0.5);
+  act ? ui_col(78, 98, 124) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  (bar && rng > 0) ? (
+    gfx_set(0.20, 0.50, 0.85, 0.50);
+    ui_fill(x, y, w * (v - mn) / rng, h);
+  );
+  ui_valstr(id, v, #ui_s);
+  ui_dim ? ui_col(125, 137, 150) : ui_col(228, 234, 240);
+  ui_text(#ui_s, x, y, w, h, 5);
+);
+
+// ---- the vowel bar (slider 5): a track with the five vowel positions; click / drag sets the position,
+// Shift / Ctrl drag = fine (relative), wheel, double-click = default, right-click = menu
+function ui_vbar(x, y, w, h, c0, c4) local(hov, v, fw, xc, k, d)
+(
+  v = floor(UV[5] + 0.5);
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && (ui_act === 0 || ui_act === 5) && !ui_ignore;
+  hov ? ( ui_hot = 5 );
+  hov && ui_lpress ? (
+    (ui_lastid === 5 && ui_now - ui_lastt < 0.35) ? (
+      ui_lastid = 0;
+      ui_set1(5, UDEF[5]);
+    ) : (
+      ui_lastid = 5; ui_lastt = ui_now;
+      ui_act = 5; ui_v0 = v; ui_x0 = ui_mx; ui_m0 = ui_fine; ui_edit_begin();
+      ui_fine ? 0 : ui_edit_set(5, (ui_mx - c0) / (c4 - c0) * 256);
+    );
+  );
+  hov && ui_rpress ? ui_menu(5, v);
+  ui_act === 5 && ui_l ? (
+    ui_fine !== ui_m0 ? ( ui_v0 = floor(UV[5] + 0.5); ui_x0 = ui_mx; ui_m0 = ui_fine; );
+    fw = (ui_shift && ui_ctrl) ? 0.01 : 0.1;
+    ui_fine ? ui_edit_set(5, ui_v0 + (ui_mx - ui_x0) / (c4 - c0) * 256 * fw) : ui_edit_set(5, (ui_mx - c0) / (c4 - c0) * 256);
+  );
+  hov && mouse_wheel !== 0 && ui_act === 0 ? (
+    ui_edit_begin();
+    d = mouse_wheel > 0 ? 1 : -1;
+    ui_edit_set(5, floor(UV[5] + 0.5) + d * (ui_fine ? 1 : UST[5]));
+    ui_hold = ui_now + 0.4;
+    mouse_wheel = 0;
+  );
+  v = floor(UV[5] + 0.5);
+  xc = c0 + (c4 - c0) * min(v, 256) / 256;
+  ui_col(31, 39, 50); ui_fill(x, y, w, h);
+  ui_col(48, 60, 76); ui_fill(c0, y + h / 2 - 2, c4 - c0, 4);
+  gfx_set(0.20, 0.50, 0.85, 0.80); ui_fill(c0, y + h / 2 - 2, xc - c0, 4);
+  k = 0;
+  loop(5,
+    ui_col(86, 104, 128); ui_fill(c0 + (c4 - c0) * k / 4 - 1, y + 4, 2, h - 8);
+    k += 1;
+  );
+  (ui_act === 5 || hov) ? ui_col(255, 190, 100) : ui_col(255, 166, 48);
+  ui_fill(xc - 4, y + 1, 8, h - 2);
+);
+
+// ---- model of the formants (the integer part of SunVox's CHANGED_PARS block, from the slider values only)
+function ui_idiv(a, b) ( a < 0 ? -floor(-a / b) : floor(a / b); );
+function ui_lcg(g) local(hi, lo)
+(
+  hi = floor(g / 65536); lo = g - hi * 65536;
+  g = ((hi * 1103515245) & 65535) * 65536 + lo * 1103515245 + 12345;
+  g - floor(g / 4294967296) * 4294967296;
+);
+// pos = 4 * vowel (0..1020; 1024 = the end of the bar); writes d[0..4] = frequency, d[5..9] = bandwidth, d[10..14] = level
+function ui_form(pos, d) local(p0, p1, p8, a, base, f1, f2, rs, r1, r2, voice, rnd, seed, m0, m1, i0, i1, lv)
+(
+  p0 = floor(pos / 256); p1 = min(p0 + 1, 4); p8 = pos - p0 * 256;
+  voice = max(0, min(3, floor(UV[6] + 0.5))); rnd = floor(UV[8] + 0.5); seed = floor(UV[9] + 0.5);
+  m0 = floor(UV[10 + p0] + 0.5); m1 = floor(UV[10 + p1] + 0.5);
+  base = voice * 75;
+  a = 0;
+  loop(5,
+    f1 = VOW[base + m0 * 15 + a];
+    f2 = VOW[base + m1 * 15 + a];
+    rnd ? (
+      rs = (seed + voice) * 32768 + m0 * 15 + a;
+      r1 = floor(ui_lcg(rs) / 65536) & 32767;
+      rs = (seed + voice) * 32768 + m1 * 15 + a;
+      r2 = floor(ui_lcg(rs) / 65536) & 32767;
+      r1 = ui_idiv((r1 - 16384) * rnd, 1024);
+      r2 = ui_idiv((r2 - 16384) * rnd, 1024);
+      f1 += ui_idiv(r1, 4);
+      f2 += ui_idiv(r2, 4);
+      f1 < 100 ? f1 = 200 - f1;
+      f2 < 100 ? f2 = 200 - f2;
+      f1 > 8000 ? f1 = 16000 - f1;
+      f2 > 8000 ? f2 = 16000 - f2;
+    );
+    d[a] = ui_idiv(f1 * (256 - p8) + f2 * p8, 256);
+    d[5 + a] = ui_idiv(VOW[base + m0 * 15 + 5 + a] * (256 - p8) + VOW[base + m1 * 15 + 5 + a] * p8, 256);
+    lv = ui_idiv(VOW[base + m0 * 15 + 10 + a] * (256 - p8) + VOW[base + m1 * 15 + 10 + a] * p8, 256);
+    lv += floor(UV[3] + 0.5);
+    lv > 256 ? lv = 256;
+    d[10 + a] = ui_idiv(lv * floor(UV[1] + 0.5), 256);
+    a += 1;
+  );
+);
+
+// ---- everything the display needs: slot / current formants, filter coefficients, frequency response (dB)
+function ui_calc() local(a, i, k, nf, fs, f0, bw, w0, sn, alpha, a0, f, w, cw1, sw1, cw2, sw2, nr, ni, dr, di, dd, sr_, si_, mag, c0, a1, a2, gn, vn)
+(
+  nf = max(1, min(5, floor(UV[4] + 0.5)));
+  vn = floor(UV[5] + 0.5); vn > 255 ? vn = 255;
+  ui_form(4 * vn, UCUR);
+  k = 0; loop(5, ui_form(256 * k, USLOT + 15 * k); k += 1; );
+  fs = floor(srate + 0.5);
+  ui_fmax = min(fs * 0.5, 12000); ui_fmin = 60; ui_lg = log(ui_fmax / ui_fmin);
+  a = 0;
+  loop(5,
+    f0 = UCUR[a];
+    bw = ui_idiv(UCUR[5 + a] * floor(UV[2] + 0.5), 128);
+    bw >= floor(fs / 2) ? bw = floor(fs / 2);
+    bw <= 0 ? bw = 1;
+    f0 * 2 > fs * 0.98 ? f0 = floor(fs * 0.49);
+    w0 = 2 * $pi * f0 / fs; sn = sin(w0);
+    alpha = sn / (2 * (f0 / bw)); a0 = 1 + alpha;
+    UFC[4 * a] = alpha / a0; UFC[4 * a + 1] = -2 * cos(w0) / a0; UFC[4 * a + 2] = (1 - alpha) / a0;
+    UFC[4 * a + 3] = a < nf ? UCUR[10 + a] / 256 : 0;
+    a += 1;
+  );
+  i = 0;
+  loop(192,
+    f = ui_fmin * exp(ui_lg * (i + 0.5) / 192);
+    w = 2 * $pi * f / fs;
+    cw1 = cos(w); sw1 = sin(w); cw2 = cos(2 * w); sw2 = sin(2 * w);
+    sr_ = 0; si_ = 0;
+    a = 0;
+    loop(5,
+      gn = UFC[4 * a + 3];
+      gn > 0 ? (
+        c0 = UFC[4 * a]; a1 = UFC[4 * a + 1]; a2 = UFC[4 * a + 2];
+        nr = c0 * (1 - cw2); ni = c0 * sw2;
+        dr = 1 + a1 * cw1 + a2 * cw2; di = -a1 * sw1 - a2 * sw2;
+        dd = dr * dr + di * di;
+        sr_ += gn * (nr * dr + ni * di) / dd;
+        si_ += gn * (ni * dr - nr * di) / dd;
+      );
+      a += 1;
+    );
+    mag = sqrt(sr_ * sr_ + si_ * si_);
+    UCURVE[i] = 8.685889638 * log(max(mag, 0.000001));
+    i += 1;
+  );
+);
+function ui_xf(f, x, w) ( x + w * log(max(f, 1) / ui_fmin) / ui_lg; );
+
+// one formant: label (row at ly), marker line, bandwidth bar and the peak dot
+function ui_fmark(a, px, pw, py, ph, ly, tf, lw, nf) local(f, lv, xx, bwh, ax, idx)
+(
+  f = UCUR[a]; lv = UCUR[10 + a];
+  xx = ui_xf(f, px, pw);
+  bwh = ui_idiv(UCUR[5 + a] * floor(UV[2] + 0.5), 128);
+  ax = max(2, ui_xf(f + bwh * 0.5, px, pw) - ui_xf(max(1, f - bwh * 0.5), px, pw));
+  lv > 0 ? (
+    ui_fcol(a, 0.55); ui_fill(xx, ly + 11, 1, py + ph - (ly + 11));
+    ui_fcol(a, 0.90); ui_fill(xx - ax / 2, py + ph - 3, ax, 3);
+    idx = max(0, min(191, floor(log(max(f, 1) / ui_fmin) / ui_lg * 192)));
+    ui_fcol(a, 1); ui_fill(xx - 2, py + ph - max(0, min(1, (UCURVE[idx] + 48) / 60)) * ph - 3, 5, 5);
+    sprintf(#ui_t, "F%d %d", a + 1, f);
+    ui_fcol(a, 1);
+  ) : (
+    ui_cola(110, 122, 136, 0.35); ui_fill(xx, ly + 11, 1, py + ph - (ly + 11));
+    sprintf(#ui_t, "F%d off", a + 1);
+    ui_col(110, 122, 136);
+  );
+  ui_text(#ui_t, tf - lw / 2, ly, lw, 11, 1);
+);
+
+// ---- the formant display: response curve of the whole filter bank, formant peaks (frequency, level, bandwidth)
+function ui_disp(x, y, w, h) local(px, py, pw, ph, i, a, b, db, hh, bx, f, xx, k, ty, hov, idx, hf, hdb, nf, tf, rk, lw, row)
+(
+  px = x; pw = w; py = y + 36; ph = h - 36 - 12;
+  nf = max(1, min(5, floor(UV[4] + 0.5)));
+  ui_col(31, 39, 50); ui_fill(x, y, w, h);
+  gfx_setfont(2);
+  // dB grid
+  k = 0;
+  loop(3,
+    ty = py + ph * (12 + 20 * k) / 60;
+    ui_col(44, 56, 72); ui_fill(px, ty, pw, 1);
+    ui_col(100, 113, 128);
+    k === 0 ? strcpy(#ui_t, "0 dB") : k === 1 ? strcpy(#ui_t, "-20") : strcpy(#ui_t, "-40");
+    ui_text(#ui_t, px + 3, ty - 11, 40, 11, 0);
+    k += 1;
+  );
+  // frequency grid
+  k = 0;
+  loop(10,
+    f = k === 0 ? 100 : k === 1 ? 200 : k === 2 ? 500 : k === 3 ? 1000 : k === 4 ? 2000 : k === 5 ? 3000 : k === 6 ? 5000 : k === 7 ? 8000 : k === 8 ? 10000 : 12000;
+    f < ui_fmax ? (
+      xx = ui_xf(f, px, pw);
+      ui_col(44, 56, 72); ui_fill(xx, py, 1, ph);
+      ui_col(100, 113, 128);
+      f >= 1000 ? sprintf(#ui_t, "%dk", f / 1000) : sprintf(#ui_t, "%d", f);
+      ui_text(#ui_t, xx - 20, py + ph + 1, 40, 11, 1);
+    );
+    k += 1;
+  );
+  // response curve: 192 columns, dB range -48 .. +12
+  bw_ = pw / 192;
+  i = 0;
+  loop(192,
+    db = UCURVE[i];
+    hh = max(0, min(1, (db + 48) / 60)) * ph;
+    hh > 0.5 ? (
+      bx = px + i * bw_;
+      gfx_set(0.20, 0.50, 0.85, 0.40); ui_fill(bx, py + ph - hh, bw_, hh);
+      gfx_set(0.45, 0.76, 1.00, 1.00); ui_fill(bx, py + ph - hh, bw_, max(1.5 / ui_sc, 1.5));
+    );
+    i += 1;
+  );
+  // formants, left to right; each label takes the first of three rows where it does not collide with the previous one
+  UROW[0] = -100000; UROW[1] = -100000; UROW[2] = -100000;
+  k = 0;
+  loop(5,
+    a = 0;
+    loop(5,
+      a < nf ? (
+        rk = 0; b = 0;
+        loop(5, (b < nf && (UCUR[b] < UCUR[a] || (UCUR[b] === UCUR[a] && b < a))) ? rk += 1; b += 1; );
+        rk === k ? (
+          xx = ui_xf(UCUR[a], px, pw);
+          lw = UCUR[10 + a] <= 0 ? 44 : UCUR[a] >= 1000 ? 54 : 48;
+          tf = min(max(xx, px + lw / 2), px + pw - lw / 2);
+          row = 2;
+          UROW[0] <= tf - lw / 2 - 2 ? ( row = 0; ) : UROW[1] <= tf - lw / 2 - 2 ? ( row = 1; );
+          UROW[row] = tf + lw / 2;
+          ui_fmark(a, px, pw, py, ph, y + 2 + row * 11, tf, lw, nf);
+        );
+      );
+      a += 1;
+    );
+    k += 1;
+  );
+  // header line: what the plot is, and the value under the pointer
+  hov = ui_mx >= px && ui_mx < px + pw && ui_my >= y && ui_my < y + h && ui_act === 0 && !ui_ignore;
+  hov ? (
+    ui_hot = 0; ui_hotx = 1;
+    idx = max(0, min(191, floor((ui_mx - px) / pw * 192)));
+    hf = ui_fmin * exp(ui_lg * (ui_mx - px) / pw); hdb = UCURVE[idx];
+    ui_col(236, 240, 244); ui_fill(ui_mx, py, 1, ph);
+    sprintf(#ui_t, "%d Hz   %.1f dB", hf, hdb);
+    ui_col(236, 240, 244); ui_text(#ui_t, px + pw - 154, py + 1, 150, 11, 2);
+  );
+);
+
+// ---- the F1 / F2 vowel map (classic vowel chart: F2 right to left, F1 top to bottom): the five slots, the path the
+// Vowel bar travels along, and the current vowel
+function ui_vmap(x, y, w, h) local(px, py, pw, ph, k, j, t, f1, f2, xs, ys, xe, ye, xc, yc, f1a, f2a, hov, vn)
+(
+  px = x + 4; py = y + 16; pw = w - 8; ph = h - 20;
+  ui_col(31, 39, 50); ui_fill(x, y, w, h);
+  gfx_setfont(2);
+  ui_col(125, 137, 150); ui_text("Vowel map (F2 across, F1 down)", x + 4, y + 1, w - 8, 11, 0);
+  // grid: F2 1000 / 2000 / 3000 (right to left), F1 300 / 500 / 700 / 900
+  k = 1000;
+  loop(3, xc = px + pw * (3500 - k) / 3000; ui_col(44, 56, 72); ui_fill(xc, py, 1, ph); k += 1000; );
+  k = 300;
+  loop(4, yc = py + ph * (k - 150) / 1000; ui_col(44, 56, 72); ui_fill(px, yc, pw, 1); k += 200; );
+  // path
+  k = 0;
+  loop(4,
+    j = 0;
+    loop(14,
+      t = (j + 0.5) / 14;
+      f1a = USLOT[15 * k] * (1 - t) + USLOT[15 * (k + 1)] * t;
+      f2a = USLOT[15 * k + 1] * (1 - t) + USLOT[15 * (k + 1) + 1] * t;
+      xc = px + pw * max(0, min(1, (3500 - f2a) / 3000)); yc = py + ph * max(0, min(1, (f1a - 150) / 1000));
+      ui_col(70, 88, 112); ui_fill(xc - 1, yc - 1, 2, 2);
+      j += 1;
+    );
+    k += 1;
+  );
+  // slots
+  k = 0;
+  loop(5,
+    xc = px + pw * max(0, min(1, (3500 - USLOT[15 * k + 1]) / 3000)); yc = py + ph * max(0, min(1, (USLOT[15 * k] - 150) / 1000));
+    ui_col(125, 150, 185); ui_fill(xc - 3, yc - 3, 7, 7);
+    ui_lbl(3, floor(UV[10 + k] + 0.5), #ui_t);
+    ui_col(200, 212, 226);
+    xc > px + pw * 0.6 ? ui_text(#ui_t, xc - 14, yc - 6, 10, 11, 2) : ui_text(#ui_t, xc + 5, yc - 6, 10, 11, 0);
+    k += 1;
+  );
+  // current vowel
+  xc = px + pw * max(0, min(1, (3500 - UCUR[1]) / 3000)); yc = py + ph * max(0, min(1, (UCUR[0] - 150) / 1000));
+  ui_col(236, 240, 244); ui_fill(xc - 5, yc - 5, 11, 11);
+  ui_col(255, 166, 48); ui_fill(xc - 4, yc - 4, 9, 9);
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && ui_act === 0 && !ui_ignore;
+  hov ? ( ui_hot = 0; ui_hotx = 2; );
+);
+
+function ui_cid(k) ( k === 0 ? 1 : k === 1 ? 2 : k === 2 ? 3 : k === 3 ? 4 : k === 4 ? 6 : k === 5 ? 8 : k === 6 ? 9 : k === 7 ? 7 : k === 8 ? 15 : 0; );
+function ui_clab(k, s)
+(
+  k === 0 ? strcpy(s, "Volume") : k === 1 ? strcpy(s, "Formant width") : k === 2 ? strcpy(s, "Intensity") : k === 3 ? strcpy(s, "Formants") :
+  k === 4 ? strcpy(s, "Voice type") : k === 5 ? strcpy(s, "Random frequency") : k === 6 ? strcpy(s, "Random seed") :
+  k === 7 ? strcpy(s, "Channels") : k === 8 ? strcpy(s, "Precision") : strcpy(s, "Vowel now");
+);
+
+// ---- the panel
+function ui_frame() local(ncols, nrows, gap, cw, k, hid, cx, cy, cy0, vy, dh, dy, mapw, dw, fy, ncl, cwv, c0, c4, y2, y3, p0, p8, pc, i, vn, ch)
+(
+  gfx_getchar();                                // flush keys; makes mouse_cap carry Shift / Ctrl without a click
+  ui_now = time_precise();
+  ui_sc = max(0.5, min(gfx_w / 640, gfx_h / 400));
+  ui_lw = gfx_w / ui_sc; ui_lh = gfx_h / ui_sc;
+  ui_mx = mouse_x / ui_sc; ui_my = mouse_y / ui_sc;
+  ui_l = (mouse_cap & 1) !== 0; ui_r = (mouse_cap & 2) !== 0;
+  ui_shift = (mouse_cap & 8) !== 0; ui_ctrl = (mouse_cap & 4) !== 0;
+  ui_fine = (ui_shift || ui_ctrl) ? 1 : 0;
+  (!ui_l && !ui_r) ? ( ui_ignore = 0 );
+  ui_lpress = ui_l && !ui_pl && !ui_ignore;
+  ui_rpress = ui_r && !ui_pr && !ui_ignore;
+  ui_hot = 0; ui_hotx = 0; ui_dim = 0;
+  ui_read();
+  // recompute the display model only when a value (or the sample rate) changed
+  ch = srate !== ui_srate_c; ui_srate_c = srate;
+  i = 1;
+  loop(15, UV[i] !== UCACHE[i] ? ( ch = 1; UCACHE[i] = UV[i]; ); i += 1; );
+  ch ? ui_calc();
+
+  gfx_clear = 22 + 28 * 256 + 36 * 65536;
+  ncl = ui_px(12);
+  ncl !== ui_fs_last ? (
+    gfx_setfont(1, "Arial", ncl);
+    gfx_setfont(2, "Arial", ui_px(10.5));
+    gfx_setfont(3, "Arial", ui_px(14), 'b');
+    ui_fs_last = ncl;
+  );
+
+  // title bar
+  ui_col(30, 38, 50); ui_fill(0, 0, ui_lw, 24);
+  ui_col(255, 166, 48); ui_fill(0, 24, ui_lw, 1);
+  gfx_setfont(3); ui_col(236, 240, 244); ui_text("SunVox Vocal Filter (port)", 10, 0, 320, 24, 4);
+  gfx_setfont(2); ui_col(125, 137, 150);
+  ui_lbl(2, floor(UV[6] + 0.5), #ui_t);
+  k = max(1, min(5, floor(UV[4] + 0.5)));
+  sprintf(#ui_s, "%s, %d formant%s, %d Hz", #ui_t, k, k > 1 ? "s" : "", floor(srate + 0.5));
+  ui_text(#ui_s, ui_lw - 300, 0, 290, 24, 6);
+
+  // layout: display + vowel map, vowel bar block, control grid, status line
+  ncols = ui_lw >= 1000 ? 10 : 5; nrows = ceil(10 / ncols);
+  gap = 8; cw = (ui_lw - 20 - (ncols - 1) * gap) / ncols;
+  fy = ui_lh - 22;
+  cy0 = fy - 6 - nrows * 42;
+  vy = cy0 - 6 - 60;
+  dy = 30; dh = max(70, vy - 6 - dy);
+  mapw = max(150, floor(ui_lw * 0.30)); dw = ui_lw - 20 - mapw - 6;
+  gfx_setfont(2);
+  ui_disp(10, dy, dw, dh);
+  ui_vmap(10 + dw + 6, dy, mapw, dh);
+
+  // vowel bar (slider 5) and the five slots (sliders 10..14), slot k sits under position 64 k
+  ui_col(125, 137, 150); ui_text("Vowel position", 10, vy, 200, 12, 4);
+  vn = min(255, floor(UV[5] + 0.5)); p0 = floor(4 * vn / 256); p8 = 4 * vn - p0 * 256;
+  ui_lbl(3, floor(UV[10 + p0] + 0.5), #ui_t);
+  p8 > 0 ? (
+    ui_lbl(3, floor(UV[11 + p0] + 0.5), #ui_s);
+    sprintf(#ui_t2, "%s > %s  %d%%", #ui_t, #ui_s, floor(p8 * 100 / 256));
+  ) : sprintf(#ui_t2, "%s", #ui_t);
+  ui_text(#ui_t2, 10, vy, ui_lw - 20, 12, 6);
+  cwv = (ui_lw - 20 - 4 * gap) / 5;
+  c0 = 10 + cwv / 2; c4 = c0 + 4 * (cwv + gap);
+  y2 = vy + 14; y3 = y2 + 22 + 3;
+  ui_vbar(10, y2, ui_lw - 20, 22, c0, c4);
+  gfx_setfont(1);
+  k = 0;
+  loop(5,
+    ui_cell(10 + k, 10 + k * (cwv + gap), y3, cwv, 22, 0);
+    pc = (k === p0 ? (256 - p8) / 256 : 0) + (k === p0 + 1 ? p8 / 256 : 0);
+    pc > 0 ? ( gfx_set(1, 0.65, 0.19, pc); ui_fill(10 + k * (cwv + gap), y3 + 20, cwv, 2); );
+    k += 1;
+  );
+
+  // control grid
+  k = 0;
+  loop(10,
+    hid = ui_cid(k);
+    cx = 10 + (k % ncols) * (cw + gap); cy = cy0 + floor(k / ncols) * 42;
+    gfx_setfont(2); ui_col(125, 137, 150); ui_clab(k, #ui_t); ui_text(#ui_t, cx, cy, cw, 12, 4);
+    gfx_setfont(1);
+    hid === 9 ? ui_dim = floor(UV[8] + 0.5) === 0;
+    hid > 0 ? ui_cell(hid, cx, cy + 13, cw, 24, hid <= 4 || hid === 8 || hid === 9) : (
+      ui_col(34, 42, 54); ui_fill(cx, cy + 13, cw, 24);
+      ui_col(255, 166, 48); ui_text(#ui_t2, cx, cy + 13, cw, 24, 5);
+    );
+    ui_dim = 0;
+    k += 1;
+  );
+
+  // status line
+  ui_col(30, 38, 50); ui_fill(0, fy, ui_lw, 22);
+  gfx_setfont(2);
+  ui_hot ? ui_desc(ui_hot, #ui_s) :
+  ui_hotx === 1 ? strcpy(#ui_s, "Frequency response of all formant filters together: peaks = formants, bars underneath = their bandwidth") :
+  ui_hotx === 2 ? strcpy(#ui_s, "Vowel map: the five slots (letters) in F1 / F2 space; the orange square is the current vowel") :
+  strcpy(#ui_s, "");
+  ui_s_has = ui_hot !== 0 || ui_hotx !== 0;
+  ui_s_has ? (
+    ui_col(190, 200, 210); ui_text(#ui_s, 10, fy, ui_lw - 20, 22, 4);
+  ) : (
+    ui_col(190, 200, 210); ui_text("Hover a control for help", 10, fy, ui_lw * 0.3, 22, 4);
+    ui_col(125, 137, 150);
+    ui_text("drag / wheel | Shift or Ctrl: fine | double-click: default | right-click: menu", ui_lw * 0.3, fy, ui_lw * 0.7 - 10, 22, 6);
+  );
+
+  // end of gestures
+  ui_act !== 0 && !ui_l ? ( ui_act = 0; ui_edit_end(); );
+  (ui_act === 0 && ui_hold > 0 && ui_now >= ui_hold) ? ui_edit_end();
+  ui_pl = ui_l; ui_pr = ui_r;
+  mouse_wheel = 0;
+);
+
+
+@slider
+sv_apply();
+
+@block
+ui_commit ? ( ui_commit = 0; sv_apply(); );
+coef_dirty ? ( coef_dirty = 0; vf_set_all(); );
+
+@sample
+in0 = sv_ftz(sv_f32(spl0));
+in1 = ctl_mono ? in0 : sv_ftz(sv_f32(spl1));
+(in0 !== 0 || in1 !== 0) ? ( zero_run = 0; ) : zero_run < empty_max ? ( zero_run += 1; );
+zero_run < empty_max ? (
+  ch = 0;
+  loop(ctl_mono ? 1 : 2,
+    x = ch == 0 ? in0 : in1;
+    acc = 0; j = 0;
+    loop(nact,
+      y = vf_ff(2 * ACT[j] + ch, x);
+      j == 0 ? ( acc = y; ) : ( acc = sv_f32(acc + y); );
+      j += 1;
+    );
+    ch == 0 ? out0 = acc : out1 = acc;
+    ch += 1;
+  );
+  spl0 = out0; spl1 = ctl_mono ? out0 : out1;
+) : (
+  spl0 = 0; spl1 = 0;
+);
+
+@gfx 640 400
+ui_frame();
+// ---------------------------------------------------------------------------------------
+// SunVox library: Copyright (c) 2007-2025 Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+// and associated documentation files (the "Software"), to deal in the Software without
+// restriction, including without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions: The above copyright
+// notice and this permission notice shall be included in all copies or substantial portions of
+// the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+// PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+// LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.

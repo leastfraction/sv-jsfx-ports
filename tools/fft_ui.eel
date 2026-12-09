@@ -1,0 +1,280 @@
+// ======================================================================================================
+// Custom UI (@gfx). All 20 sliders are hidden in REAPER's default panel; this panel edits them instead.
+// Slider access is by SLIDER NUMBER through the generated functions ui_read / ui_write / ui_notify / ui_lbl and
+// the generated metadata arrays (min, max, default, wheel step, label set).
+// Editing protocol (see NOTES.md): a change is written to the slider and sent to the host with slider_automate() on
+// every step (automation / touch recording); ui_commit makes the audio thread run sv_apply() at its next block, so
+// the sound follows the mouse. When the gesture ends (mouse release, or 0.4 s after the last wheel step) the touch is
+// ended, the host gets sliderchange() and a new undo point is made. Nothing here runs on the audio thread: the
+// spectrum comes from the 200-band peak arrays DSP_IN / DSP_OUT that the audio thread fills 25 times per second.
+// ======================================================================================================
+function ui_px(v) ( max(0, floor(v * ui_sc + 0.5)); );
+function ui_fill(x, y, w, h) local(x0, y0)
+(
+  x0 = ui_px(x); y0 = ui_px(y);
+  gfx_rect(x0, y0, max(1, ui_px(x + w) - x0), max(1, ui_px(y + h) - y0));
+);
+function ui_col(r, g, b) ( gfx_set(r / 255, g / 255, b / 255, 1); );
+function ui_text(s, x, y, w, h, fl) ( gfx_x = ui_px(x); gfx_y = ui_px(y); gfx_drawstr(s, fl, ui_px(x + w), ui_px(y + h)); );
+
+// ---- edit lifecycle
+function ui_edit_begin() ( ui_drag = 1; ui_hold = 0; );
+function ui_edit_set(id, nv)
+(
+  nv = floor(nv + 0.5);
+  nv < UMIN[id] ? ( nv = UMIN[id] );
+  nv > UMAX[id] ? ( nv = UMAX[id] );
+  nv !== floor(UV[id] + 0.5) ? (
+    ui_write(id, nv); UV[id] = nv;
+    ui_notify(id, 0);                           // slider_automate(): records automation / touch
+    UT[id] === 0 ? ( UT[id] = 1; ui_touch_n += 1; );
+    ui_commit = 1;                              // audio thread: sv_apply() at its next block
+  );
+);
+function ui_edit_end() local(i)
+(
+  ui_drag = 0; ui_hold = 0;
+  ui_touch_n > 0 ? (
+    i = 1;
+    loop(30,
+      UT[i] ? ( ui_notify(i, 1); ui_chg(i); UT[i] = 0; );   // end touch, then sliderchange()
+      i += 1;
+    );
+    ui_touch_n = 0;
+    ui_commit = 1;
+    sliderchange(-1);                           // new undo point
+  );
+);
+function ui_set1(id, nv) ( ui_edit_begin(); ui_edit_set(id, nv); ui_edit_end(); );
+
+// ---- right-click menus (enum: pick a value; numeric: reset / min / max)
+function ui_menu(id, v) local(mn, mx, i, r)
+(
+  mn = UMIN[id]; mx = UMAX[id];
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  UL[id] > 0 ? (
+    strcpy(#ui_m, "");
+    i = mn;
+    while (i <= mx) (
+      i === v ? strcat(#ui_m, "!");
+      ui_lbl(UL[id], i - mn, #ui_t);
+      strcat(#ui_m, #ui_t);
+      i < mx ? strcat(#ui_m, "|");
+      i += 1;
+    );
+    r = gfx_showmenu(#ui_m);
+    r > 0 ? ui_set1(id, mn + r - 1);
+  ) : (
+    r = gfx_showmenu("Reset to default|Minimum|Maximum");
+    r === 1 ? ui_set1(id, UDEF[id]) :
+    r === 2 ? ui_set1(id, mn) :
+    r === 3 ? ui_set1(id, mx);
+  );
+  ui_ignore = 1;                                // swallow the mouse-up that closed the menu
+);
+
+// ---- value text
+function ui_valstr(id, v, s)
+(
+  UL[id] > 0 ? ui_lbl(UL[id], v - UMIN[id], s) :
+  id === 12 ? sprintf(s, "%+d bins", v - 4096) :
+  (id === 15 || id === 16) ? sprintf(s, "%d Hz", floor(v / 32768 * RATES[ctl_srate] / 2 + 0.5)) :
+  id === 19 ? ( v === 0 ? strcpy(s, "from clock") : sprintf(s, "%d", v) ) :
+  sprintf(s, "%d", v);
+);
+
+// ---- one editable cell. bar = 1: tinted fill proportional to the value.
+//   drag (up / right = more; Shift or Ctrl = fine /10; both = /100), wheel (Shift/Ctrl = 1 unit),
+//   double-click = default, right-click = menu; enum cells: click = next (Shift: previous), wheel steps.
+function ui_cell(id, x, y, w, h, bar) local(hov, v, mn, mx, rng, isenum, fw, nv, act, d)
+(
+  v = floor(UV[id] + 0.5); mn = UMIN[id]; mx = UMAX[id]; rng = mx - mn; isenum = UL[id] > 0;
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && (ui_act === 0 || ui_act === id) && !ui_ignore;
+  hov ? ( ui_hot = id );
+  hov && ui_lpress ? (
+    (ui_lastid === id && ui_now - ui_lastt < 0.35) ? (
+      ui_lastid = 0;
+      ui_set1(id, UDEF[id]);                    // double-click: default
+    ) : (
+      ui_lastid = id; ui_lastt = ui_now;
+      isenum ? (
+        nv = v + (ui_shift ? -1 : 1);
+        nv > mx ? ( nv = mn ) : nv < mn ? ( nv = mx );
+        ui_set1(id, nv);
+      ) : (
+        ui_act = id; ui_v0 = v; ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; ui_edit_begin();
+      );
+    );
+  );
+  hov && ui_rpress ? ui_menu(id, v);
+  ui_act === id && ui_l ? (
+    ui_fine !== ui_m0 ? ( ui_v0 = floor(UV[id] + 0.5); ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; );
+    fw = (ui_shift && ui_ctrl) ? 0.01 : ui_fine ? 0.1 : 1;
+    ui_edit_set(id, ui_v0 + ((ui_mx - ui_x0) - (ui_my - ui_y0)) * min(rng, 1000000) / 250 * fw);
+  );
+  hov && mouse_wheel !== 0 && ui_act === 0 ? (
+    ui_edit_begin();
+    d = mouse_wheel > 0 ? 1 : -1;
+    ui_edit_set(id, floor(UV[id] + 0.5) + d * ((isenum || ui_fine) ? 1 : UST[id]));
+    ui_hold = ui_now + 0.4;                     // end of wheel gesture
+    mouse_wheel = 0;
+  );
+  act = ui_act === id;
+  v = floor(UV[id] + 0.5);
+  act ? ui_col(78, 98, 124) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  (bar && rng > 0) ? (
+    gfx_set(0.20, 0.50, 0.85, 0.50);
+    ui_fill(x, y, w * (v - mn) / rng, h);
+  );
+  ui_valstr(id, v, #ui_s);
+  ui_col(228, 234, 240);
+  ui_text(#ui_s, x, y, w, h, 5);
+);
+
+// ---- spectrum display (log frequency axis 20 Hz .. Nyquist of the module rate, dB scale)
+function ui_fx(f, x, w) ( f <= 20 ? x : x + w * log(f / 20) / log(RATES[ctl_srate] / 2 / 20); );
+function ui_spectrum(x, y, w, h) local(b, e, db, nrm, dec, x1, x2, yt, f, fx, hid, xh, hit, nyq, v, k, xl, lo, hi, fl)
+(
+  nyq = RATES[ctl_srate] / 2;
+  ui_col(18, 23, 31); ui_fill(x, y, w, h);
+  // smoothed levels: instant attack, 45 dB/s release
+  nrm = 20 * log(buf_size / 2) / 2.302585;
+  dec = 45 * min(0.1, ui_dt);
+  b = 0;
+  loop(ND,
+    e = DSP_IN[b]; db = e > 0 ? 10 * log(e) / 2.302585 - nrm : -120; SMI[b] = max(db, SMI[b] - dec);
+    e = DSP_OUT[b]; db = e > 0 ? 10 * log(e) / 2.302585 - nrm : -120; SMO[b] = max(db, SMO[b] - dec);
+    b += 1;
+  );
+  // bars: input (dim), output (accent)
+  b = 0;
+  loop(ND,
+    x1 = x + w * b / ND; x2 = x + w * (b + 1) / ND;
+    yt = h * min(1, max(0, (SMI[b] + 96) / 96));
+    yt > 0.5 ? ( ui_col(66, 88, 116); ui_fill(x1, y + h - yt, x2 - x1 + 0.4, yt); );
+    yt = h * min(1, max(0, (SMO[b] + 96) / 96));
+    yt > 0.5 ? ( gfx_set(1, 0.65, 0.19, 0.85); ui_fill(x1, y + h - yt, x2 - x1 + 0.4, yt); );
+    b += 1;
+  );
+  // grid and axis labels (over the bars)
+  k = 1;
+  loop(3, gfx_set(1, 1, 1, 0.08); ui_fill(x, y + h * k / 4, w, 1); gfx_set(0.62, 0.68, 0.74, 1); sprintf(#ui_t, "-%d dB", k * 24); ui_text(#ui_t, x + 3, y + h * k / 4 - 12, 40, 12, 0); k += 1; );
+  k = 0;
+  while (k < 9) (
+    f = k === 0 ? 50 : k === 1 ? 100 : k === 2 ? 200 : k === 3 ? 500 : k === 4 ? 1000 : k === 5 ? 2000 : k === 6 ? 5000 : k === 7 ? 10000 : 20000;
+    f < nyq ? ( fx = ui_fx(f, x, w); gfx_set(1, 1, 1, 0.08); ui_fill(fx, y, 1, h);
+      f >= 1000 ? sprintf(#ui_t, "%dk", f / 1000) : sprintf(#ui_t, "%d Hz", f);
+      gfx_set(0, 0, 0, 0.5); ui_fill(min(fx + 2, x + w - 34), y + h - 13, 31, 12);
+      gfx_set(0.78, 0.84, 0.9, 1); ui_text(#ui_t, min(fx + 4, x + w - 32), y + h - 13, 34, 12, 0); );
+    k += 1;
+  );
+  // high-pass / low-pass cut-offs: shaded rejected range + draggable lines
+  lo = UV[15]; hi = UV[16];
+  xl = ui_fx(lo / 32768 * nyq, x, w); xh = ui_fx(hi / 32768 * nyq, x, w);
+  gfx_set(0, 0, 0, 0.45);
+  hi < lo ? ( ui_fill(xh, y, max(1, xl - xh), h); ) : (
+    lo > 0 ? ui_fill(x, y, max(1, xl - x), h);
+    hi < 32768 ? ui_fill(xh, y, max(1, x + w - xh), h);
+  );
+  hid = 15;
+  loop(2,
+    xh = ui_fx(UV[hid] / 32768 * nyq, x, w);
+    hit = ui_mx >= xh - 6 && ui_mx <= xh + 6 && ui_my >= y && ui_my < y + h && (ui_act === 0 || ui_act === 100 + hid) && !ui_ignore;
+    hit ? ui_hot = hid;
+    hit && ui_lpress ? (
+      (ui_lastid === 100 + hid && ui_now - ui_lastt < 0.35) ? (
+        ui_lastid = 0; ui_set1(hid, UDEF[hid]);
+      ) : ( ui_lastid = 100 + hid; ui_lastt = ui_now; ui_act = 100 + hid; ui_edit_begin(); );
+    );
+    hit && ui_rpress ? ui_menu(hid, floor(UV[hid] + 0.5));
+    ui_act === 100 + hid && ui_l ? (
+      fx = max(0, min(1, (ui_mx - x) / w));
+      f = fx < 0.004 ? 0 : fx > 0.996 ? nyq : 20 * exp(fx * log(nyq / 20));
+      ui_edit_set(hid, f / nyq * 32768);
+    );
+    ui_act === 100 + hid || hit ? gfx_set(1, 0.9, 0.5, 1) : hid === 15 ? gfx_set(0.95, 0.4, 0.4, 0.9) : gfx_set(0.4, 0.8, 0.95, 0.9);
+    xh = ui_fx(UV[hid] / 32768 * nyq, x, w);
+    ui_fill(xh - 1, y, 2, h);
+    ui_fill(xh - 4, y, 8, 5);
+    hid += 1;
+  );
+  // legend
+  gfx_setfont(2);
+  ui_col(66, 88, 116); ui_fill(x + w - 128, y + 5, 10, 8); ui_col(170, 182, 196); ui_text("input", x + w - 114, y + 2, 40, 14, 0);
+  gfx_set(1, 0.65, 0.19, 1); ui_fill(x + w - 70, y + 5, 10, 8); ui_col(170, 182, 196); ui_text("output", x + w - 56, y + 2, 50, 14, 0);
+  ui_col(125, 137, 150); ui_text("drag the red / blue lines to set HP / LP cut-off", x + 6, y + 2, w * 0.6, 14, 0);
+);
+
+// ---- the panel
+function ui_frame() local(ncols, nrows, gap, cw, k, hid, cx, cy, ch_h, sy, sh, fy, ncl, idm)
+(
+  gfx_getchar();                                // flush keys; makes mouse_cap carry Shift / Ctrl without a click
+  ui_now = time_precise();
+  ui_dt = ui_now - ui_tprev; ui_tprev = ui_now;
+  ui_sc = max(0.5, min(gfx_w / 640, gfx_h / 520));
+  ui_lw = gfx_w / ui_sc; ui_lh = gfx_h / ui_sc;
+  ui_mx = mouse_x / ui_sc; ui_my = mouse_y / ui_sc;
+  ui_l = (mouse_cap & 1) !== 0; ui_r = (mouse_cap & 2) !== 0;
+  ui_shift = (mouse_cap & 8) !== 0; ui_ctrl = (mouse_cap & 4) !== 0;
+  ui_fine = (ui_shift || ui_ctrl) ? 1 : 0;
+  (!ui_l && !ui_r) ? ( ui_ignore = 0 );
+  ui_lpress = ui_l && !ui_pl && !ui_ignore;
+  ui_rpress = ui_r && !ui_pr && !ui_ignore;
+  ui_hot = 0;
+  ui_read();
+
+  gfx_clear = 22 + 28 * 256 + 36 * 65536;
+  ncl = ui_px(12);
+  ncl !== ui_fs_last ? (
+    gfx_setfont(1, "Arial", ncl);
+    gfx_setfont(2, "Arial", ui_px(10.5));
+    gfx_setfont(3, "Arial", ui_px(14), 'b');
+    ui_fs_last = ncl;
+  );
+
+  // title bar
+  ui_col(30, 38, 50); ui_fill(0, 0, ui_lw, 24);
+  ui_col(255, 166, 48); ui_fill(0, 24, ui_lw, 1);
+  gfx_setfont(3); ui_col(236, 240, 244); ui_text("SunVox FFT (port)", 10, 0, 320, 24, 4);
+  gfx_setfont(2); ui_col(125, 137, 150);
+  sprintf(#ui_s, "frame %d samples at %d Hz  |  latency %d samples (%.1f ms)", 64 * (2 ^ ctl_buf), RATES[ctl_srate], lat_new, lat_new * 1000 / sr_i);
+  ui_text(#ui_s, ui_lw - 370, 0, 360, 24, 6);
+
+  // controls: 5 columns x 4 rows (10 x 2 when the window is very wide), bottom-aligned
+  ncols = ui_lw >= 1000 ? 10 : 5; nrows = 20 / ncols;
+  gap = 8; cw = (ui_lw - 20 - (ncols - 1) * gap) / ncols;
+  ch_h = nrows * 42;
+  fy = ui_lh - 22;
+  sy = fy - 4 - ch_h;
+  sh = max(60, sy - 4 - 30);
+  gfx_setfont(2);
+  ui_spectrum(10, 30, ui_lw - 20, sh);
+  k = 0;
+  loop(20,
+    // layout order: rate, channels, buffer, overlap, volume / feedback ... (see ui_order)
+    hid = k === 0 ? 1 : k === 1 ? 2 : k === 2 ? 3 : k === 3 ? 4 : k === 4 ? 17 :
+          k === 5 ? 5 : k === 6 ? 6 : k === 7 ? 7 : k === 8 ? 8 : k === 9 ? 12 :
+          k === 10 ? 9 : k === 11 ? 10 : k === 12 ? 11 : k === 13 ? 13 : k === 14 ? 14 :
+          k === 15 ? 15 : k === 16 ? 16 : k === 17 ? 18 : k === 18 ? 19 : 20;
+    cx = 10 + (k % ncols) * (cw + gap); cy = sy + floor(k / ncols) * 42;
+    gfx_setfont(2); ui_col(125, 137, 150); ui_hlabel(hid, #ui_t); ui_text(#ui_t, cx, cy, cw, 12, 4);
+    gfx_setfont(1);
+    ui_cell(hid, cx, cy + 13, cw, 24, UL[hid] === 0 && hid !== 19);
+    k += 1;
+  );
+
+  // status line
+  ui_col(30, 38, 50); ui_fill(0, fy, ui_lw, 22);
+  gfx_setfont(2);
+  ui_hot ? ui_desc(ui_hot, #ui_s) : strcpy(#ui_s, "Hover a control for help");
+  ui_col(190, 200, 210); ui_text(#ui_s, 10, fy, ui_lw * 0.5, 22, 4);
+  ui_col(125, 137, 150);
+  ui_text("drag / wheel | Shift or Ctrl: fine | double-click: default | right-click: menu", ui_lw * 0.42, fy, ui_lw * 0.58 - 10, 22, 6);
+
+  // end of gestures
+  ui_act !== 0 && !ui_l ? ( ui_act = 0; ui_edit_end(); );
+  (ui_act === 0 && ui_hold > 0 && ui_now >= ui_hold) ? ui_edit_end();
+  ui_pl = ui_l; ui_pr = ui_r;
+  mouse_wheel = 0;
+);

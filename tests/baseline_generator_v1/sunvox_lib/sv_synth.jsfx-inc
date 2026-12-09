@@ -1,0 +1,205 @@
+desc:SunVox port - shared synth helpers (renderbuf2output, resampler, sinf)
+// Part of the SunVox -> JSFX port (FM, SpectraVoice). SunVox library (c) Alexander Zolotov / WarmPlace.ru, MIT license.
+// Needs sv_common.jsfx-inc (sv_f32, sv_ftz, sv_u32). The caller defines, before using these functions:
+//   RS_L, RS_R      resampler input buffers (index 0..3 = tail, data from index 4)
+//   ffm             1 = official x86_64 (-ffast-math) operation order where it differs
+// Voice records: the renderbuf parameters (psynth_renderbuf_pars) live at offsets RB_* of each voice.
+
+@init
+RB_START = 48; RB_ANTICLICK = 49; RB_AC_CNT = 50; RB_V = 51; RB_V2 = 53; RB_LAST = 55; RB_ACS = 57;
+
+// psmoother_init( c, freq, srate ): float b1 = exp( -2.0 * M_PI * ( freq / srate ) ); a0 = 1.0 - b1
+function svs_smoother_init(freq, sr) local(e)
+(
+  e = sv_exact; sv_exact = 1;
+  svs_b1 = sv_f32(exp(-2 * $pi * sv_f32(freq / sr)));
+  svs_a0 = sv_f32(1 - svs_b1);
+  sv_exact = e;
+);
+
+// psynth_renderbuf2output( retval, outs(dL,dR), nouts, 0, out_frames, rbL, rbR, rf, volume, pan, &voice pars, coefs, srate )
+// (psynth_dsp.cpp, float build). Writes/accumulates into dL[0..out_frames) (and dR when nouts == 2). Returns the new retval.
+function svs_rb2out(retval, dL, dR, nouts, out_frames, rbL, rbR, rf, volume, pan, ch, sr)
+  local(empty, vsm, chn, out, rb, vol, tgt, v, v2, ptr, size, i, sm, acc, step, vol2, t, a, b, last)
+(
+  empty = retval == 0 || retval == 2;
+  vsm = 0; acc = 0;
+  chn = 0;
+  loop(nouts,
+    out = chn ? dR : dL;
+    rb = chn ? rbR : rbL;
+    acc = ch[RB_AC_CNT];
+    vol = volume;
+    pan != 32768 ? (
+      pan < 32768 ? (
+        chn == 1 ? ( pan < 0 ? pan = 0; vol = floor(volume * pan / 32768); );
+      ) : (
+        chn == 0 ? ( pan > 65536 ? pan = 65536; vol = floor(volume * (32768 - (pan - 32768)) / 32768); );
+      );
+    );
+    ch[RB_START] ? ( ch[RB_V + chn] = vol / 32768; ch[RB_V2 + chn] = vol / 32768; acc = 0; );
+    ch[RB_ANTICLICK] ? ( acc = 32768; ch[RB_ACS + chn] = ch[RB_LAST + chn]; );
+    tgt = vol / 32768;
+    v = ch[RB_V + chn]; v2 = ch[RB_V2 + chn];
+    ptr = 0;
+    step = 1024; sr != 44100 ? step = floor(1024 * 44100 / sr);
+    while (ptr < rf && ((sm = abs(sv_f32(v2 - tgt)) > 1 / 32768) || acc != 0)) (
+      size = min(64, rf - ptr);
+      i = 0;
+      sm ? (
+        vsm = 1;
+        loop(size,
+          v = sv_f32(sv_f32(tgt * svs_a0) + sv_f32(v * svs_b1));
+          v2 = sv_f32(sv_f32(v * svs_a0) + sv_f32(v2 * svs_b1));
+          SVS_TMP[i] = sv_f32(rb[ptr + i] * v2);
+          i += 1;
+        );
+      ) : vol === 32768 ? (
+        loop(size, SVS_TMP[i] = rb[ptr + i]; i += 1; );
+      ) : vol === 0 ? (
+        memset(SVS_TMP, 0, size);
+      ) : (
+        vol2 = vol / 32768;
+        loop(size, SVS_TMP[i] = sv_f32(rb[ptr + i] * vol2); i += 1; );
+      );
+      acc ? (
+        i = 0;
+        while (i < size) (
+          a = sv_ftz(sv_f32(ch[RB_ACS + chn] * acc) / 32768);
+          b = sv_ftz(sv_f32(SVS_TMP[i] * (32768 - acc)) / 32768);
+          SVS_TMP[i] = sv_f32(b + a);
+          acc -= step;
+          acc < 0 ? ( acc = 0; i = size; ) : ( i += 1; );
+        );
+      );
+      i = 0;
+      empty ? ( loop(size, out[ptr + i] = SVS_TMP[i]; i += 1; ); )
+            : ( loop(size, out[ptr + i] = sv_f32(out[ptr + i] + SVS_TMP[i]); i += 1; ); );
+      ch[RB_LAST + chn] = SVS_TMP[size - 1];
+      ptr += size;
+    );
+    ch[RB_V + chn] = v; ch[RB_V2 + chn] = v2;
+    ptr < rf ? (
+      i = ptr;
+      vol === 32768 ? (
+        ch[RB_LAST + chn] = rb[rf - 1];
+        empty ? ( loop(rf - ptr, out[i] = rb[i]; i += 1; ); ) : ( loop(rf - ptr, out[i] = sv_f32(out[i] + rb[i]); i += 1; ); );
+      ) : vol === 0 ? (
+        ch[RB_LAST + chn] = 0;
+        empty ? ( loop(rf - ptr, out[i] = 0; i += 1; ); );
+      ) : (
+        vol2 = vol / 32768;
+        ch[RB_LAST + chn] = sv_f32(rb[rf - 1] * vol2);
+        empty ? ( loop(rf - ptr, out[i] = sv_f32(rb[i] * vol2); i += 1; ); )
+              : ( loop(rf - ptr, out[i] = sv_f32(out[i] + sv_f32(rb[i] * vol2)); i += 1; ); );
+      );
+    );
+    (empty && out_frames > rf) ? memset(out + rf, 0, out_frames - rf);
+    chn += 1;
+  );
+  ch[RB_START] = 0; ch[RB_ANTICLICK] = 0; ch[RB_AC_CNT] = acc;
+  (empty && volume == 0 && !vsm) ? 2 : 1;
+);
+
+// ---- psynth_resampler (mode 0, spline, buffer tail 4), from psynth_net.cpp: fixed source rate (44100) -> srate
+function svs_rs_reset() ( rs_state = 0; rs_ptr = 4 * 65536; memset(RS_L, 0, 4); memset(RS_R, 0, 4); memset(SVS_TAIL, 0, 8); );
+function svs_rs_init(src_rate, dst_rate) ( rs_ratio = floor(src_rate * 65536 / dst_rate); svs_rs_reset(); );
+// psynth_resampler_begin( r, 0, n ): returns the number of source frames to render
+function svs_rs_begin(n) local(last)
+(
+  rs_ifp = n * rs_ratio;
+  last = floor(sv_u32(rs_ptr + rs_ifp - rs_ratio) / 65536) + 2;
+  rs_n = n;
+  rs_rf = (last + 1 - 4) & 65535;
+);
+// spline of psynth_resampler_end() (PSYNTH_RESAMP_INTERP_SPLINE)
+function svs_spline(buf, p, mu) local(v0, v1, v2, v3, a, b, c2, t1, t2)
+(
+  v0 = buf[p - 1]; v1 = buf[p]; v2 = buf[p + 1]; v3 = buf[p + 2];
+  ffm ? (
+    // official x86_64 binary (-ffast-math): ((mu*0.5 * (3*(v1-v2) + (v3-v0)) - (5*v1 + v3)*0.5) + (2*v2 + v0)) * mu ...
+    a = sv_f32(sv_f32(3 * sv_f32(v1 - v2)) + sv_f32(v3 - v0));
+    t1 = sv_f32(sv_f32(sv_ftz(mu * 0.5) * a) - sv_ftz(sv_f32(sv_f32(5 * v1) + v3) * 0.5));
+    t1 = sv_f32(t1 + sv_f32(sv_f32(2 * v2) + v0));
+    c2 = sv_ftz(sv_f32(v2 - v0) * 0.5);
+    sv_f32(sv_f32(sv_f32(sv_f32(t1 * mu) + c2) * mu) + v1);
+  ) : (
+    a = sv_ftz(sv_f32(sv_f32(sv_f32(3 * sv_f32(v1 - v2)) - v0) + v3) / 2);
+    t1 = sv_f32(sv_f32(2 * v2) + v0);
+    t2 = sv_ftz(sv_f32(sv_f32(5 * v1) + v3) / 2);
+    b = sv_f32(t1 - t2);
+    c2 = sv_ftz(sv_f32(v2 - v0) / 2);
+    sv_f32(sv_f32(sv_f32(sv_f32(sv_f32(sv_f32(a * mu) + b) * mu) + c2) * mu) + v1);
+  );
+);
+// psynth_resampler_end( r, filled, {RS_L, RS_R}, {oL, oR}, nouts, 0 ): returns retval (0 = nothing written)
+function svs_rs_end(filled, oL, oR, nouts) local(chn, buf, out, pfp, i, rf)
+(
+  rf = rs_rf;
+  (filled == 1 || filled == 3) ? rs_state = 1;
+  rs_state ? (
+    chn = 0;
+    loop(nouts,
+      buf = chn ? RS_R : RS_L; out = chn ? oR : oL;
+      filled == 0 ? memset(buf + 4, 0, rf);
+      buf[0] = SVS_TAIL[chn * 4]; buf[1] = SVS_TAIL[chn * 4 + 1]; buf[2] = SVS_TAIL[chn * 4 + 2]; buf[3] = SVS_TAIL[chn * 4 + 3];
+      pfp = rs_ptr; i = 0;
+      loop(rs_n, out[i] = svs_spline(buf, floor(pfp / 65536), (pfp & 65535) / 65536); pfp += rs_ratio; i += 1; );
+      rf ? ( SVS_TAIL[chn * 4] = buf[rf]; SVS_TAIL[chn * 4 + 1] = buf[rf + 1]; SVS_TAIL[chn * 4 + 2] = buf[rf + 2]; SVS_TAIL[chn * 4 + 3] = buf[rf + 3]; );
+      chn += 1;
+    );
+    rs_ptr = sv_u32(rs_ptr + rs_ifp - rf * 65536);
+    ((filled == 0 || filled == 2) && rf >= 4) ? svs_rs_reset();
+    1;
+  ) : 0;
+);
+
+// ---- glibc sinf() (sysdeps/ieee754/flt-32/s_sinf.c + sincosf_poly.h, glibc 2.28+, non-FMA build), result rounded to float32.
+// SunVox's FM calls sinf(); the official Linux x86_64 binary uses the system glibc, whose FMA variant differs from
+// this non-FMA algorithm for 2 of the 2.2e9 float inputs in [-60, 60) (measured on the test box), so this reproduces
+// it practically exactly. The input must be a float32 value. |x| >= 120 falls back to the double sin() (FM: |x| < 57).
+// Constants: __sincosf_table (s_sincosf_data.c), written as integer mantissa * 2^e so they parse exactly.
+SVS_HPIINV = 5734161139222659 * (2 ^ (-29));   // 2/pi * 2^24
+SVS_HPI = 7074237752028440 * (2 ^ (-52));      // pi/2
+SVS_C1 = -9007199205220892 * (2 ^ (-54));
+SVS_C2 = 6004793256873753 * (2 ^ (-57));
+SVS_C3 = -6404139443172765 * (2 ^ (-62));
+SVS_C4 = 7198790431537347 * (2 ^ (-68));
+SVS_S1 = -6004795279517187 * (2 ^ (-55));
+SVS_S2 = 4803173682449348 * (2 ^ (-59));
+SVS_S3 = -7200612386393892 * (2 ^ (-65));
+function svs_sinf(y) local(x, s, ay, r, n, x2, x3, x4, x6, x7, c, c1, c2, s1, sg)
+(
+  sv_exact ? (
+    ay = abs(y);
+    ay < 0.75 ? (                                  // abstop12(y) < abstop12(pio4)
+      ay < 0.000244140625 ? y : (                  // |y| < 2^-12: return y
+        x2 = y * y;
+        x3 = y * x2; s1 = SVS_S2 + x2 * SVS_S3;
+        x7 = x3 * x2; s = y + x3 * SVS_S1;
+        sv_f32(s + x7 * s1);
+      );
+    ) : ay < 120 ? (                               // reduce_fast(), !TOINT_INTRINSICS
+      r = y * SVS_HPIINV;
+      n = floor(((r < 0 ? ceil(r) : floor(r)) + 8388608) / 16777216);   // ((int32_t)r + 0x800000) >> 24
+      x = y - n * SVS_HPI;
+      n = n - floor(n / 4) * 4;                    // n & 3 (two's complement)
+      x2 = x * x;
+      (n & 1) == 0 ? (
+        sg = n == 2 ? -1 : 1;                      // sign[n & 3] = {1, -1, -1, 1}
+        x = x * sg;
+        x3 = x * x2; s1 = SVS_S2 + x2 * SVS_S3;
+        x7 = x3 * x2; s = x + x3 * SVS_S1;
+        sv_f32(s + x7 * s1);
+      ) : (
+        // cosine polynomial; the 2nd table (n & 2) is negated
+        sg = n == 3 ? -1 : 1;
+        x4 = x2 * x2;
+        c2 = sg * SVS_C3 + x2 * (sg * SVS_C4);
+        c1 = sg + x2 * (sg * SVS_C1);
+        x6 = x4 * x2; c = c1 + x4 * (sg * SVS_C2);
+        sv_f32(c + x6 * c2);
+      );
+    ) : sv_f32(sin(y));
+  ) : sin(y);
+);

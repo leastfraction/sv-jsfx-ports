@@ -1,0 +1,95 @@
+Third-party notices
+====================
+
+This project is an unofficial collection of REAPER JSFX ports and variations of
+modules from the SunVox developer library. It is not affiliated with, endorsed
+by, or maintained by WarmPlace. SunVox is a trademark of its owner.
+
+The project license is the MIT License (see LICENSE), Copyright (c) 2026 Jason
+Donnelly (leastfraction). That license does not replace the notices below.
+Each plugin file also keeps the SunVox MIT notice at the end of the file.
+
+Where a file in this repository carries its own license header, that header
+governs that file.
+
+
+1. SunVox library
+-----------------
+
+The plugins, the shared includes in SunVox/sunvox_lib/, and the C reference
+drivers in ref/ are derived from the SunVox library source (a minified version
+of SunVox). The development notes record the source revision as commit
+5794fbd of https://github.com/maks/sunvox_lib (library version 2.1.4).
+
+The SunVox library is MIT-licensed:
+
+    SunVox library: Copyright (c) 2007-2025 Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+The same notice is appended to every .jsfx file (see tools/mit_footer.txt).
+Do not strip it when you redistribute a plugin.
+
+The SunVox library sources themselves, and the prebuilt sunvox.so used by the
+reference harness, are not vendored in this repository.
+
+
+2. GNU C Library (excerpt), LGPL-2.1-or-later
+----------------------------------------------
+
+ref/glibc/ is a small excerpt of GNU C Library 2.41 sources for the generic
+float sine (sinf), kept as the reference for the EEL2 sine port in
+SunVox/sunvox_lib/sv_synth.jsfx-inc. The excerpt is not a buildable copy of
+glibc, and it is not relicensed under the MIT license above. The original
+license headers are unchanged.
+
+Files and copyright lines:
+
+    ref/glibc/math_config.h      Copyright (C) 2017-2025 Free Software Foundation, Inc.
+    ref/glibc/s_sincosf.h        Copyright (C) 2018-2025 Free Software Foundation, Inc.
+    ref/glibc/s_sincosf_data.c   Copyright (C) 2018-2025 Free Software Foundation, Inc.
+    ref/glibc/s_sinf.c           Copyright (C) 2018-2025 Free Software Foundation, Inc.
+    ref/glibc/sincosf_poly.h     Copyright (C) 2018-2025 Free Software Foundation, Inc.
+
+Each of those files states:
+
+    The GNU C Library is free software; you can redistribute it and/or
+    modify it under the terms of the GNU Lesser General Public
+    License as published by the Free Software Foundation; either
+    version 2.1 of the License, or (at your option) any later version.
+
+    The GNU C Library is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+    Lesser General Public License for more details.
+
+The full GNU Lesser General Public License, version 2.1, is included in this
+repository at:
+
+    docs/licenses/LGPL-2.1.txt
+
+It is also published at <https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html>.
+
+
+What is not included
+--------------------
+
+Building the offline test harness clones WDL (https://github.com/justinfrankel/WDL)
+into a cache directory. WDL is not shipped here. Its license stays with that
+project.

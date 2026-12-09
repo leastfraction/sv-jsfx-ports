@@ -1,0 +1,540 @@
+desc:SunVox SpectraVoice (port)
+tags:instrument synthesizer additive spectral sunvox
+//author: JSFX port for J. D., from SunVox library source psynths_spectravoice.cpp (+ lib_dsp fft, psynth_dsp.cpp)
+//
+// Port of the SunVox "SpectraVoice" module (SunVox library (c) 2007-2025 Alexander Zolotov, WarmPlace.ru,
+// MIT license - see notice at the end of this file).
+//
+// SpectraVoice draws a spectrum from up to 16 "harmonics" (each: frequency 0..22050 Hz, volume 0..255,
+// width 0..255, type = spectral shape: hsin, rect, organ 1..4 (8 clones with growing width), sin, random,
+// triangle, overtones 1..4 / 1+..4+ (16 clones at harmonic multiples, decaying), metal (sparse noise)),
+// with pseudo-random phases, then turns it into ONE looped wavetable with an inverse FFT (spectrum
+// resolution 4096 .. 131072 samples). The table is played by up to 32 voices; its "base note" is the
+// table played at 44100 Hz (pitch tracks the MIDI note). The right channel reads the same table half a
+// table later (stereo width); each new note starts 333 samples further into the table. Volume envelope:
+// linear attack / release in 1/256 s, sustain on/off. Modes: HQ (linear interpolation), HQmono, LQ (no
+// interpolation), LQmono, HQspline (4-point Catmull-Rom, SunVox default).
+//
+// HARMONIC SCHEME: SunVox edits one harmonic at a time ("Harmonic" selector + 4 controllers that write
+// into the module's hidden harmonic data). Here every harmonic has its own 4 sliders (H1..H16 freq,
+// volume, width, type = 64 sliders, plus "Correct FFT"), so the whole sound is ordinary, automatable
+// plugin state. Defaults = a new SunVox SpectraVoice: H1 = 1098 Hz, vol 255, width 3, hsin; H2..H16 off
+// (volume 0 = harmonic unused). The sliders keep their numbers (1..8 main, 9..72 harmonics, 73 Correct FFT, 74 Precision). Needs REAPER 6.74+ (more than 64 JSFX sliders); 6.79+ recommended, it fixed
+// saving the state of plugins with more than 64 sliders.
+//
+// TABLE REGENERATION: whenever a harmonic slider, Spectrum resolution, Correct FFT or Precision changes,
+// the table is rebuilt in @slider (never in @sample; SunVox uses a worker thread). Cost, measured in the
+// offline EEL2 interpreter (REAPER's JIT is faster): ~0.05 s at the default 8192 samples, doubling per
+// resolution step up to ~1 s at 131072 in the bit-exact modes; Precision 1 "fast" is ~4x quicker. JSFX has
+// no background threads, so a rebuild briefly blocks the audio thread: avoid automating harmonics or the
+// resolution during playback (the same edits glitch in SunVox too, only less). Rebuilds only happen when a
+// value the table depends on really changed; other sliders (volume, envelope, mode...) never rebuild.
+//
+// USER INTERFACE: all 74 sliders are hidden ('-' name prefix: still real sliders - same numbers, saved in the
+// project, automatable - but not shown in REAPER's slider panel, which can't scroll) and edited in a custom @gfx
+// panel (@gfx 640 520, scales with the window, HiDPI via gfx_ext_retina): the 10 main controls on top, then a
+// 16-row harmonic table (frequency in Hz, volume, width, type + a small spectrum picture). Controls: drag
+// (Shift/Ctrl = fine), mouse wheel, double-click = default, right-click = menu; type / mode cells: click = next.
+// Automation / undo: every edit calls slider_automate(); on release sliderchange() + an undo point. Table
+// rebuilds are held back while an edit is in progress (ui_drag) and run once at the end of the gesture
+// (mouse release, or 0.4 s after the last wheel step) - never once per drag step.
+//
+// MIDI: note on/off (any channel; MIDI note N = SunVox note N), velocity, CC123 all notes off, CC120 all
+// sound off. Precision: bit-exact modes emulate every float32 operation; mode 2 also follows the official
+// x86_64 library's (-ffast-math) operation order in the FFT and spectrum build (see NOTES.md).
+
+slider1:sv_vol=128<0,256,1>-Volume
+slider2:sv_pan_ui=0<-128,128,1>-Panning
+slider3:sv_attack=1<0,512,1>-Attack (1/256 s)
+slider4:sv_release=512<0,512,1>-Release (1/256 s)
+slider5:sv_poly=8<1,32,1>-Polyphony (ch)
+slider6:sv_mode=4<0,4,1{HQ,HQmono,LQ,LQmono,HQspline}>-Mode
+slider7:sv_sustain=1<0,1,1{off,on}>-Sustain
+slider8:sv_res=1<0,5,1{4096,8192,16384,32768,65536,131072}>-Spectrum resolution
+//@@SLIDERS@@
+
+in_pin:none
+out_pin:left
+out_pin:right
+
+import sunvox_lib/sv_common.jsfx-inc
+import sunvox_lib/sv_tables.jsfx-inc
+import sunvox_lib/sv_synth.jsfx-inc
+
+@init
+// ---- memory layout
+FT = 0; HSIN = 1024; DIST = 1280; RSIN = 1536; RCOS = 1664;
+TW_WPR = 1792; TW_WPI_S = 1824; TW_WPI_F = 1856;           // FFT twiddles per stage (mmax = 2^k)
+HF = 1888; HV = 1904; HB = 1920; HT = 1936; CUR = 1952;     // harmonics (16 each); CUR = last built state
+MAXV = 32; VSTRIDE = 64; VOX = 2048;                       // voices (RB_* fields 48..58 = renderbuf pars)
+F_playing = 0; F_id = 1; F_vel = 2; F_ph = 3; F_pl = 4; F_dh = 5; F_dl = 6; F_env = 7; F_sustain = 8;
+SVS_TMP = 4096; SVS_TAIL = 4200;
+SEGMAX = 8192; BLKMAX = 65536; QMAX = 4096;
+RB0 = 8192; RB1 = RB0 + SEGMAX;
+OUT_L = RB1 + SEGMAX; OUT_R = OUT_L + BLKMAX;
+Q_OFS = OUT_R + BLKMAX; Q_M1 = Q_OFS + QMAX; Q_M2 = Q_M1 + QMAX; Q_M3 = Q_M2 + QMAX;
+SSMAX = 131072;
+SMP = Q_M3 + QMAX; HR = SMP + SSMAX; HI = HR + SSMAX;      // int16 wavetable, FFT real / imaginary
+UI = HI + SSMAX; sv_memtop = UI + 1000;                      // UI arrays, indexed by slider number (1..74):
+UV = UI; UMIN = UI + 100; UMAX = UI + 200; UDEF = UI + 300; UST = UI + 400; UT = UI + 500; UL = UI + 600; UU = UI + 700; UH = UI + 800; UF = UI + 900;
+// UV value, UMIN/UMAX/UDEF range + default, UST wheel step, UT touched-in-this-gesture, UL label set, UU unit (1 = Hz), UH harmonic, UF field (1 freq 2 vol 3 width 4 type)
+freembuf(sv_memtop);
+memset(0, 0, sv_memtop);
+sv_fill_freq_tab(FT);
+sv_fill_hsin_tab(HSIN);
+//@@UIMETA@@
+ui_sc = 1; ui_lastid = 0; ui_act = 0; ui_drag = 0; ui_commit = 0; ui_rb = 0;
+gfx_ext_retina = 1;
+//@@TABLES@@
+//@@TWIDDLE@@
+RCP32767 = 32769 * (2 ^ (-30));          // (float)(1.0f / 32767): -ffast-math turns x / 32767 into x * this
+VM_08 = 13421773 * (2 ^ (-24));          // (float)0.8
+VM_06 = 10066330 * (2 ^ (-24));          // (float)0.6
+sr_i = floor(srate + 0.5);
+c = 0; loop(MAXV, VOX[c * VSTRIDE + F_id] = -1; c += 1; );
+no_active = 1; search_ptr = 0; note_offset = 0;
+sample_size = 0; built = 0;
+ext_noinit = 1;                          // keep voices / table across transport start (no re-init, no rebuild)
+svs_smoother_init(100, sr_i);            // psmoother_init( 100, sampling_freq )
+
+// hi[i] += (float)( ( rsin[ph] * amp ) / 256 ) / 32767  (and hr with rcos)
+function sv_addh(i, ph, amp) local(a, b)
+(
+  a = sv_idiv(RSIN[ph] * amp, 256); b = sv_idiv(RCOS[ph] * amp, 256);
+  ffm ? ( a = sv_f32(a * RCP32767); b = sv_f32(b * RCP32767); )
+      : ( a = sv_f32(a / 32767); b = sv_f32(b / 32767); );
+  HI[i] = sv_f32(HI[i] + a);
+  HR[i] = sv_f32(HR[i] + b);
+);
+
+// lib_dsp do_fft<float>( 0, fi = HI, fr = HR, size ): forward complex FFT, Numerical Recipes style
+function sv_fft(size) local(size2, i, j, k, t, mmax, istep, st, wpr, wpi, wpr1, wr, wi, wt, m, jj, a, b, fri, fii, tr, ti)
+(
+  size2 = size / 2;
+  i = 1; j = size2;
+  while (i < size - 1) (
+    i < j ? (
+      t = HR[j]; HR[j] = HR[i]; HR[i] = t;
+      t = HI[j]; HI[j] = HI[i]; HI[i] = t;
+    );
+    k = size2;
+    while (k <= j) ( j -= k; k = floor(k / 2); );
+    j += k;
+    i += 1;
+  );
+  mmax = 1; st = 0;
+  while (mmax < size) (
+    istep = mmax * 2;
+    wpr = TW_WPR[st];
+    wpi = ffm ? TW_WPI_F[st] : TW_WPI_S[st];
+    wpr1 = sv_f32(1 + wpr);
+    wr = 1; wi = 0;
+    m = 0;
+    loop(mmax,
+      i = m;
+      ffm ? (
+        // official x86_64 build (gcc -O3 -ffast-math): fr[j] = (fr[i] + wi*fi[j]) - wr*fr[j];
+        // fr[i] = (fr[i] + wr*fr[j]) - wi*fi[j]; recurrence wi = wi*(1+wpr) + wr*wpi
+        while (i < size) (
+          jj = i + mmax;
+          a = HR[jj]; b = HI[jj]; fri = HR[i]; fii = HI[i];
+          ti = sv_f32(sv_f32(wr * b) + sv_f32(wi * a));
+          HR[jj] = sv_f32(sv_f32(fri + sv_f32(wi * b)) - sv_f32(wr * a));
+          HI[jj] = sv_f32(fii - ti);
+          HR[i] = sv_f32(sv_f32(fri + sv_f32(wr * a)) - sv_f32(wi * b));
+          HI[i] = sv_f32(fii + ti);
+          i += istep;
+        );
+        wt = wr;
+        wr = sv_f32(sv_f32(sv_f32(wt * wpr) - sv_f32(wi * wpi)) + wt);
+        wi = sv_f32(sv_f32(wi * wpr1) + sv_f32(wt * wpi));
+      ) : (
+        while (i < size) (
+          jj = i + mmax;
+          a = HR[jj]; b = HI[jj]; fri = HR[i]; fii = HI[i];
+          tr = sv_f32(sv_f32(wr * a) - sv_f32(wi * b));
+          ti = sv_f32(sv_f32(wr * b) + sv_f32(wi * a));
+          HR[jj] = sv_f32(fri - tr);
+          HI[jj] = sv_f32(fii - ti);
+          HR[i] = sv_f32(fri + tr);
+          HI[i] = sv_f32(fii + ti);
+          i += istep;
+        );
+        wt = wr;
+        wr = sv_f32(wr + sv_f32(sv_f32(wt * wpr) - sv_f32(wi * wpi)));
+        wi = sv_f32(wi + sv_f32(sv_f32(wt * wpi) + sv_f32(wi * wpr)));
+      );
+      m += 1;
+    );
+    mmax = istep; st += 1;
+  );
+);
+
+// recalc_samples(): spectrum -> HR/HI -> inverse FFT -> normalized int16 table in SMP
+function sv_recalc() local(ss, half, n, hvol, bw, bwadd, vm, clones, typ, fp, rs2, i, vol, sp, amp, ph, fadein, r, v, a, cc, ptr, bwi, p1, p2, d, dm, mx, coef, ir)
+(
+  ss = 4096 * (2 ^ ctl_res);
+  sample_size = ss;
+  half = ss / 2;
+  memset(HR, 0, ss); memset(HI, 0, ss);
+  rseed = 0;
+  n = 0;
+  loop(16,
+    hvol = HV[n];
+    hvol > 0 ? (
+      bw = HB[n]; bwadd = 0; vm = 1; clones = 1;
+      typ = HT[n];
+      typ == 18 ? (
+        // metal: sparse random partials around freq
+        fp = floor(HF[n] * half / 22050); fp > half ? fp = half;
+        rs2 = n + bw;
+        i = 0;
+        loop(half,
+          vol = 0;
+          rs2 = sv_lcg_next(rs2);
+          (floor(rs2 / 65536) & 255) >= 245 + ctl_res * 2 ? (
+            rs2 = sv_lcg_next(rs2);
+            vol = floor(rs2 / 65536) & 255;
+            vol = floor(vol * vol / 255);
+          );
+          sp = floor((i - fp) / (2 ^ (4 + ctl_res))) + 128;
+          (sp < 0 || sp > 255) ? vol = 0 : vol = floor(vol * HSIN[sp] / 255);
+          amp = floor(hvol * vol / 256);
+          rseed = sv_lcg_next(rseed); ph = floor(rseed / 65536) & 127;
+          sv_addh(i, ph, amp);
+          i += 1;
+        );
+        fadein = floor(half / 32);
+        r = sv_f32(1 / fadein);
+        i = 0;
+        loop(fadein,
+          v = ffm ? sv_f32(i * r) : sv_f32(i / fadein);
+          v = sv_f32(v * v);
+          HI[i] = sv_f32(HI[i] * v); HR[i] = sv_f32(HR[i] * v);
+          i += 1;
+        );
+      ) : (
+        // spectral shape of one harmonic (256 points)
+        typ == 1 ? (
+          memset(DIST, 255, 256);
+        ) : (typ == 0 || (typ >= 2 && typ <= 5)) ? (
+          memcpy(DIST, HSIN, 256);
+        ) : typ == 6 ? (
+          a = 0; loop(128,
+            DIST[(a + 64) & 255] = floor(HSIN[a * 2] / 2) + 127;
+            DIST[(a + 192) & 255] = 127 - floor(HSIN[a * 2] / 2);
+            a += 1; );
+        ) : typ == 7 ? (
+          rs2 = bw;
+          memset(DIST, 0, 256);
+          loop(8, rs2 = sv_lcg_next(rs2); DIST[floor(rs2 / 65536) & 255] = 255; );
+          DIST[126] = 128; DIST[127] = 255; DIST[128] = 128;
+        ) : (
+          a = 0; loop(128, DIST[a] = a * 2; DIST[a + 128] = (127 - a) * 2; a += 1; );
+          typ >= 9 ? ( a = 0; loop(256, v = DIST[a]; v = floor(v * v / 256); v = floor(v * v / 256); DIST[a] = v; a += 1; ); );
+        );
+        typ == 3 ? bwadd = 2 : typ == 4 ? bwadd = 4 : typ == 5 ? bwadd = 8;
+        (typ >= 2 && typ <= 5) ? clones = 8;
+        typ >= 10 ? (
+          clones = 16;
+          a = (typ - 10) % 4;
+          vm = a == 0 ? VM_08 : a == 1 ? VM_06 : a == 2 ? 0.5 : 0.25;
+          typ >= 14 ? bwadd = typ - 6;
+        );
+        cc = 0;
+        loop(clones,
+          ptr = floor(HF[n] * ss / 22050);
+          ptr >= ss ? ptr = ss - 1;
+          cc > 0 ? (
+            ptr += ptr * cc;
+            bw += bwadd;
+            vm != 1 ? hvol = floor(sv_f32(hvol * vm));
+          );
+          ptr = floor(ptr / 2);
+          bwi = floor(floor((bw + 1) * (ss / 16) / 256) / 2);
+          bwi <= 0 ? bwi = 1;
+          p1 = ptr - bwi; p2 = ptr + bwi;
+          p1 < 0 ? p1 = 0;
+          p2 >= half ? p2 = half - 1;
+          hvol ? (
+            dm = floor(2097152 / bwi);                  // (128<<14) / bw
+            i = p1;
+            while (i <= p2) (
+              d = floor((i - ptr) * dm / 16384);
+              (d < 128 && d >= -128) ? (
+                amp = floor(hvol * DIST[128 + d] / 256);
+                rseed = sv_lcg_next(rseed); ph = floor(rseed / 65536) & 127;
+                sv_addh(i, ph, amp);
+              );
+              i += 1;
+            );
+          );
+          cc += 1;
+        );
+      );
+    );
+    n += 1;
+  );
+  // mirror the spectrum (SunVox default: an odd-symmetric copy; "Correct FFT": the proper conjugate)
+  i = 0;
+  ctl_correct ? (
+    loop(half - 1, HR[ss - 1 - i] = HR[i + 1]; HI[ss - 1 - i] = -HI[i + 1]; i += 1; );
+  ) : (
+    loop(half, HR[ss - 1 - i] = -HR[i]; HI[ss - 1 - i] = -HI[i]; i += 1; );
+  );
+  HI[0] = 0; HR[0] = 0;
+  sv_fft(ss);
+  // fft_with_normalization()
+  mx = 0; i = 0; loop(ss, v = abs(HR[i]); v > mx ? mx = v; i += 1; );
+  mx == 0 ? ( memset(SMP, 0, ss); ) : (
+    coef = sv_f32(1 / mx);
+    i = 0;
+    loop(ss,
+      ir = sv_f32(HR[i] * coef) * 32768;
+      ir = ir < 0 ? ceil(ir) : floor(ir);
+      ir > 32767 ? ir = 32767 : ir < -32767 ? ir = -32767;
+      SMP[i] = ir;
+      i += 1;
+    );
+  );
+  built = 1;
+);
+
+// ---- PS_CMD_NOTE_ON
+function sv_note_on(id, note, mvel) local(c, ch, pitch, freq, d)
+(
+  no_active == 0 ? (
+    c = 0; while (c < MAXV && VOX[c * VSTRIDE + F_id] !== id) ( c += 1; );
+    c < MAXV ? ( VOX[c * VSTRIDE + F_sustain] = 0; VOX[c * VSTRIDE + F_id] = -1; );
+    c = 0;
+    while (c < ctl_channels && VOX[search_ptr * VSTRIDE + F_playing] != 0) (
+      search_ptr += 1; search_ptr >= ctl_channels ? search_ptr = 0;
+      c += 1;
+    );
+    c == ctl_channels ? (
+      search_ptr += 1; search_ptr >= ctl_channels ? search_ptr = 0;
+      c = 0;                               // engine >= 2.1.3.1: skip held voices
+      while (c < ctl_channels && VOX[search_ptr * VSTRIDE + F_sustain] != 0) (
+        search_ptr += 1; search_ptr >= ctl_channels ? search_ptr = 0;
+        c += 1;
+      );
+    );
+  ) : (
+    search_ptr = 0;
+  );
+  pitch = 30720 - note * 256;              // SunVox pitch of MIDI note N
+  freq = sv_get_freq(FT, sv_idiv(pitch, 4));
+  d = floor(freq * 65536 / sr_i);          // PSYNTH_GET_DELTA
+  ch = VOX + search_ptr * VSTRIDE;
+  ch[RB_START] = 1;
+  (ch[F_playing] && ctl_attack) ? ch[RB_ANTICLICK] = 1;
+  ch[F_playing] = 1;
+  ch[F_vel] = floor(mvel * 128 / 127) * 2; // MIDI velocity -> SunVox 0..256
+  ch[F_dl] = d & 65532;
+  ch[F_dh] = floor(d / 65536);
+  ch[F_ph] = note_offset & (sample_size - 1);
+  note_offset = (note_offset + 333) % 2147483648;
+  ch[F_pl] = 0;
+  ch[F_id] = id;
+  ch[F_env] = 0;
+  ch[F_sustain] = 1;
+  no_active = 0;
+);
+function sv_note_off(id) local(c)
+(
+  no_active == 0 ? (
+    c = 0; while (c < MAXV && VOX[c * VSTRIDE + F_id] !== id) ( c += 1; );
+    c < MAXV ? VOX[c * VSTRIDE + F_sustain] = 0;
+  );
+);
+function sv_all_notes_off() local(c) ( c = 0; loop(MAXV, VOX[c * VSTRIDE + F_sustain] = 0; VOX[c * VSTRIDE + F_id] = -1; c += 1; ); );
+function sv_clean() local(c)
+(
+  c = 0; loop(MAXV, VOX[c * VSTRIDE + F_playing] = 0; VOX[c * VSTRIDE + F_id] = -1; c += 1; );
+  no_active = 1;
+);
+
+// signed int32 wrap
+function sv_w32(x) ( x - floor((x + 2147483648) / 4294967296) * 4294967296; );
+
+// ---- one voice into RB0 (/RB1) [0..n); returns the number of rendered frames
+function sv_voice(ch, n) local(dh, dl, rendered, cn, brk, out, sus, ph, pl, env, playing, poff, mask, i, s, x, y0, y1, y2, y3, a, b, c2, go)
+(
+  dh = ch[F_dh]; dl = ch[F_dl];
+  rendered = 0; cn = 0; brk = 0;
+  mask = sample_size - 1;
+  while (cn < nouts && !brk) (
+    out = cn ? RB1 : RB0;
+    sus = ch[F_sustain]; ph = ch[F_ph]; pl = ch[F_pl]; env = ch[F_env]; playing = ch[F_playing];
+    poff = cn == 1 ? sample_size / 2 : 0;
+    no_env ? (
+      ctl_sustain == 0 ? sus = 0;
+      sus == 0 ? ( playing = 0; brk = 1; ) : rendered = n;
+    );
+    !brk ? (
+      i = 0;
+      ctl_mode == 2 || ctl_mode == 3 ? (
+        loop(n,
+          out[i] = SMP[(ph + poff) & mask] / 32768;
+          ph += dh; pl += dl; pl > 65535 ? ( ph += 1; pl -= 65536; );
+          i += 1;
+        );
+      ) : ctl_mode < 2 ? (
+        loop(n,
+          x = floor(pl / 2);
+          s = SMP[(ph + poff) & mask] * (32767 - x) + SMP[(ph + poff + 1) & mask] * x;
+          out[i] = floor(s / 32768) / 32768;
+          ph += dh; pl += dl; pl > 65535 ? ( ph += 1; pl -= 65536; );
+          i += 1;
+        );
+      ) : (
+        loop(n,
+          y0 = SMP[(ph + poff + mask) & mask];  // (ptr_h + poff - 1) & mask
+          y1 = SMP[(ph + poff) & mask];
+          y2 = SMP[(ph + poff + 1) & mask];
+          y3 = SMP[(ph + poff + 2) & mask];
+          x = floor(pl / 8);                    // catmull_rom_spline_interp_int16( .., ptr_l >> 1 ): x >>= 2
+          a = sv_idiv(3 * (y1 - y2) - y0 + y3, 2);
+          b = 2 * y2 + y0 - sv_idiv(5 * y1 + y3, 2);
+          c2 = sv_idiv(y2 - y0, 2);
+          s = floor(sv_w32(a * x) / 8192) + b;
+          s = floor(sv_w32(s * x) / 8192) + c2;
+          s = floor(sv_w32(s * x) / 8192) + y1;
+          out[i] = s / 32768;
+          ph += dh; pl += dl; pl > 65535 ? ( ph += 1; pl -= 65536; );
+          i += 1;
+        );
+      );
+      ph = ph - floor(ph / 4294967296) * 4294967296;
+      !no_env ? (
+        i = 0;
+        sus ? (
+          (ctl_sustain && env === 1073741824) ? i = n : (
+            go = 1;
+            while (go && i < n) (
+              out[i] = sv_ftz(sv_f32(out[i] * floor(env / 32768)) / 32768);
+              env += atk_d;
+              i += 1;
+              env >= 1073741824 ? ( env = 1073741824; ctl_sustain == 0 ? ( sus = 0; go = 0; ); );
+            );
+          );
+        );
+        sus == 0 ? (
+          go = 1;
+          while (go && i < n) (
+            out[i] = sv_ftz(sv_f32(out[i] * floor(env / 32768)) / 32768);
+            env -= rel_d;
+            i += 1;
+            env < 0 ? ( env = 0; playing = 0; go = 0; );
+          );
+        );
+        rendered = i;
+      );
+      cn += 1;
+    );
+  );
+  ch[F_ph] = ph; ch[F_pl] = pl; ch[F_env] = env; ch[F_sustain] = sus; ch[F_playing] = playing;
+  rendered;
+);
+
+// ---- one SunVox render call (PS_CMD_RENDER_REPLACE) for output frames [off, off + n)
+function sv_render(off, n) local(dL, dR, retval, c, ch, got, al, rl)
+(
+  dL = OUT_L + off; dR = OUT_R + off;
+  retval = 0;
+  no_active == 0 ? (
+    no_env = ctl_attack == 0 && ctl_release == 0;
+    atk_d = 1073741824; rel_d = 1073741824;
+    !no_env ? (
+      al = floor(sr_i * ctl_attack / 256); rl = floor(sr_i * ctl_release / 256);
+      al ? atk_d = floor(1073741824 / al);
+      rl ? rel_d = floor(1073741824 / rl);
+    );
+    no_active = 1;
+    c = 0;
+    loop(ctl_channels,
+      ch = VOX + c * VSTRIDE;
+      ch[F_playing] ? (
+        no_active = 0;
+        got = sv_voice(ch, n);
+        ch[F_playing] == 0 ? ch[F_id] = -1;
+        retval = svs_rb2out(retval, dL, dR, nouts, n, RB0, RB1, got, floor(ctl_vol * ch[F_vel] / 2), ctl_pan * 256, ch, sr_i);
+      );
+      c += 1;
+    );
+  );
+  retval == 0 ? ( memset(dL, 0, n); memset(dR, 0, n); );
+  nouts == 1 ? memcpy(dR, dL, n);
+);
+
+//@@UIFUNCS@@
+//@@UICODE@@
+// ---- sv_apply(): control mapping + (when something the wavetable depends on changed) table rebuild.
+// Called from @slider, and from @block when the @gfx panel committed an edit (ui_commit). While a gfx edit is in
+// progress (ui_drag) the rebuild is held back; the next call after the edit rebuilds once.
+function sv_apply()
+(
+sv_exact = sv_prec < 0.5 || sv_prec >= 1.5;
+ffm = sv_prec >= 1.5;
+ctl_vol = max(0, min(256, floor(sv_vol + 0.5)));
+ctl_pan = max(0, min(256, floor(sv_pan_ui + 0.5) + 128));
+ctl_attack = max(0, min(512, floor(sv_attack + 0.5)));
+ctl_release = max(0, min(512, floor(sv_release + 0.5)));
+ctl_channels = max(1, min(32, floor(sv_poly + 0.5)));
+ctl_mode = max(0, min(4, floor(sv_mode + 0.5)));
+ctl_sustain = sv_sustain >= 0.5;
+nouts = (ctl_mode == 1 || ctl_mode == 3) ? 1 : 2;
+ctl_res = max(0, min(5, floor(sv_res + 0.5)));
+ctl_correct = sv_correct_fft >= 0.5;
+//@@COPY@@
+// rebuild the wavetable only if something it depends on changed
+chg = !built || CUR[64] !== ctl_res || CUR[65] !== ctl_correct || CUR[66] !== ffm || CUR[67] !== sv_exact;
+k = 0; loop(16, (CUR[k] !== HF[k] || CUR[16 + k] !== HV[k] || CUR[32 + k] !== HB[k] || CUR[48 + k] !== HT[k]) ? chg = 1; k += 1; );
+chg && !ui_drag ? (
+  ui_rb += 1;
+  sv_recalc();
+  k = 0; loop(16, CUR[k] = HF[k]; CUR[16 + k] = HV[k]; CUR[32 + k] = HB[k]; CUR[48 + k] = HT[k]; k += 1; );
+  CUR[64] = ctl_res; CUR[65] = ctl_correct; CUR[66] = ffm; CUR[67] = sv_exact;
+);
+);
+
+@slider
+sv_apply();
+
+@block
+ui_commit ? ( ui_commit = 0; sv_apply(); );
+qn = 0;
+while (midirecv(ofs, m1, m2, m3)) (
+  qn < QMAX ? ( Q_OFS[qn] = ofs; Q_M1[qn] = m1; Q_M2[qn] = m2; Q_M3[qn] = m3; qn += 1; );
+  midisend(ofs, m1, m2, m3);
+);
+nblk = min(samplesblock, BLKMAX);
+pos = 0; qi = 0;
+while (pos < nblk) (
+  while (qi < qn && Q_OFS[qi] <= pos) (
+    st = Q_M1[qi] & 240; mch = Q_M1[qi] & 15;
+    (st == 144 && Q_M3[qi] > 0) ? (
+      sv_note_on(mch * 128 + Q_M2[qi], Q_M2[qi], Q_M3[qi]);
+    ) : (st == 128 || st == 144) ? (
+      sv_note_off(mch * 128 + Q_M2[qi]);
+    ) : (st == 176 && Q_M2[qi] == 123) ? (
+      sv_all_notes_off();
+    ) : (st == 176 && Q_M2[qi] == 120) ? (
+      sv_clean();
+    );
+    qi += 1;
+  );
+  nxt = nblk;
+  (qi < qn && Q_OFS[qi] < nxt) ? nxt = Q_OFS[qi];
+  nxt - pos > SEGMAX ? nxt = pos + SEGMAX;
+  sv_render(pos, nxt - pos);
+  pos = nxt;
+);
+spos = 0;
+
+@sample
+spos < BLKMAX ? ( spl0 = OUT_L[spos]; spl1 = OUT_R[spos]; ) : ( spl0 = spl1 = 0; );
+spos += 1;
+
+@gfx 640 520
+ui_frame();

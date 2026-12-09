@@ -1,0 +1,12 @@
+# Changelog
+
+## 0.1.0-beta.1
+
+First public beta.
+
+- Fourteen REAPER JSFX ports in `SunVox/`, with `sunvox_lib/` and `FMXWaves/` beside them so the folder can be copied into REAPER's Effects directory.
+- FMX in that folder is the 6-operator build: a DX-style 32-algorithm picker and De-click. SunVox's own FMX has five operators.
+- `variants/SunVox_FMX_5op.jsfx` is the earlier 5-operator FMX, the one that matches the SunVox module. Its FX browser name is "SunVox FMX 5-op classic (port)".
+- Reverb is the faithful port. Reverb+ adds pre-delay, tank modulation, Strymon-style shimmer with fade-in, low and high damping, hold and ducking. With those extensions neutral, Reverb+ is written to take the original Reverb path.
+- Offline EEL2 comparisons against the SunVox library are in `tests/`. C reference harnesses are in `ref/`. Development notes are in `docs/NOTES.md`.
+- Panel renders (offline draws of each plugin's `@gfx` code, not REAPER screenshots) are in `images/`.

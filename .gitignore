@@ -1,0 +1,43 @@
+# Upstream SunVox library checkout (C sources and sunvox.so).
+# Used only to rebuild ref/ and to regenerate plugins. Not part of this repo.
+# This is not SunVox/sunvox_lib/, which is the JSFX include folder.
+/sunvox_lib/
+
+# Offline EEL2 harness binaries (built by tests/eel/build.sh and build_fft.sh)
+tests/eel/jsfx_run
+tests/eel/jsfx_run_fft
+tests/eel/jsfx_run_jit
+tests/eel/gfx_run
+tests/eel/gfx_run_fft
+tests/eel/compile_check
+tests/eel/*.o
+
+# Test work directories, renders and logs
+tests/work/
+tests/work_*/
+tests/**/*.log
+tests/compile_check*.txt
+
+# C reference builds (ref/build*.sh)
+ref/svref_strict
+ref/svref_fast
+ref/svref_fmx_strict
+ref/svref_fmx_fast
+ref/svref_gen2_strict
+ref/svref_gen2_fast
+ref/svref_fft_strict
+ref/svref_fft_fast
+ref/svref_vocal_strict
+ref/svref_vocal_fast
+ref/official/svofficial
+ref/official/svofficial_fmx
+ref/official/svofficial_gen2
+ref/official/svofficial_fft
+ref/official/svofficial_vocal
+ref/gen/
+ref/build/
+
+__pycache__/
+*.py[cod]
+.DS_Store
+*~

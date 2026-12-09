@@ -1,0 +1,2159 @@
+desc:SunVox Analog Generator (port)
+tags:instrument synthesizer analog subtractive sunvox
+//author: JSFX port for J. D., from SunVox library source psynths_generator2.cpp (+ psynth_net.cpp resampler)
+//
+// Port of the SunVox "Analog generator" module (internal name generator2; SunVox library (c) 2007-2025 Alexander Zolotov,
+// WarmPlace.ru, MIT license - see notice at the end of this file).
+//
+// Analog generator = polyphonic subtractive synth: oscillator 1 (17 waveforms: triangle, saw, square (duty cycle), noise, drawn
+// (32 steps), sin, hsin, asin, drawn with spline, noise with spline, white / pink / red / blue / violet / grey noise, harmonics),
+// oscillator 2 (same waveform, own pitch offset in 1/64 semitones, volume, start phase and 9 combine modes: add, sub, mul, min, max,
+// AND, XOR, min abs, max abs), noise mixed in, a linear (or exponential) attack / release volume envelope with sustain, and a
+// state-variable filter (LP / HP / BP / notch, 12 or 24 dB) with its own attack / release envelope. Modes: HQ (antialiased
+// oscillators, 2x oversampled filter) / LQ, stereo / mono. The module runs at 44100 Hz internally and goes through SunVox's
+// resampler (4-point spline, also ported) at other host rates. 15 extra option switches (SunVox: module menu -> Options) are
+// sliders here.
+// DRAWN WAVE / HARMONICS: SunVox uses ONE 32-value table (int8 -128..127) for both the "drawn" waveforms (32 steps) and "harmonics"
+// (amplitude of harmonic n = (v/128)^4 with the sign of v). The panel edits it with two views of the same data: a step editor ("Drawn
+// wave") and a bar editor ("Harmonics"). It can also be loaded from a file (slider "Wave file", REAPER\Data\FMXWaves: .wav / .txt / .raw,
+// the whole file = one cycle, averaged to 32 steps) and is saved with the project, presets and undo states through @serialize
+// (versioned). Edits mark the project dirty (hidden revision slider) and make one undo point.
+// MIDI: note on/off (any channel; MIDI note N = SunVox note N, so MIDI 60 = C5 = 523 Hz; "Relative note" -12 = standard pitch),
+// velocity (SunVox 0..256 = floor(v*128/127)*2), CC123 = all notes off (release), CC120 = all sound off. Polyphony 1..32 with SunVox's
+// voice allocation. Pitch bend (not in SunVox): per MIDI channel, range = "Bend range" (0..24 semitones, default 2), moves every
+// sounding voice of that channel and later notes, sample-accurately (events split the render) and through a ~4 ms one-pole smoother
+// evaluated every 64 frames (the module's tick); CC121 glides back to centre. With the bend at centre nothing of this runs and the
+// output is bit-identical to the version without pitch bend.
+//
+// USER INTERFACE: sliders 1..42 are hidden ('-' prefix: real sliders - saved, automatable - but not in REAPER's slider panel) and
+// edited in the custom @gfx panel (@gfx 900 600, scales to the window, HiDPI): OSC 1 (waveform picture), OSC 2 (combined waveform
+// picture), AMP ENVELOPE (picture), FILTER (live response curve + filter envelope picture), GLOBAL, OPTIONS. Drag (Shift/Ctrl = fine),
+// wheel, double-click = default, right-click = menu, enum cells: click = next (Shift+click = previous). Every edit calls
+// slider_automate() and is heard at once; the end of a gesture = sliderchange() + one undo point. Slider 43 (wave file) is visible.
+// Slider n = SunVox controller n-1 for 1..22; 23 relative note, 24 finetune, 25 precision, 26 bend range, 27 wave revision,
+// 28..42 = the options (SunVox option controllers 127 .. 113).
+//
+// Precision: 0 = strict (bit-exact float32 emulation of SunVox's 32-bit float build, IEEE operation order), 1 = fast (plain double
+// maths), 2 = official (default): bit-exact float32 like 0, but in the operation order of the official x86_64 sunvox library
+// (-ffast-math: filter (inp - q*d1) - low and notch = inp - q*d1, pink/blue noise sum order, and the sine waveforms through glibc's
+// vectorized libmvec sinf for whole groups of 4 frames - all ported). See NOTES.md for the accuracy tests.
+
+slider1:sv_vol=80<0,256,1>-Volume
+slider2:sv_type=0<0,16,1{triangle,saw,square,noise (sampler),drawn,sin,hsin,asin,drawn spline,noise spline (sampler),white noise,pink noise,red noise,blue noise,violet noise,grey noise,harmonics}>-Waveform
+slider3:sv_pan_ui=0<-128,128,1>-Panning
+slider4:sv_attack=0<0,256,1>-Attack
+slider5:sv_release=0<0,256,1>-Release
+slider6:sv_sustain=1<0,1,1{off,on}>-Sustain
+slider7:sv_exp=1<0,1,1{off,on}>-Exponential envelope
+slider8:sv_duty=512<0,1024,1>-Duty cycle
+slider9:sv_pitch2_ui=0<-1000,1000,1>-Osc2 pitch (1/64 semitone)
+slider10:sv_ftype=0<0,8,1{off,LP 12dB,HP 12dB,BP 12dB,BR 12dB,LP 24dB,HP 24dB,BP 24dB,BR 24dB}>-Filter
+slider11:sv_ffreq=14000<0,14000,1>-F.freq (Hz)
+slider12:sv_fres=0<0,1530,1>-F.resonance
+slider13:sv_fexp=1<0,1,1{off,on}>-F.exponential freq
+slider14:sv_fatk=0<0,256,1>-F.attack
+slider15:sv_frel=0<0,256,1>-F.release
+slider16:sv_fenv=0<0,2,1{off,sustainOFF,sustainON}>-F.envelope
+slider17:sv_poly=16<1,32,1>-Polyphony (ch)
+slider18:sv_mode=1<0,3,1{HQ,HQmono,LQ,LQmono}>-Mode
+slider19:sv_noise=0<0,256,1>-Noise
+slider20:sv_o2vol=32768<0,32768,1>-Osc2 volume
+slider21:sv_o2mode=0<0,8,1{add,sub,mul,min,max,bitwise AND,bitwise XOR,min abs,max abs}>-Osc2 mode
+slider22:sv_o2phase=0<0,32768,1>-Osc2 phase
+slider23:sv_relnote=0<-128,128,1>-Relative note (module property)
+slider24:sv_finetune=0<-256,256,1>-Finetune (module property)
+slider25:sv_prec=2<0,2,1{strict (bit-exact float32),fast (double),official (bit-exact; sunvox.so order)}>-Precision
+slider26:sv_bendrange=2<0,24,1>-Bend range (semitones)
+slider27:sv_cwrev=0<0,16777215,1>-Wave table revision (marks the project dirty)
+slider28:sv_o_venvsc=0<0,1,1{off,on}>-Volume envelope scaling per key
+slider29:sv_o_fenvsc=0<0,1,1{off,on}>-Filter envelope scaling per key
+slider30:sv_o_vsc=0<0,1,1{off,on}>-Volume scaling per key
+slider31:sv_o_fsc=0<0,1,1{off,on}>-Filter freq. scaling per key
+slider32:sv_o_fscr=0<0,1,1{off,on}>-Filter freq. scaling per key (reverse)
+slider33:sv_o_fpitch=0<0,1,1{off,on}>-Filter freq. = note freq.
+slider34:sv_o_fvel=0<0,1,1{off,on}>-Velocity-dependent filter frequency
+slider35:sv_o_rvel=0<0,1,1{off,on}>-Velocity-dependent filter resonance
+slider36:sv_o_fdiv=0<0,1,1{off,on}>-Frequency / 2
+slider37:sv_o_smooth=1<0,1,1{off,on}>-Smooth frequency change
+slider38:sv_o_facc=0<0,1,1{off,on}>-Increased freq. computation accuracy
+slider39:sv_o_retain=0<0,1,1{off,on}>-Retain phase
+slider40:sv_o_random=0<0,1,1{off,on}>-Random phase
+slider41:sv_o_fastzero=0<0,1,1{off,on}>-True zero attack/release
+slider42:sv_o_o2always=0<0,1,1{off,on}>-Always play Osc2
+slider43:/FMXWaves:none:Wave file for the drawn wave / harmonics table (REAPER Data/FMXWaves, .wav .txt .raw, one file = one cycle)
+
+in_pin:none
+out_pin:left
+out_pin:right
+
+import sunvox_lib/sv_common.jsfx-inc
+import sunvox_lib/sv_tables.jsfx-inc
+import sunvox_lib/sv_synth.jsfx-inc
+
+@init
+// ---- memory layout
+FT = 0;                                       // g_linear_freq_tab[768]
+NOISE = 1024;                                 // psynth noise table int8[32768]
+HSIN = 33800;                                 // g_hsin_tab[256] (vibrato_tab: LQ sine waveforms)
+DRAWN = 34100; DRAWN_DEF = 34200; DRAWN_FLAG = 34300;   // drawn wave / harmonics table int8[32], SunVox default, init flag
+MAXV = 32; VSTRIDE = 64; VOX = 34400;         // voices (gen2_channel) 32 x 64
+F_PLAY = 0; F_ID = 1; F_VEL = 2; F_ENV = 3; F_SUS = 4; F_TICK = 5; F_FENV = 6; F_FSUS = 7; F_FTICK = 8; F_FCF = 9; F_FCR = 10;
+F_FINIT = 11; F_D = 12; SC0 = 18; SC1 = 29; F_LAST = 40; F_NOLAST = 41; F_ACC = 42; F_ACS = 43; F_V = 44; F_O2 = 48; F_FIRST = 50;
+F_MCH = 51; F_PB = 52;                        // F_D: d1 d2 d3 of filter 0 and 1; F_V: vol smoother v, v2 (L), v, v2 (R); F_O2: osc2 vol smoother
+S_PTR = 0; S_DELTA = 1; S_PITCH = 2; S_TGT = 3; S_PD = 4; S_SEED = 5; S_N = 6;   // subchannel: S_N .. S_N+4 = noise_smp[5]
+RFMAX = 8192;
+SINC_V = 1048576; SINC_S = SINC_V + 2097152;   // float32 sine memo tables (2 x 2^21 slots, end 5242880 < 8M default JSFX memory)
+VB = 36608; ADDB = VB + RFMAX + 64;           // voice render buffer (module rate), osc2 buffer (add_buf, one tick)
+RS_L = ADDB + 128; RS_R = RS_L + RFMAX + 64; SVS_TAIL = RS_R + RFMAX + 64; SVS_TMP = SVS_TAIL + 64;
+BLKMAX = 16384; OUT_L = SVS_TMP + 64; OUT_R = OUT_L + BLKMAX;
+QMAX = 2000; Q_OFS = OUT_R + BLKMAX; Q_M1 = Q_OFS + QMAX; Q_M2 = Q_M1 + QMAX; Q_M3 = Q_M2 + QMAX;
+UI = Q_M3 + QMAX;                             // UI arrays, indexed by slider number (1..43)
+UV = UI; UMIN = UI + 64; UMAX = UI + 128; UDEF = UI + 192; UST = UI + 256; UT = UI + 320; UL = UI + 384; UFM = UI + 448;
+PBC = UI + 1024; PBT = PBC + 16; PBM = PBT + 16; PBX = PBM + 16; PBN = 512; PBS = PBX + 16;   // pitch bend per MIDI channel
+CWT = PBS + 16 * PBN; LDB = CWT + 512; UIW = LDB + 32768;   // wave edit scratch, file load buffer, UI scratch (8192)
+sv_memtop = SINC_S + 2097152;                 // the sine memo tables sit above everything else
+freembuf(sv_memtop);
+sv_fill_freq_tab(FT);
+sv_fill_noise_tab(NOISE);
+sv_fill_hsin_tab(HSIN);
+// the drawn wave survives a re-run of @init (transport start / sample rate change can run it after @serialize): default only the first time
+DRAWN_FLAG[0] !== 20261203 ? ( sv_fill_drawn_wave(DRAWN); DRAWN_FLAG[0] = 20261203; );
+sv_fill_drawn_wave(DRAWN_DEF);
+
+// ---- constants
+ENVMAX = 33554432;                            // ENV_VOL_MAX = 32768 << 10
+P40 = 1099511627776;                          // phase pointers are kept mod 2^40 (only their lowest 37 bits are ever used)
+G2_PI = 13176795 * (2 ^ (-22));               // (float)M_PI
+// libmvec _ZGVbN4v_sinf (SSE4 variant) constants
+G2_INVPI = 10680707 * (2 ^ (-25)); G2_RS = 12582912;
+G2_P1 = 13172736 * (2 ^ (-22)); G2_P2 = 16621568 * (2 ^ (-34)); G2_P3 = 10625024 * (2 ^ (-46)); G2_P4 = 11821338 * (2 ^ (-61));
+G2_A9 = 11460344 * (2 ^ (-42)); G2_A7 = -13613055 * (2 ^ (-36)); G2_A5 = 8947562 * (2 ^ (-30)); G2_A3 = -11184806 * (2 ^ (-26));
+sv_exact_save = sv_exact; sv_exact = 1;
+NB0 = sv_f32(0.99765); NB1 = sv_f32(0.96300); NB2 = sv_f32(0.57000);     // pink / blue noise filter
+NA0 = sv_f32(0.0990460); NA1 = sv_f32(0.2965164); NA2 = sv_f32(1.0526913); NA3 = sv_f32(0.1848);
+RA0 = sv_f32(0.004548848); RB1 = sv_f32(-0.9954512);                  // red / grey noise filter
+sv_exact = sv_exact_save;
+TSHIFT = UIW + 8000;                          // g_type_shift (SET_PHASE)
+TSHIFT[0] = 11; TSHIFT[1] = 11; TSHIFT[2] = 10; TSHIFT[3] = 0; TSHIFT[4] = 10; TSHIFT[5] = 10; TSHIFT[6] = 10; TSHIFT[7] = 11; TSHIFT[8] = 10;
+k = 9; loop(8, TSHIFT[k] = 0; k += 1; );
+
+sr_i = floor(srate + 0.5);
+MAXBUF = floor(sv_f32(sr_i * sv_f32(0.02)));  // psynth_net: max_buf_size = (int)( (float)freq * 0.02F )
+MAXBUF < 1 ? MAXBUF = 1;
+SEGMAX = max(16, min(min(MAXBUF, floor((RFMAX - 16) * sr_i / 44100) - 8), BLKMAX));
+use_rs = sr_i !== 44100;
+use_rs ? svs_rs_init(44100, sr_i);
+svs_smoother_init(100, sr_i);                 // psmoother coefficients use the HOST rate (as in SunVox)
+
+// ================================================================== helpers
+function g2_w32(x) ( x - floor((x + 2147483648) / 4294967296) * 4294967296; );    // C int32 wrap
+function g2_m40(x) ( x - floor(x / P40) * P40; );
+// SET_PHASE( ptr, phase, type ): ( (int)(phase << 16) ) >> g_type_shift[type], stored in a uint64
+function g2_setphase(ph, t) local(x)
+(
+  x = g2_w32(ph * 65536);
+  g2_m40(floor(x / (2 ^ TSHIFT[t])));
+);
+// catmull_rom_spline_interp_int16 (lib_dsp/dsp.h), with C int32 overflow
+function g2_spline(y0, y1, y2, y3, x) local(a, b, c2, t)
+(
+  x = floor(x / 4);
+  a = sv_idiv(3 * (y1 - y2) - y0 + y3, 2);
+  b = 2 * y2 + y0 - sv_idiv(5 * y1 + y3, 2);
+  c2 = sv_idiv(y2 - y0, 2);
+  t = floor(g2_w32(a * x) / 8192) + b;
+  t = floor(g2_w32(t * x) / 8192) + c2;
+  floor(g2_w32(t * x) / 8192) + y1;
+);
+// libmvec _ZGVbN4v_sinf (glibc sysdeps/x86_64/fpu/multiarch/svml_s_sinf4_core_sse4.S): every step is a float32 operation.
+// Verified bit-exact against the library for all floats in [0, 7] (the waveforms only use 0 .. 2*pi).
+function g2_vsinf(x) local(ax, y, n, r, x2, p, t, res, sb)
+(
+  ax = abs(x);
+  y = sv_f32(sv_f32(ax * G2_INVPI) + G2_RS);
+  n = y - G2_RS;
+  sb = n & 1;
+  r = sv_f32(ax - sv_f32(n * G2_P1));
+  r = sv_f32(r - sv_f32(n * G2_P2));
+  r = sv_f32(r - sv_f32(n * G2_P3));
+  r = sv_f32(r - sv_f32(n * G2_P4));
+  x2 = sv_f32(r * r);
+  sb ? r = -r;
+  p = sv_f32(sv_f32(G2_A9 * x2) + G2_A7);
+  p = sv_f32(sv_f32(p * x2) + G2_A5);
+  p = sv_f32(sv_f32(p * x2) + G2_A3);
+  t = sv_f32(sv_f32(x2 * p) * r);
+  res = sv_f32(r + t);
+  x < 0 ? -res : res;
+);
+// sinf() of the HQ sine waveforms: official mode = libmvec for the first 4*floor(n/4) frames of the loop (vector body), scalar glibc
+// sinf for the rest; strict = scalar glibc sinf; fast = double sin()
+function g2_sinf(arg, i, nv) ( !sv_exact ? sin(arg) : i < nv ? g2_vsinf(arg) : svs_sinf(arg); );
+// the same for the phase index q (0 .. 2^21-1; arg = float32(q / 2^20 * pi), all sine-family waveforms): in the exact modes both float32
+// sines (libmvec vector body / scalar glibc) are memoised per q in two 2^21-slot tables filled on first use (pure functions of q, so
+// bit-identical; 0 = not yet computed, the only true 0 is q = 0 which is simply recomputed). Makes the 32-sine harmonics type ~4x cheaper.
+function g2_sinq(q, i, nv) local(c, a)
+(
+  !sv_exact ? sin(sv_f32(q / 1048576 * G2_PI)) : i < nv ? (
+    c = SINC_V[q]; c !== 0 ? c : ( a = sv_f32(q / 1048576 * G2_PI); c = g2_vsinf(a); SINC_V[q] = c; c; );
+  ) : (
+    c = SINC_S[q]; c !== 0 ? c : ( a = sv_f32(q / 1048576 * G2_PI); c = svs_sinf(a); SINC_S[q] = c; c; );
+  );
+);
+
+// gen2_subchannel_set_pitch: delta of a pitch (SunVox units); bend b (semitones, 0 = none = SunVox's exact integer path)
+function g2_delta(pitch, b) local(p, fr, d)
+(
+  p = sv_idiv(pitch, 4);
+  opt_fdiv ? p += 768;
+  fr = sv_get_freq(FT, p);
+  b !== 0 ? floor(fr * 2 ^ (b / 12) * 65536 / 44100) : (
+    d = sv_udiv(fr * 65536, 44100);
+    opt_facc ? d : d - (d & 3);
+  );
+);
+
+// ================================================================== gen2_render_sin
+function g2_sin(vol, buf, n, ptr, d, add) local(i, p, v, nv, arg)
+(
+  d >= 1048576 ? vol = 0;
+  vol === 0 ? (
+    !add ? memset(buf, 0, n);
+  ) : (
+    nv = ffm ? n - (n & 3) : 0;
+    p = ptr & 4294967295;
+    i = 0;
+    ctl_mode > 1 ? (
+      loop(n,
+        v = HSIN[floor(p / 4096) & 255] * 128 / 32768;
+        (p & 1048576) ? v = -v;
+        vol !== 1 ? v = sv_f32(v * vol);
+        buf[i] = add ? sv_f32(buf[i] + v) : v;
+        p += d; p >= 4294967296 ? p -= 4294967296;
+        i += 1;
+      );
+    ) : (
+      loop(n,
+        v = g2_sinq(p & 2097151, i, nv);
+        vol !== 1 ? v = sv_f32(v * vol);
+        buf[i] = add ? sv_f32(buf[i] + v) : v;
+        p += d; p >= 4294967296 ? p -= 4294967296;
+        i += 1;
+      );
+    );
+  );
+);
+
+// ================================================================== gen2_render_waveform
+function g2_wave(sc, nowave, add, buf, n) local(t, wp, d, i, p, prev, off, q, size, cs, acc, v, v1, v2, dc, dd, sh, sg, pp, fr, tb, m, k, hv, vol, nv, arg, r, s3)
+(
+  t = ctl_type; d = sc[S_DELTA];
+  nowave ? (
+    !add ? memset(buf, 0, n);
+    sc[S_PTR] = g2_m40(sc[S_PTR] + d * n);
+  ) : (
+    wp = sc[S_PTR]; i = 0;
+    (t === 0 || t === 1) ? (                   // triangle / saw
+      sh = t === 0 ? 8 : 16;
+      ctl_mode > 1 ? (
+        loop(n,
+          p = floor(wp / sh) & 4294967295;
+          acc = 32767 - (p & 65535); (t === 0 && (p & 65536)) ? acc = -acc;
+          v = acc / 32768;
+          buf[i] = add ? sv_f32(buf[i] + v) : v;
+          wp += d; i += 1;
+        );
+      ) : (
+        prev = floor(wp / sh) & 4294967295;
+        loop(n,
+          wp += d;
+          p = floor(wp / sh) & 4294967295;
+          off = p - prev; off < 0 ? off += 4294967296; off >= 2147483648 ? off -= 4294967296;
+          off > 1 ? (
+            q = prev; size = off; acc = 0;
+            while (size > 0) (
+              cs = 65536 - (q & 65535); cs > size ? cs = size;
+              v1 = 32767 - (q & 65535); v2 = 32767 - ((q + cs - 1) & 65535);
+              (t === 0 && (q & 65536)) ? ( v1 = -v1; v2 = -v2; );
+              acc += cs * (v1 - sv_idiv(v1 - v2, 2));
+              size -= cs; q += cs;
+            );
+            acc = sv_idiv(g2_w32(acc), off);
+          ) : (
+            acc = 32767 - (p & 65535); (t === 0 && (p & 65536)) ? acc = -acc;
+          );
+          v = acc / 32768;
+          buf[i] = add ? sv_f32(buf[i] + v) : v;
+          prev = p; i += 1;
+        );
+      );
+    ) : t === 2 ? (                            // square
+      dc = -(ctl_duty - 512) / 512; dd = ctl_duty * 64;
+      ctl_mode > 1 ? (
+        loop(n,
+          p = floor(wp / 32) & 65535;
+          v = sv_f32((p < dd ? 1 : -1) + dc);
+          buf[i] = add ? sv_f32(buf[i] + v) : v;
+          wp += d; i += 1;
+        );
+      ) : (
+        prev = floor(wp / 32) & 4294967295;
+        loop(n,
+          wp += d;
+          p = floor(wp / 32) & 4294967295;
+          off = p - prev; off < 0 ? off += 4294967296; off >= 2147483648 ? off -= 4294967296;
+          off > 1 ? (
+            q = prev; size = off; acc = 0;
+            while (size > 0) (
+              (q & 65535) < dd ? ( cs = dd - (q & 65535); sg = 32767; ) : ( cs = 65536 - (q & 65535); sg = -32767; );
+              cs > size ? cs = size;
+              acc += cs * sg;
+              size -= cs; q += cs;
+            );
+            acc = sv_idiv(g2_w32(acc), off);
+          ) : (
+            acc = (p & 65535) < dd ? 32767 : -32767;
+          );
+          v = sv_f32(acc / 32768 + dc);
+          buf[i] = add ? sv_f32(buf[i] + v) : v;
+          prev = p; i += 1;
+        );
+      );
+    ) : t === 3 ? (                            // noise (table)
+      loop(n,
+        v = NOISE[floor(wp / 65536) & 32767] * 256 / 32768;
+        buf[i] = add ? sv_f32(buf[i] + v) : v;
+        wp += d; i += 1;
+      );
+    ) : (t === 8 || t === 9) ? (               // drawn with spline / noise with spline
+      tb = t === 9 ? NOISE : DRAWN; m = t === 9 ? 32767 : 31;
+      loop(n,
+        pp = floor(wp / 65536) & 65535; fr = floor((wp & 65535) / 2);
+        v = g2_spline(tb[(pp + m) & m] * 256, tb[pp & m] * 256, tb[(pp + 1) & m] * 256, tb[(pp + 2) & m] * 256, fr) / 32768;
+        buf[i] = add ? sv_f32(buf[i] + v) : v;
+        wp += d; i += 1;
+      );
+    ) : t === 4 ? (                            // drawn (32 steps)
+      ctl_mode > 1 ? (
+        loop(n,
+          v = DRAWN[floor(wp / 65536) & 31] * 256 / 32768;
+          buf[i] = add ? sv_f32(buf[i] + v) : v;
+          wp += d; i += 1;
+        );
+      ) : (
+        prev = floor(wp / 32) & 4294967295;
+        loop(n,
+          wp += d;
+          p = floor(wp / 32) & 4294967295;
+          off = p - prev; off < 0 ? off += 4294967296; off >= 2147483648 ? off -= 4294967296;
+          off > 1 ? (
+            q = prev; size = off; acc = 0;
+            while (size > 0) (
+              cs = 2048 - (q & 2047); cs > size ? cs = size;
+              acc += cs * DRAWN[floor((q & 65535) / 2048)] * 256;
+              size -= cs; q += cs;
+            );
+            v = sv_idiv(g2_w32(acc), off) / 32768;
+          ) : (
+            v = DRAWN[floor((p & 65535) / 2048)] * 256 / 32768;
+          );
+          buf[i] = add ? sv_f32(buf[i] + v) : v;
+          prev = p; i += 1;
+        );
+      );
+    ) : t === 5 ? (                            // sin
+      g2_sin(1, buf, n, wp, d, add);
+      wp += d * n;
+    ) : t === 16 ? (                           // harmonics (from the same 32-value table)
+      p = wp & 4294967295;
+      k = 0;
+      loop(32,
+        hv = DRAWN[k]; hv === 127 ? hv = 128;
+        vol = hv / 128; vol = sv_f32(vol * vol); vol = sv_f32(vol * vol);
+        hv < 0 ? vol = -vol;
+        g2_sin(vol, buf, n, (p * (k + 1)) & 4294967295, d * (k + 1), add);
+        add = 1;
+        k += 1;
+      );
+      wp += d * n;
+    ) : (t === 6 || t === 7) ? (               // hsin / asin
+      ctl_mode > 1 ? (
+        loop(n,
+          p = wp & 4294967295;
+          (t === 6 && (p & 1048576)) ? v = 0 : v = HSIN[floor(p / 4096) & 255] * 128 / 32768;
+          v = sv_f32(v - (t === 6 ? 0.328125 : 0.6328125));
+          buf[i] = add ? sv_f32(buf[i] + v) : v;
+          wp += d; i += 1;
+        );
+      ) : (
+        nv = ffm ? n - (n & 3) : 0;
+        loop(n,
+          p = wp & 4294967295;
+          t === 6 ? (
+            (p & 1048576) ? v = 0 : v = g2_sinq(p & 2097151, i, nv);
+            v = sv_f32(v - 0.328125);
+          ) : (
+            v = g2_sinq(p & 1048575, i, nv);
+            v = sv_f32(v - 0.6328125);
+          );
+          buf[i] = add ? sv_f32(buf[i] + v) : v;
+          wp += d; i += 1;
+        );
+      );
+    ) : t === 10 ? (                           // white noise
+      loop(n,
+        sc[S_SEED] = sv_lcg(sc[S_SEED], 12345);
+        v = sv_rand2_of(sc[S_SEED]) / 32768;
+        buf[i] = add ? sv_f32(buf[i] + v) : v;
+        i += 1;
+      );
+    ) : (t === 11 || t === 13) ? (             // pink / blue noise
+      loop(n,
+        sc[S_SEED] = sv_lcg(sc[S_SEED], 12345);
+        v = sv_rand2_of(sc[S_SEED]) / 32768;
+        sc[S_N] = sv_f32(sv_f32(NB0 * sc[S_N]) + sv_f32(v * NA0));
+        sc[S_N + 1] = sv_f32(sv_f32(NB1 * sc[S_N + 1]) + sv_f32(v * NA1));
+        sc[S_N + 2] = sv_f32(sv_f32(NB2 * sc[S_N + 2]) + sv_f32(v * NA2));
+        ffm ? (
+          s3 = sv_f32(sv_f32(sc[S_N + 2] + sv_f32(v * NA3)) + sv_f32(sc[S_N] + sc[S_N + 1]));
+        ) : (
+          s3 = sv_f32(sv_f32(sv_f32(sc[S_N] + sc[S_N + 1]) + sc[S_N + 2]) + sv_f32(v * NA3));
+        );
+        sc[S_N + 3] = s3;
+        t === 13 ? (
+          v = sv_ftz(sv_f32(s3 - sc[S_N + 4]) / 2);
+          sc[S_N + 4] = s3;
+        ) : v = sv_ftz(s3 / 4);
+        buf[i] = add ? sv_f32(buf[i] + v) : v;
+        i += 1;
+      );
+    ) : (t === 12 || t === 15) ? (             // red / grey noise
+      loop(n,
+        sc[S_SEED] = sv_lcg(sc[S_SEED], 12345);
+        v = sv_rand2_of(sc[S_SEED]) * 8 / 32768;
+        sc[S_N] = sv_f32(sv_f32(RA0 * v) - sv_f32(RB1 * sc[S_N]));
+        v = sc[S_N];
+        buf[i] = add ? sv_f32(buf[i] + v) : v;
+        i += 1;
+      );
+      t === 15 ? (
+        i = 0;
+        loop(n,
+          sc[S_SEED] = sv_lcg(sc[S_SEED], 12345);
+          v = sv_rand2_of(sc[S_SEED]) / 32768;
+          r = sv_ftz(sv_f32(v - sc[S_N + 1]) / 2);
+          sc[S_N + 1] = v;
+          buf[i] = sv_f32(buf[i] + r);
+          i += 1;
+        );
+      );
+    ) : (                                      // violet noise (14)
+      loop(n,
+        sc[S_SEED] = sv_lcg(sc[S_SEED], 12345);
+        v = sv_rand2_of(sc[S_SEED]) / 32768;
+        r = sv_ftz(sv_f32(v - sc[S_N]) / 2);
+        sc[S_N] = v;
+        buf[i] = add ? sv_f32(buf[i] + r) : r;
+        i += 1;
+      );
+    );
+    sc[S_PTR] = g2_m40(wp);
+  );
+);
+
+// ================================================================== gen2_apply_noise
+function g2_noise(buf, n) local(i, r)
+(
+  ctl_noise ? (
+    i = 0;
+    loop(n,
+      noise_seed = sv_u32(sv_umul32(noise_seed, 196314165) + 907633515);
+      r = sv_rand2_of(noise_seed);
+      buf[i] = sv_f32(buf[i] + sv_idiv(r * ctl_noise, 256) / 32768);
+      i += 1;
+    );
+  );
+);
+
+// ================================================================== the filter loops (one tick of one filter stage), types 0..3 = LP HP BP notch
+// strict: high = (inp - low) - q*d1/1024; official (-ffast-math, from the disassembly): f' = f/1024, q' = q/1024, high = (inp - q'*d1) - low,
+// notch = inp - q'*d1 (the compiler cancelled "high + low")
+function g2_filt(buf, i, i2, type, f, q, d) local(d1, d2, d3, inp, low, high, band, out, fp, qp, low2, high2, band2, lq, sn, hb)
+(
+  d1 = d[0]; d2 = d[1]; d3 = d[2];
+  lq = ctl_mode > 1;
+  (f === 0 && (type === 0 || type === 2)) ? (
+    type === 0 ? (
+      while (i < i2) ( buf[i] = d2; d2 = sv_ftz(sv_f32(d2 * 255) / 256); i += 1; );
+    ) : (
+      while (i < i2) ( buf[i] = d1; d1 = sv_ftz(sv_f32(d1 * 255) / 256); i += 1; );
+    );
+  ) : ffm ? (
+    fp = f / 1024; qp = q / 1024;
+    while (i < i2) (
+      inp = buf[i];
+      low = sv_f32(d2 + sv_f32(fp * d1));
+      hb = sv_f32(inp - sv_f32(qp * d1));
+      high = sv_f32(hb - low);
+      band = sv_f32(sv_f32(fp * high) + d1);
+      lq ? (
+        out = type === 0 ? sv_ftz(low * 0.5) : type === 1 ? high : type === 2 ? band : hb;
+        d1 = band; d2 = low;
+      ) : (
+        low2 = sv_f32(low + sv_f32(fp * band));
+        sn = sv_f32(inp - sv_f32(qp * band));
+        high2 = sv_f32(sn - low2);
+        band2 = sv_f32(sv_f32(fp * high2) + band);
+        type === 0 ? out = sv_ftz(sv_f32(low + d2) * 0.5) :
+        type === 1 ? ( out = sv_ftz(sv_f32(d3 + high) * 0.5); d3 = high2; ) :
+        type === 2 ? out = sv_ftz(sv_f32(d1 + band) * 0.5) :
+        ( out = sv_ftz(sv_f32(d3 + hb) * 0.5); d3 = sn; );
+        d1 = band2; d2 = low2;
+      );
+      buf[i] = out;
+      i += 1;
+    );
+  ) : (
+    while (i < i2) (
+      inp = buf[i];
+      low = sv_f32(d2 + sv_ftz(sv_f32(f * d1) / 1024));
+      high = sv_f32(sv_f32(inp - low) - sv_ftz(sv_f32(q * d1) / 1024));
+      band = sv_f32(sv_ftz(sv_f32(f * high) / 1024) + d1);
+      lq ? (
+        out = type === 0 ? sv_ftz(low / 2) : type === 1 ? high : type === 2 ? band : sv_f32(high + low);
+        d1 = band; d2 = low;
+      ) : (
+        low2 = sv_f32(low + sv_ftz(sv_f32(f * band) / 1024));
+        high2 = sv_f32(sv_f32(inp - low2) - sv_ftz(sv_f32(q * band) / 1024));
+        band2 = sv_f32(sv_ftz(sv_f32(f * high2) / 1024) + band);
+        type === 0 ? out = sv_ftz(sv_f32(d2 + low) / 2) :
+        type === 1 ? ( out = sv_ftz(sv_f32(d3 + high) / 2); d3 = high2; ) :
+        type === 2 ? out = sv_ftz(sv_f32(d1 + band) / 2) :
+        ( out = sv_ftz(sv_f32(d3 + sv_f32(high + low)) / 2); d3 = sv_f32(high2 + low2); );
+        d1 = band2; d2 = low2;
+      );
+      buf[i] = out;
+      i += 1;
+    );
+  );
+  d[0] = d1; d[1] = d2; d[2] = d3;
+);
+
+// key scaling of envelope times (volume_env_scaling / filter_env_scaling)
+function g2_envsc(c, pitch) local(s)
+(
+  s = 30720 - pitch;
+  s > 10000 ? (
+    s = min(256, max(0, floor((s - 10000) / 256)));
+    c -= floor(s * (512 - c) / 512);
+    c < 0 ? c = 0;
+  );
+  c;
+);
+function g2_rate(c) local(a) ( a = 256 - c; a > 192 ? a = 192 + (a - 192) * 8; a * a + 32; );
+function g2_fsc(pitch) local(s) ( s = sv_idiv(pitch * 256, 30720) + 16; min(256, max(0, s)); );
+
+// ================================================================== gen2_apply_envelope (filter + volume envelope)
+function g2_env(ch, buf, frames) local(fa, fr, attack, release, type, fen, roll, cff, cfr, oo, pitch, sus, env, i, cur, fcur, c, f, fn, res, play, brk, e, go, fc)
+(
+  pitch = ch[SC0 + S_PITCH];
+  fa = ctl_fatk; fr = ctl_frel;
+  opt_fenvsc ? ( fa = g2_envsc(fa, pitch); fr = g2_envsc(fr, pitch); );
+  attack = g2_rate(fa); release = g2_rate(fr);
+  type = ctl_ftype; fen = type > 0; type -= 1;
+  roll = sv_idiv(type, 4) + 1; type > 3 ? type -= 4;
+  cff = ctl_ffreq; cfr = ctl_fres;
+  opt_fpitch ? (
+    oo = 5; (ctl_type === 0 || ctl_type === 1 || ctl_type === 7) ? oo -= 1; opt_fdiv ? oo += 1;
+    cff = sv_get_freq(FT, sv_idiv(pitch, 4) + 768 * oo); cff >= 14000 ? cff = 14000;
+  ) : (
+    opt_fsc ? cff = floor(cff * g2_fsc(pitch) / 256);
+    opt_fscr ? cff = floor(cff * g2_fsc(30720 - pitch) / 256);
+  );
+  opt_fvel ? cff = floor(cff * ch[F_VEL] / 256);
+  opt_rvel ? cfr = floor(cfr * ch[F_VEL] / 256);
+  ch[F_FINIT] ? ( ch[F_FCF] = cff * 256; ch[F_FCR] = cfr * 256; ch[F_FINIT] = 0; );
+  fen ? (
+    sus = ch[F_FSUS]; env = ch[F_FENV];
+    opt_fastzero ? (
+      (ctl_fatk == 0 && sus) ? ( env = ENVMAX; ctl_fenv != 2 ? sus = 0; );
+      (ctl_frel == 0 && sus == 0) ? env = 0;
+    );
+    i = 0;
+    while (i < frames) (
+      cur = 64 - ch[F_FTICK]; i + cur > frames ? cur = frames - i;
+      ch[F_FTICK] == 0 ? (
+        fc = ch[F_FCF];
+        sv_idiv(fc, 256) > cff ? ( fc -= 56000; sv_idiv(fc, 256) < cff ? fc = cff * 256; );
+        sv_idiv(fc, 256) < cff ? ( fc += 56000; sv_idiv(fc, 256) > cff ? fc = cff * 256; );
+        ch[F_FCF] = fc;
+        fc = ch[F_FCR];
+        sv_idiv(fc, 256) > cfr ? ( fc -= 6120; sv_idiv(fc, 256) < cfr ? fc = cfr * 256; );
+        sv_idiv(fc, 256) < cfr ? ( fc += 6120; sv_idiv(fc, 256) > cfr ? fc = cfr * 256; );
+        ch[F_FCR] = fc;
+        (sus && env < ENVMAX) ? (
+          env += attack * 64;
+          env >= ENVMAX ? ( env = ENVMAX; ctl_fenv != 2 ? sus = 0; );
+        ) : (
+          ((sus && env == ENVMAX) || (!sus && env == 0)) ? 0 : (
+            env -= release * 64;
+            env < 0 ? ( env = 0; sus = 0; );
+          );
+        );
+      );
+      fcur = sv_idiv(ch[F_FCF], 256);
+      ctl_fenv != 0 ? fcur = sv_idiv(fcur * floor(env / 1024), 32768);
+      (ctl_fexp && !opt_fpitch) ? fcur = sv_idiv(fcur * fcur, 14000);
+      ctl_mode >= 2 ? ( opt_fpitch ? fcur *= 2; c = sv_idiv(sv_idiv(fcur * 32768, 2), 44100); ) : c = sv_idiv(fcur * 32768, 88200);
+      f = sv_ftz(sv_f32(6433 * c) / 32768); f >= 1024 ? f = 1023;
+      ui_fcur = fcur;
+      fn = 0;
+      loop(roll,
+        res = fn < roll - 1 ? 0 : sv_idiv(ch[F_FCR], 256);
+        g2_filt(buf, i, i + cur, type, f, 1536 - res, ch + F_D + fn * 3);
+        fn += 1;
+      );
+      ch[F_FTICK] = (ch[F_FTICK] + cur) & 63;
+      i += cur;
+    );
+    ch[F_FSUS] = sus; ch[F_FENV] = env;
+  );
+  // volume envelope
+  fa = ctl_attack; fr = ctl_release;
+  opt_venvsc ? ( fa = g2_envsc(fa, pitch); fr = g2_envsc(fr, pitch); );
+  attack = g2_rate(fa); release = g2_rate(fr);
+  sus = ch[F_SUS]; env = ch[F_ENV]; play = ch[F_PLAY];
+  opt_fastzero ? (
+    (ctl_attack == 0 && sus) ? ( env = ENVMAX; ctl_sustain == 0 ? sus = 0; );
+    (ctl_release == 0 && sus == 0) ? env = 0;
+  );
+  i = 0; go = 1;
+  while (go && i < frames) (
+    (sus && env == ENVMAX) ? go = 0 : (sus && env < ENVMAX) ? (
+      brk = 0;
+      while (!brk && i < frames) (
+        e = floor(env / 1024); ctl_exp ? e = floor(e * e / 32768);
+        buf[i] = sv_ftz(sv_f32(buf[i] * e) / 32768);
+        env += attack; i += 1;
+        env >= ENVMAX ? ( env = ENVMAX; ctl_sustain == 0 ? sus = 0; brk = 1; );
+      );
+    ) : (
+      brk = 0;
+      while (!brk && i < frames) (
+        e = floor(env / 1024); ctl_exp ? e = floor(e * e / 32768);
+        buf[i] = sv_ftz(sv_f32(buf[i] * e) / 32768);
+        env -= release; i += 1;
+        env < 0 ? ( env = 0; play = 0; i < frames ? memset(buf + i, 0, frames - i); i = frames; brk = 1; );
+      );
+    );
+  );
+  ch[F_SUS] = sus; ch[F_ENV] = env; ch[F_PLAY] = play;
+  play == 0 ? ch[F_ID] = -1;
+);
+
+// ================================================================== one voice of PS_CMD_RENDER_REPLACE; mixes into dL / dR, returns retval
+function g2_voice(ch, rf, retval, dL, dR) local(first, first2, cvol, nowave, i, cur, s0, s1, o2on, tgt, sm, b, v, v2, a, x, tv0, tv1, pan, chn, out, tvc, acc, u1, u2, pbmv, bk, brk)
+(
+  first = ch[F_FIRST]; first2 = first; first ? ch[F_FIRST] = 0;
+  cvol = ctl_vol;
+  opt_vsc ? cvol = floor(cvol * g2_fsc(ch[SC0 + S_PITCH]) / 256);
+  nowave = 0;
+  s0 = ch + SC0; s1 = ch + SC1;
+  s0[S_PITCH] < 10000 ? (
+    s0[S_PITCH] <= 1700 ? ( cvol = 0; nowave = 1; ) : cvol = floor(cvol * (s0[S_PITCH] - 1700) / 8300);
+  );
+  o2on = !(ctl_pitch2 == 1000 && !opt_o2always);
+  pbmv = pb_mov ? PBM[ch[F_MCH]] : 0;
+  i = 0;
+  while (i < rf) (
+    cur = 64 - ch[F_TICK]; i + cur > rf ? cur = rf - i;
+    ch[F_TICK] == 0 ? (
+      s0[S_PITCH] != s0[S_TGT] ? (
+        s0[S_PITCH] += s0[S_PD];
+        s0[S_PD] > 0 ? ( s0[S_PITCH] > s0[S_TGT] ? s0[S_PITCH] = s0[S_TGT]; ) : ( s0[S_PITCH] < s0[S_TGT] ? s0[S_PITCH] = s0[S_TGT]; );
+        s0[S_DELTA] = g2_delta(s0[S_PITCH], ch[F_PB]); s1[S_PITCH] = s0[S_PITCH]; s1[S_DELTA] = s0[S_DELTA];
+      );
+    );
+    (pbmv && (ch[F_TICK] == 0 || i == 0)) ? (     // pitch bend moving on this voice's MIDI channel: new deltas at every tick
+      bk = PBS[ch[F_MCH] * PBN + min(floor(i / 64), PBN - 1)];
+      bk !== ch[F_PB] ? (
+        ch[F_PB] = bk; s0[S_DELTA] = g2_delta(s0[S_PITCH], bk);
+        !o2on ? s1[S_DELTA] = s0[S_DELTA];
+      );
+    );
+    g2_wave(s0, nowave, 0, VB + i, cur);
+    !o2on ? (
+      g2_wave(s1, 1, 1, VB + i, cur);
+    ) : (
+      s1[S_PITCH] = s0[S_PITCH] - (ctl_pitch2 - 1000) * 4;
+      s1[S_DELTA] = g2_delta(s1[S_PITCH], ch[F_PB]);
+      first2 ? ( first2 = 0; ch[F_O2] = ctl_o2vol / 32768; ch[F_O2 + 1] = ch[F_O2]; );
+      tgt = ctl_o2vol / 32768;
+      sm = abs(sv_f32(ch[F_O2 + 1] - tgt)) > 1 / 32768;
+      (!sm && ctl_o2vol == 32768 && ctl_o2mode == 0) ? (
+        g2_wave(s1, nowave, 1, VB + i, cur);
+      ) : (
+        g2_wave(s1, nowave, 0, ADDB, cur);
+        sm ? (
+          v = ch[F_O2]; v2 = ch[F_O2 + 1]; b = 0;
+          loop(cur,
+            v = sv_f32(sv_f32(tgt * svs_a0) + sv_f32(v * svs_b1));
+            v2 = sv_f32(sv_f32(v * svs_a0) + sv_f32(v2 * svs_b1));
+            ADDB[b] = sv_f32(ADDB[b] * v2);
+            b += 1;
+          );
+          ch[F_O2] = v; ch[F_O2 + 1] = v2;
+        ) : ctl_o2vol != 32768 ? (
+          b = 0; loop(cur, ADDB[b] = sv_f32(ADDB[b] * tgt); b += 1; );
+        );
+        out = VB + i; b = 0;
+        ctl_o2mode === 0 ? loop(cur, out[b] = sv_f32(out[b] + ADDB[b]); b += 1; ) :
+        ctl_o2mode === 1 ? loop(cur, out[b] = sv_f32(out[b] - ADDB[b]); b += 1; ) :
+        ctl_o2mode === 2 ? loop(cur, out[b] = sv_f32(out[b] * ADDB[b]); b += 1; ) :
+        ctl_o2mode === 3 ? loop(cur, ADDB[b] < out[b] ? out[b] = ADDB[b]; b += 1; ) :
+        ctl_o2mode === 4 ? loop(cur, ADDB[b] > out[b] ? out[b] = ADDB[b]; b += 1; ) :
+        ctl_o2mode === 7 ? loop(cur, abs(ADDB[b]) < abs(out[b]) ? out[b] = ADDB[b]; b += 1; ) :
+        ctl_o2mode === 8 ? loop(cur, abs(ADDB[b]) > abs(out[b]) ? out[b] = ADDB[b]; b += 1; ) :
+        loop(cur,                              // 5 = AND, 6 = XOR (through int16)
+          u1 = max(-32768, min(32767, sv_f2i(sv_f32(out[b] * 32768)))); u1 < 0 ? u1 += 65536;
+          u2 = max(-32768, min(32767, sv_f2i(sv_f32(ADDB[b] * 32768)))); u2 < 0 ? u2 += 65536;
+          a = ctl_o2mode === 5 ? (u1 & u2) : (u1 ~ u2);
+          a >= 32768 ? a -= 65536;
+          out[b] = a / 32768;
+          b += 1;
+        );
+      );
+    );
+    ch[F_TICK] = (ch[F_TICK] + cur) & 63;
+    i += cur;
+  );
+  g2_noise(VB, rf);
+  g2_env(ch, VB, rf);
+  rf > 0 ? (
+    acc = ch[F_ACC];
+    acc ? (
+      i = 0; brk = 0;
+      while (!brk && i < rf) (
+        VB[i] = sv_f32(VB[i] + sv_ftz(sv_f32(ch[F_ACS] * acc) / 32768));
+        acc -= 1024; i += 1;
+        acc < 0 ? ( acc = 0; brk = 1; );
+      );
+      ch[F_ACC] = acc;
+    );
+    ch[F_LAST] = VB[rf - 1]; ch[F_NOLAST] = 0;
+  );
+  tv0 = floor(cvol * ch[F_VEL] / 2); tv1 = tv0;
+  pan = ctl_pan;
+  pan < 128 ? tv1 = floor(tv1 * pan / 128) : tv0 = floor(tv0 * (128 - (pan - 128)) / 128);
+  first ? ( ch[F_V] = ch[F_V + 1] = tv0 / 32768; ch[F_V + 2] = ch[F_V + 3] = tv1 / 32768; );
+  chn = 0;
+  loop(nouts,
+    out = chn ? dR : dL; tvc = chn ? tv1 : tv0; tgt = tvc / 32768;
+    v = ch[F_V + chn * 2]; v2 = ch[F_V + chn * 2 + 1];
+    abs(sv_f32(v2 - tgt)) > 1 / 32768 ? (
+      i = 0;
+      loop(rf,
+        v = sv_f32(sv_f32(tgt * svs_a0) + sv_f32(v * svs_b1));
+        v2 = sv_f32(sv_f32(v * svs_a0) + sv_f32(v2 * svs_b1));
+        x = sv_f32(VB[i] * v2);
+        out[i] = retval == 0 ? x : sv_f32(out[i] + x);
+        i += 1;
+      );
+      ch[F_V + chn * 2] = v; ch[F_V + chn * 2 + 1] = v2;
+      g2_empty = 0;
+    ) : (
+      tvc != 32768 ? (
+        tvc == 0 ? ( retval == 0 ? memset(out, 0, rf); ) : (
+          i = 0;
+          retval == 0 ? loop(rf, out[i] = sv_f32(VB[i] * tgt); i += 1; ) : loop(rf, out[i] = sv_f32(out[i] + sv_f32(VB[i] * tgt)); i += 1; );
+          g2_empty = 0;
+        );
+      ) : (
+        i = 0;
+        retval == 0 ? memcpy(out, VB, rf) : loop(rf, out[i] = sv_f32(out[i] + VB[i]); i += 1; );
+        g2_empty = 0;
+      );
+    );
+    chn += 1;
+  );
+  1;
+);
+
+// ---- pitch bend: per MIDI channel the current value PBC follows the target PBT (semitones) through a one-pole smoother (about 4 ms)
+// evaluated per 64-frame chunk of this render call; PBS[c * PBN + chunk] = the value of chunk 'chunk', PBM[c] = 1 when channel c moves.
+function g2_pb_prepare(rf) local(c, k, nk, cur, tgt, a)
+(
+  nk = min(PBN, floor((rf + 63) / 64));
+  a = 1 - exp(-64 / 44100 / 0.004);
+  pb_mov = 0; pb_dirty = 0; c = 0;
+  loop(16,
+    cur = PBC[c]; tgt = PBT[c];
+    PBM[c] = 0;
+    cur !== tgt ? (
+      k = 0;
+      loop(nk,
+        cur += (tgt - cur) * a;
+        abs(tgt - cur) < 0.0002 ? cur = tgt;
+        PBS[c * PBN + k] = cur;
+        k += 1;
+      );
+      PBC[c] = cur; PBM[c] = 1; pb_mov = 1;
+      cur !== tgt ? pb_dirty = 1;
+    );
+    c += 1;
+  );
+);
+// does queued MIDI event i change anything? Events that do not (other CCs, a bend to the value the channel already has, CC121 on a
+// centred channel, ...) are applied at once instead of splitting the render there: SunVox splits its render only at real events, and in
+// official mode the split points matter (libmvec vector body vs scalar tail), so a centred bend must not move them.
+function g2_ev_effective(i) local(st, mch, v)
+(
+  st = Q_M1[i] & 240; mch = Q_M1[i] & 15;
+  (st === 144 || st === 128) ? 1 :
+  st === 176 ? ( (Q_M2[i] === 123 || Q_M2[i] === 120) ? 1 : Q_M2[i] === 121 ? (PBX[mch] !== 0 || PBT[mch] !== 0) : 0 ) :
+  st === 224 ? ( v = (Q_M2[i] + Q_M3[i] * 128 - 8192) / 8192; (v !== PBX[mch] || v * bend_rng !== PBT[mch]); ) : 0;
+);
+function g2_pb_snap() local(c) ( c = 0; loop(16, PBC[c] = PBT[c]; PBM[c] = 0; c += 1; ); pb_dirty = 0; );
+
+// ---- PS_CMD_RENDER_REPLACE for output frames [off, off + n) (host rate)
+function g2_render(off, n) local(rf, dL, dR, retval, c, ch, nv)
+(
+  nouts = (ctl_mode === 1 || ctl_mode === 3) ? 1 : 2;
+  use_rs ? ( rf = svs_rs_begin(n); dL = RS_L + 4; dR = RS_R + 4; ) : ( rf = n; dL = OUT_L + off; dR = OUT_R + off; );
+  pb_mov = 0;
+  (pb_dirty && rf > 0) ? ( no_active ? g2_pb_snap() : g2_pb_prepare(rf); );
+  retval = 0; g2_empty = 1; no_active = 1; nv = 0;
+  c = 0;
+  loop(ctl_poly,
+    ch = VOX + c * VSTRIDE;
+    ch[F_PLAY] ? ( no_active = 0; nv += 1; retval = g2_voice(ch, rf, retval, dL, dR); );
+    c += 1;
+  );
+  ui_nvoices = nv;
+  (retval && g2_empty) ? retval = 2;
+  use_rs ? retval = svs_rs_end(retval, OUT_L + off, OUT_R + off, nouts);
+  retval == 0 ? ( memset(OUT_L + off, 0, n); memset(OUT_R + off, 0, n); );
+  nouts === 1 ? memcpy(OUT_R + off, OUT_L + off, n);
+);
+
+// ================================================================== events
+function g2_prepare(ch) local(k, sc, r1, r2)
+(
+  ch[F_PLAY] ? (
+    ch[F_NOLAST] ? ch[F_ACC] = 0 : (
+      (opt_fastzero && ctl_attack == 0) ? ( ch[F_NOLAST] = 1; ch[F_ACC] = 0; ) : ( ch[F_ACC] = 32768; ch[F_ACS] = ch[F_LAST]; );
+    );
+  ) : (
+    ch[F_NOLAST] = 1; ch[F_ACC] = 0; ch[F_FIRST] = 1;
+  );
+  k = 0;
+  loop(2,
+    sc = ch + (k ? SC1 : SC0);
+    (!opt_retain && !opt_random) ? (
+      sc[S_PTR] = 0;
+      k ? sc[S_PTR] = g2_setphase(ctl_o2phase, ctl_type);
+    ) : opt_random ? (
+      random_seed = sv_lcg(random_seed, 12345); r1 = floor(random_seed / 65536) & 32767;
+      random_seed = sv_lcg(random_seed, 12345); r2 = floor(random_seed / 65536) & 32767;
+      sc[S_PTR] = r1 + r2 * 65536;
+    );
+    sc[S_TGT] = sc[S_PITCH]; sc[S_PD] = 0;
+    (ctl_type >= 10 && ctl_type <= 15) ? memset(sc + S_N, 0, 5);
+    k += 1;
+  );
+  ch[F_ENV] = 0; ch[F_SUS] = 1; ch[F_TICK] = 0;
+  ch[F_FENV] = 0; ch[F_FSUS] = 1; ch[F_FTICK] = 0;
+  memset(ch + F_D, 0, 6);
+  ch[F_FINIT] = 1; ch[F_PLAY] = 1;
+);
+function g2_note_on(id, note, mvel) local(c, ch, pitch, k)
+(
+  pitch = 30720 - (note + relnote) * 256 - finetune;
+  no_active == 0 ? (
+    c = 0;
+    while (c < MAXV) (
+      ch = VOX + c * VSTRIDE;
+      ch[F_ID] == id ? (
+        ctl_sustain ? ch[F_SUS] = 0;
+        ctl_fenv == 2 ? ch[F_FSUS] = 0;
+        ch[F_ID] = -1;
+        c = MAXV;
+      );
+      c += 1;
+    );
+    c = 0;
+    while (c < ctl_poly && VOX[search_ptr * VSTRIDE + F_PLAY] != 0) (
+      search_ptr += 1; search_ptr >= ctl_poly ? search_ptr = 0;
+      c += 1;
+    );
+    c == ctl_poly ? (
+      search_ptr += 1; search_ptr >= ctl_poly ? search_ptr = 0;
+      c = 0;
+      while (c < ctl_poly && VOX[search_ptr * VSTRIDE + F_SUS] != 0) (
+        search_ptr += 1; search_ptr >= ctl_poly ? search_ptr = 0;
+        c += 1;
+      );
+    );
+  ) : search_ptr = 0;
+  ch = VOX + search_ptr * VSTRIDE;
+  ch[F_MCH] = floor(id / 128);
+  ch[F_PB] = PBC[ch[F_MCH]];
+  ch[SC0 + S_PITCH] = pitch; ch[SC0 + S_DELTA] = g2_delta(pitch, ch[F_PB]);
+  ch[SC1 + S_PITCH] = pitch; ch[SC1 + S_DELTA] = ch[SC0 + S_DELTA];
+  g2_prepare(ch);
+  ch[F_VEL] = floor(mvel * 128 / 127) * 2;
+  ch[F_ID] = id;
+  no_active = 0;
+);
+function g2_note_off(id) local(c, ch)
+(
+  no_active == 0 ? (
+    c = 0;
+    while (c < MAXV) (
+      ch = VOX + c * VSTRIDE;
+      ch[F_ID] == id ? (
+        ctl_sustain ? ch[F_SUS] = 0;
+        ctl_fenv == 2 ? ch[F_FSUS] = 0;
+        c = MAXV;
+      );
+      c += 1;
+    );
+  );
+);
+function g2_all_notes_off() local(c, ch)
+( c = 0; loop(MAXV, ch = VOX + c * VSTRIDE; ch[F_SUS] = 0; ch[F_FSUS] = 0; ch[F_ID] = -1; c += 1; ); );
+function g2_reset_ch(ch) ( ch[F_PLAY] = 0; ch[F_ID] = -1; ch[F_NOLAST] = 1; );
+function g2_clean() local(c)
+( c = 0; loop(MAXV, g2_reset_ch(VOX + c * VSTRIDE); c += 1; ); no_active = 1; use_rs ? svs_rs_reset(); );
+
+// ---- PS_CMD_INIT: voices and seeds. stime_ns() is 0 here (the official binary seeds from the clock: its noise is not reproducible)
+memset(VOX, 0, MAXV * VSTRIDE);
+sv_rand_state = 1;
+c = 0;
+loop(MAXV,
+  ch = VOX + c * VSTRIDE;
+  g2_reset_ch(ch);
+  ch[SC0 + S_SEED] = sv_u32(sv_pseudo_random());
+  ch[SC1 + S_SEED] = sv_u32(sv_pseudo_random() + 7);
+  c += 1;
+);
+noise_seed = sv_u32(sv_pseudo_random() + 11);
+random_seed = sv_u32(sv_pseudo_random() + 22);
+no_active = 1; search_ptr = 0; nouts = 2; ui_nvoices = 0; ui_fcur = 0;
+c = 0; loop(16, PBC[c] = 0; PBT[c] = 0; PBM[c] = 0; PBX[c] = 0; c += 1; );
+pb_dirty = 0; pb_mov = 0; bend_rng = 2;
+
+UNS = 42;
+UMIN[1]=0;UMAX[1]=256;UDEF[1]=80;UST[1]=4;UL[1]=0;UFM[1]=0;
+UMIN[2]=0;UMAX[2]=16;UDEF[2]=0;UST[2]=1;UL[2]=1;UFM[2]=0;
+UMIN[3]=-128;UMAX[3]=128;UDEF[3]=0;UST[3]=4;UL[3]=0;UFM[3]=1;
+UMIN[4]=0;UMAX[4]=256;UDEF[4]=0;UST[4]=4;UL[4]=0;UFM[4]=0;
+UMIN[5]=0;UMAX[5]=256;UDEF[5]=0;UST[5]=4;UL[5]=0;UFM[5]=0;
+UMIN[6]=0;UMAX[6]=1;UDEF[6]=1;UST[6]=1;UL[6]=2;UFM[6]=0;
+UMIN[7]=0;UMAX[7]=1;UDEF[7]=1;UST[7]=1;UL[7]=2;UFM[7]=0;
+UMIN[8]=0;UMAX[8]=1024;UDEF[8]=512;UST[8]=16;UL[8]=0;UFM[8]=0;
+UMIN[9]=-1000;UMAX[9]=1000;UDEF[9]=0;UST[9]=16;UL[9]=0;UFM[9]=10;
+UMIN[10]=0;UMAX[10]=8;UDEF[10]=0;UST[10]=1;UL[10]=3;UFM[10]=0;
+UMIN[11]=0;UMAX[11]=14000;UDEF[11]=14000;UST[11]=100;UL[11]=0;UFM[11]=9;
+UMIN[12]=0;UMAX[12]=1530;UDEF[12]=0;UST[12]=16;UL[12]=0;UFM[12]=0;
+UMIN[13]=0;UMAX[13]=1;UDEF[13]=1;UST[13]=1;UL[13]=2;UFM[13]=0;
+UMIN[14]=0;UMAX[14]=256;UDEF[14]=0;UST[14]=4;UL[14]=0;UFM[14]=0;
+UMIN[15]=0;UMAX[15]=256;UDEF[15]=0;UST[15]=4;UL[15]=0;UFM[15]=0;
+UMIN[16]=0;UMAX[16]=2;UDEF[16]=0;UST[16]=1;UL[16]=4;UFM[16]=0;
+UMIN[17]=1;UMAX[17]=32;UDEF[17]=16;UST[17]=1;UL[17]=0;UFM[17]=0;
+UMIN[18]=0;UMAX[18]=3;UDEF[18]=1;UST[18]=1;UL[18]=5;UFM[18]=0;
+UMIN[19]=0;UMAX[19]=256;UDEF[19]=0;UST[19]=4;UL[19]=0;UFM[19]=0;
+UMIN[20]=0;UMAX[20]=32768;UDEF[20]=32768;UST[20]=512;UL[20]=0;UFM[20]=0;
+UMIN[21]=0;UMAX[21]=8;UDEF[21]=0;UST[21]=1;UL[21]=6;UFM[21]=0;
+UMIN[22]=0;UMAX[22]=32768;UDEF[22]=0;UST[22]=512;UL[22]=0;UFM[22]=0;
+UMIN[23]=-128;UMAX[23]=128;UDEF[23]=0;UST[23]=1;UL[23]=0;UFM[23]=1;
+UMIN[24]=-256;UMAX[24]=256;UDEF[24]=0;UST[24]=4;UL[24]=0;UFM[24]=1;
+UMIN[25]=0;UMAX[25]=2;UDEF[25]=2;UST[25]=1;UL[25]=7;UFM[25]=0;
+UMIN[26]=0;UMAX[26]=24;UDEF[26]=2;UST[26]=1;UL[26]=0;UFM[26]=7;
+UMIN[27]=0;UMAX[27]=16777215;UDEF[27]=0;UST[27]=1;UL[27]=0;UFM[27]=0;
+UMIN[28]=0;UMAX[28]=1;UDEF[28]=0;UST[28]=1;UL[28]=2;UFM[28]=11;
+UMIN[29]=0;UMAX[29]=1;UDEF[29]=0;UST[29]=1;UL[29]=2;UFM[29]=11;
+UMIN[30]=0;UMAX[30]=1;UDEF[30]=0;UST[30]=1;UL[30]=2;UFM[30]=11;
+UMIN[31]=0;UMAX[31]=1;UDEF[31]=0;UST[31]=1;UL[31]=2;UFM[31]=11;
+UMIN[32]=0;UMAX[32]=1;UDEF[32]=0;UST[32]=1;UL[32]=2;UFM[32]=11;
+UMIN[33]=0;UMAX[33]=1;UDEF[33]=0;UST[33]=1;UL[33]=2;UFM[33]=11;
+UMIN[34]=0;UMAX[34]=1;UDEF[34]=0;UST[34]=1;UL[34]=2;UFM[34]=11;
+UMIN[35]=0;UMAX[35]=1;UDEF[35]=0;UST[35]=1;UL[35]=2;UFM[35]=11;
+UMIN[36]=0;UMAX[36]=1;UDEF[36]=0;UST[36]=1;UL[36]=2;UFM[36]=11;
+UMIN[37]=0;UMAX[37]=1;UDEF[37]=1;UST[37]=1;UL[37]=2;UFM[37]=11;
+UMIN[38]=0;UMAX[38]=1;UDEF[38]=0;UST[38]=1;UL[38]=2;UFM[38]=11;
+UMIN[39]=0;UMAX[39]=1;UDEF[39]=0;UST[39]=1;UL[39]=2;UFM[39]=11;
+UMIN[40]=0;UMAX[40]=1;UDEF[40]=0;UST[40]=1;UL[40]=2;UFM[40]=11;
+UMIN[41]=0;UMAX[41]=1;UDEF[41]=0;UST[41]=1;UL[41]=2;UFM[41]=11;
+UMIN[42]=0;UMAX[42]=1;UDEF[42]=0;UST[42]=1;UL[42]=2;UFM[42]=11;
+ui_sc = 1; ui_lastid = 0; ui_act = 0; ui_drag = 0; ui_commit = 0;
+ui_touch_n = 0; ui_hold = 0; ui_ignore = 0; ui_cwopen = 0; ui_cwdrag = 0; ui_modal = 0; ui_pl = 0; ui_pr = 0;
+cw_fsel = -2;
+gfx_ext_retina = 1;
+function ui_read() ( UV[1] = sv_vol; UV[2] = sv_type; UV[3] = sv_pan_ui; UV[4] = sv_attack; UV[5] = sv_release; UV[6] = sv_sustain; UV[7] = sv_exp; UV[8] = sv_duty; UV[9] = sv_pitch2_ui; UV[10] = sv_ftype; UV[11] = sv_ffreq; UV[12] = sv_fres; UV[13] = sv_fexp; UV[14] = sv_fatk; UV[15] = sv_frel; UV[16] = sv_fenv; UV[17] = sv_poly; UV[18] = sv_mode; UV[19] = sv_noise; UV[20] = sv_o2vol; UV[21] = sv_o2mode; UV[22] = sv_o2phase; UV[23] = sv_relnote; UV[24] = sv_finetune; UV[25] = sv_prec; UV[26] = sv_bendrange; UV[27] = sv_cwrev; UV[28] = sv_o_venvsc; UV[29] = sv_o_fenvsc; UV[30] = sv_o_vsc; UV[31] = sv_o_fsc; UV[32] = sv_o_fscr; UV[33] = sv_o_fpitch; UV[34] = sv_o_fvel; UV[35] = sv_o_rvel; UV[36] = sv_o_fdiv; UV[37] = sv_o_smooth; UV[38] = sv_o_facc; UV[39] = sv_o_retain; UV[40] = sv_o_random; UV[41] = sv_o_fastzero; UV[42] = sv_o_o2always; );
+function ui_write(id, v) ( id === 1 ? ( sv_vol = v );
+  id === 2 ? ( sv_type = v );
+  id === 3 ? ( sv_pan_ui = v );
+  id === 4 ? ( sv_attack = v );
+  id === 5 ? ( sv_release = v );
+  id === 6 ? ( sv_sustain = v );
+  id === 7 ? ( sv_exp = v );
+  id === 8 ? ( sv_duty = v );
+  id === 9 ? ( sv_pitch2_ui = v );
+  id === 10 ? ( sv_ftype = v );
+  id === 11 ? ( sv_ffreq = v );
+  id === 12 ? ( sv_fres = v );
+  id === 13 ? ( sv_fexp = v );
+  id === 14 ? ( sv_fatk = v );
+  id === 15 ? ( sv_frel = v );
+  id === 16 ? ( sv_fenv = v );
+  id === 17 ? ( sv_poly = v );
+  id === 18 ? ( sv_mode = v );
+  id === 19 ? ( sv_noise = v );
+  id === 20 ? ( sv_o2vol = v );
+  id === 21 ? ( sv_o2mode = v );
+  id === 22 ? ( sv_o2phase = v );
+  id === 23 ? ( sv_relnote = v );
+  id === 24 ? ( sv_finetune = v );
+  id === 25 ? ( sv_prec = v );
+  id === 26 ? ( sv_bendrange = v );
+  id === 27 ? ( sv_cwrev = v );
+  id === 28 ? ( sv_o_venvsc = v );
+  id === 29 ? ( sv_o_fenvsc = v );
+  id === 30 ? ( sv_o_vsc = v );
+  id === 31 ? ( sv_o_fsc = v );
+  id === 32 ? ( sv_o_fscr = v );
+  id === 33 ? ( sv_o_fpitch = v );
+  id === 34 ? ( sv_o_fvel = v );
+  id === 35 ? ( sv_o_rvel = v );
+  id === 36 ? ( sv_o_fdiv = v );
+  id === 37 ? ( sv_o_smooth = v );
+  id === 38 ? ( sv_o_facc = v );
+  id === 39 ? ( sv_o_retain = v );
+  id === 40 ? ( sv_o_random = v );
+  id === 41 ? ( sv_o_fastzero = v );
+  id === 42 ? ( sv_o_o2always = v ); );
+function ui_notify(id, e) ( id === 1 ? ( e ? slider_automate(sv_vol, 1) : slider_automate(sv_vol) );
+  id === 2 ? ( e ? slider_automate(sv_type, 1) : slider_automate(sv_type) );
+  id === 3 ? ( e ? slider_automate(sv_pan_ui, 1) : slider_automate(sv_pan_ui) );
+  id === 4 ? ( e ? slider_automate(sv_attack, 1) : slider_automate(sv_attack) );
+  id === 5 ? ( e ? slider_automate(sv_release, 1) : slider_automate(sv_release) );
+  id === 6 ? ( e ? slider_automate(sv_sustain, 1) : slider_automate(sv_sustain) );
+  id === 7 ? ( e ? slider_automate(sv_exp, 1) : slider_automate(sv_exp) );
+  id === 8 ? ( e ? slider_automate(sv_duty, 1) : slider_automate(sv_duty) );
+  id === 9 ? ( e ? slider_automate(sv_pitch2_ui, 1) : slider_automate(sv_pitch2_ui) );
+  id === 10 ? ( e ? slider_automate(sv_ftype, 1) : slider_automate(sv_ftype) );
+  id === 11 ? ( e ? slider_automate(sv_ffreq, 1) : slider_automate(sv_ffreq) );
+  id === 12 ? ( e ? slider_automate(sv_fres, 1) : slider_automate(sv_fres) );
+  id === 13 ? ( e ? slider_automate(sv_fexp, 1) : slider_automate(sv_fexp) );
+  id === 14 ? ( e ? slider_automate(sv_fatk, 1) : slider_automate(sv_fatk) );
+  id === 15 ? ( e ? slider_automate(sv_frel, 1) : slider_automate(sv_frel) );
+  id === 16 ? ( e ? slider_automate(sv_fenv, 1) : slider_automate(sv_fenv) );
+  id === 17 ? ( e ? slider_automate(sv_poly, 1) : slider_automate(sv_poly) );
+  id === 18 ? ( e ? slider_automate(sv_mode, 1) : slider_automate(sv_mode) );
+  id === 19 ? ( e ? slider_automate(sv_noise, 1) : slider_automate(sv_noise) );
+  id === 20 ? ( e ? slider_automate(sv_o2vol, 1) : slider_automate(sv_o2vol) );
+  id === 21 ? ( e ? slider_automate(sv_o2mode, 1) : slider_automate(sv_o2mode) );
+  id === 22 ? ( e ? slider_automate(sv_o2phase, 1) : slider_automate(sv_o2phase) );
+  id === 23 ? ( e ? slider_automate(sv_relnote, 1) : slider_automate(sv_relnote) );
+  id === 24 ? ( e ? slider_automate(sv_finetune, 1) : slider_automate(sv_finetune) );
+  id === 25 ? ( e ? slider_automate(sv_prec, 1) : slider_automate(sv_prec) );
+  id === 26 ? ( e ? slider_automate(sv_bendrange, 1) : slider_automate(sv_bendrange) );
+  id === 27 ? ( e ? slider_automate(sv_cwrev, 1) : slider_automate(sv_cwrev) );
+  id === 28 ? ( e ? slider_automate(sv_o_venvsc, 1) : slider_automate(sv_o_venvsc) );
+  id === 29 ? ( e ? slider_automate(sv_o_fenvsc, 1) : slider_automate(sv_o_fenvsc) );
+  id === 30 ? ( e ? slider_automate(sv_o_vsc, 1) : slider_automate(sv_o_vsc) );
+  id === 31 ? ( e ? slider_automate(sv_o_fsc, 1) : slider_automate(sv_o_fsc) );
+  id === 32 ? ( e ? slider_automate(sv_o_fscr, 1) : slider_automate(sv_o_fscr) );
+  id === 33 ? ( e ? slider_automate(sv_o_fpitch, 1) : slider_automate(sv_o_fpitch) );
+  id === 34 ? ( e ? slider_automate(sv_o_fvel, 1) : slider_automate(sv_o_fvel) );
+  id === 35 ? ( e ? slider_automate(sv_o_rvel, 1) : slider_automate(sv_o_rvel) );
+  id === 36 ? ( e ? slider_automate(sv_o_fdiv, 1) : slider_automate(sv_o_fdiv) );
+  id === 37 ? ( e ? slider_automate(sv_o_smooth, 1) : slider_automate(sv_o_smooth) );
+  id === 38 ? ( e ? slider_automate(sv_o_facc, 1) : slider_automate(sv_o_facc) );
+  id === 39 ? ( e ? slider_automate(sv_o_retain, 1) : slider_automate(sv_o_retain) );
+  id === 40 ? ( e ? slider_automate(sv_o_random, 1) : slider_automate(sv_o_random) );
+  id === 41 ? ( e ? slider_automate(sv_o_fastzero, 1) : slider_automate(sv_o_fastzero) );
+  id === 42 ? ( e ? slider_automate(sv_o_o2always, 1) : slider_automate(sv_o_o2always) ); );   // slider_automate(var) = touch / change, (var, 1) = end touch
+function ui_chg(id) ( id === 1 ? sliderchange(sv_vol);
+  id === 2 ? sliderchange(sv_type);
+  id === 3 ? sliderchange(sv_pan_ui);
+  id === 4 ? sliderchange(sv_attack);
+  id === 5 ? sliderchange(sv_release);
+  id === 6 ? sliderchange(sv_sustain);
+  id === 7 ? sliderchange(sv_exp);
+  id === 8 ? sliderchange(sv_duty);
+  id === 9 ? sliderchange(sv_pitch2_ui);
+  id === 10 ? sliderchange(sv_ftype);
+  id === 11 ? sliderchange(sv_ffreq);
+  id === 12 ? sliderchange(sv_fres);
+  id === 13 ? sliderchange(sv_fexp);
+  id === 14 ? sliderchange(sv_fatk);
+  id === 15 ? sliderchange(sv_frel);
+  id === 16 ? sliderchange(sv_fenv);
+  id === 17 ? sliderchange(sv_poly);
+  id === 18 ? sliderchange(sv_mode);
+  id === 19 ? sliderchange(sv_noise);
+  id === 20 ? sliderchange(sv_o2vol);
+  id === 21 ? sliderchange(sv_o2mode);
+  id === 22 ? sliderchange(sv_o2phase);
+  id === 23 ? sliderchange(sv_relnote);
+  id === 24 ? sliderchange(sv_finetune);
+  id === 25 ? sliderchange(sv_prec);
+  id === 26 ? sliderchange(sv_bendrange);
+  id === 27 ? sliderchange(sv_cwrev);
+  id === 28 ? sliderchange(sv_o_venvsc);
+  id === 29 ? sliderchange(sv_o_fenvsc);
+  id === 30 ? sliderchange(sv_o_vsc);
+  id === 31 ? sliderchange(sv_o_fsc);
+  id === 32 ? sliderchange(sv_o_fscr);
+  id === 33 ? sliderchange(sv_o_fpitch);
+  id === 34 ? sliderchange(sv_o_fvel);
+  id === 35 ? sliderchange(sv_o_rvel);
+  id === 36 ? sliderchange(sv_o_fdiv);
+  id === 37 ? sliderchange(sv_o_smooth);
+  id === 38 ? sliderchange(sv_o_facc);
+  id === 39 ? sliderchange(sv_o_retain);
+  id === 40 ? sliderchange(sv_o_random);
+  id === 41 ? sliderchange(sv_o_fastzero);
+  id === 42 ? sliderchange(sv_o_o2always); );
+function ui_lbl(set, v, s) ( set === 1 && v === 0 ? strcpy(s, "triangle");
+  set === 1 && v === 1 ? strcpy(s, "saw");
+  set === 1 && v === 2 ? strcpy(s, "square");
+  set === 1 && v === 3 ? strcpy(s, "noise");
+  set === 1 && v === 4 ? strcpy(s, "drawn");
+  set === 1 && v === 5 ? strcpy(s, "sin");
+  set === 1 && v === 6 ? strcpy(s, "hsin");
+  set === 1 && v === 7 ? strcpy(s, "asin");
+  set === 1 && v === 8 ? strcpy(s, "drawn spline");
+  set === 1 && v === 9 ? strcpy(s, "noise spline");
+  set === 1 && v === 10 ? strcpy(s, "white noise");
+  set === 1 && v === 11 ? strcpy(s, "pink noise");
+  set === 1 && v === 12 ? strcpy(s, "red noise");
+  set === 1 && v === 13 ? strcpy(s, "blue noise");
+  set === 1 && v === 14 ? strcpy(s, "violet noise");
+  set === 1 && v === 15 ? strcpy(s, "grey noise");
+  set === 1 && v === 16 ? strcpy(s, "harmonics");
+  set === 2 && v === 0 ? strcpy(s, "off");
+  set === 2 && v === 1 ? strcpy(s, "on");
+  set === 3 && v === 0 ? strcpy(s, "off");
+  set === 3 && v === 1 ? strcpy(s, "LP 12dB");
+  set === 3 && v === 2 ? strcpy(s, "HP 12dB");
+  set === 3 && v === 3 ? strcpy(s, "BP 12dB");
+  set === 3 && v === 4 ? strcpy(s, "BR 12dB");
+  set === 3 && v === 5 ? strcpy(s, "LP 24dB");
+  set === 3 && v === 6 ? strcpy(s, "HP 24dB");
+  set === 3 && v === 7 ? strcpy(s, "BP 24dB");
+  set === 3 && v === 8 ? strcpy(s, "BR 24dB");
+  set === 4 && v === 0 ? strcpy(s, "off");
+  set === 4 && v === 1 ? strcpy(s, "sustainOFF");
+  set === 4 && v === 2 ? strcpy(s, "sustainON");
+  set === 5 && v === 0 ? strcpy(s, "HQ");
+  set === 5 && v === 1 ? strcpy(s, "HQmono");
+  set === 5 && v === 2 ? strcpy(s, "LQ");
+  set === 5 && v === 3 ? strcpy(s, "LQmono");
+  set === 6 && v === 0 ? strcpy(s, "add");
+  set === 6 && v === 1 ? strcpy(s, "sub");
+  set === 6 && v === 2 ? strcpy(s, "mul");
+  set === 6 && v === 3 ? strcpy(s, "min");
+  set === 6 && v === 4 ? strcpy(s, "max");
+  set === 6 && v === 5 ? strcpy(s, "bitwise AND");
+  set === 6 && v === 6 ? strcpy(s, "bitwise XOR");
+  set === 6 && v === 7 ? strcpy(s, "min abs");
+  set === 6 && v === 8 ? strcpy(s, "max abs");
+  set === 7 && v === 0 ? strcpy(s, "strict");
+  set === 7 && v === 1 ? strcpy(s, "fast");
+  set === 7 && v === 2 ? strcpy(s, "official"); );
+function ui_cname(id, s) ( id === 1 ? strcpy(s, "Volume"); id === 2 ? strcpy(s, "Waveform"); id === 3 ? strcpy(s, "Panning"); id === 4 ? strcpy(s, "Attack"); id === 5 ? strcpy(s, "Release"); id === 6 ? strcpy(s, "Sustain"); id === 7 ? strcpy(s, "Exp. envelope"); id === 8 ? strcpy(s, "Duty cycle"); id === 9 ? strcpy(s, "Pitch"); id === 10 ? strcpy(s, "Filter type"); id === 11 ? strcpy(s, "Freq"); id === 12 ? strcpy(s, "Resonance"); id === 13 ? strcpy(s, "Exp. freq"); id === 14 ? strcpy(s, "F. attack"); id === 15 ? strcpy(s, "F. release"); id === 16 ? strcpy(s, "F. envelope"); id === 17 ? strcpy(s, "Polyphony"); id === 18 ? strcpy(s, "Mode"); id === 19 ? strcpy(s, "Noise"); id === 20 ? strcpy(s, "Volume"); id === 21 ? strcpy(s, "Mode"); id === 22 ? strcpy(s, "Phase"); id === 23 ? strcpy(s, "Relative note"); id === 24 ? strcpy(s, "Finetune"); id === 25 ? strcpy(s, "Precision"); id === 26 ? strcpy(s, "Bend range"); id === 28 ? strcpy(s, "Vol. env scaling / key"); id === 29 ? strcpy(s, "Filter env scaling / key"); id === 30 ? strcpy(s, "Volume scaling / key"); id === 31 ? strcpy(s, "Filter freq scaling / key"); id === 32 ? strcpy(s, "Filter scaling / key (rev.)"); id === 33 ? strcpy(s, "Filter freq = note freq"); id === 34 ? strcpy(s, "Velocity -> filter freq"); id === 35 ? strcpy(s, "Velocity -> resonance"); id === 36 ? strcpy(s, "Frequency / 2"); id === 37 ? strcpy(s, "Smooth freq. change"); id === 38 ? strcpy(s, "Increased freq. accuracy"); id === 39 ? strcpy(s, "Retain phase"); id === 40 ? strcpy(s, "Random phase"); id === 41 ? strcpy(s, "True zero attack/release"); id === 42 ? strcpy(s, "Always play Osc2"); );
+function ui_desc(id, s) (
+  id === 1 ? strcpy(s, "Volume (0-256; SunVox default 80)") :
+  id === 2 ? strcpy(s, "Waveform of both oscillators (17 types; drawn / drawn spline / harmonics use the editable 32-value table)") :
+  id === 3 ? strcpy(s, "Panning (-128 left .. +128 right)") :
+  id === 4 ? strcpy(s, "Volume attack (0-256: 0 = fastest; the time is shown in the envelope picture)") :
+  id === 5 ? strcpy(s, "Volume release (0-256: 0 = fastest)") :
+  id === 6 ? strcpy(s, "Sustain: on = hold until note-off; off = release right after the attack") :
+  id === 7 ? strcpy(s, "Exponential envelope: the envelope level is squared (sounds more natural)") :
+  id === 8 ? strcpy(s, "Duty cycle of the square wave (0-1024, 512 = 50 %)") :
+  id === 9 ? strcpy(s, "Osc2 pitch offset in 1/64 semitones (0 = same pitch: Osc2 is off unless 'Always play Osc2')") :
+  id === 10 ? strcpy(s, "Filter type: off, low pass / high pass / band pass / band reject (notch), 12 or 24 dB/oct") :
+  id === 11 ? strcpy(s, "Filter cutoff frequency (Hz; with Exp. freq the response is quadratic)") :
+  id === 12 ? strcpy(s, "Filter resonance (0-1530)") :
+  id === 13 ? strcpy(s, "Exponential frequency: cutoff = freq^2 / 14000 (finer control of low frequencies)") :
+  id === 14 ? strcpy(s, "Filter envelope attack (0-256)") :
+  id === 15 ? strcpy(s, "Filter envelope release (0-256)") :
+  id === 16 ? strcpy(s, "Filter envelope: off; sustainOFF = attack then release; sustainON = attack, hold until note-off, release") :
+  id === 17 ? strcpy(s, "Polyphony: number of voices (1-32)") :
+  id === 18 ? strcpy(s, "Mode: HQ = antialiased oscillators + 2x oversampled filter, LQ = cheaper; mono = 1 output channel") :
+  id === 19 ? strcpy(s, "Noise mixed into the oscillators (0-256)") :
+  id === 20 ? strcpy(s, "Osc2 volume (0-32768)") :
+  id === 21 ? strcpy(s, "Osc2 mode: how Osc2 combines with Osc1") :
+  id === 22 ? strcpy(s, "Osc2 start phase (0-32768 = one period)") :
+  id === 23 ? strcpy(s, "Relative note in semitones (module property; -12 = standard pitch for MIDI note numbers)") :
+  id === 24 ? strcpy(s, "Finetune (1/256 semitone; module property)") :
+  id === 25 ? strcpy(s, "Precision: strict / fast (double) / official (bit-exact to the official sunvox library, default)") :
+  id === 26 ? strcpy(s, "Pitch bend range in semitones (MIDI pitch bend, per channel; 0 = bend off)") :
+  id === 27 ? strcpy(s, "Wave table revision") :
+  id === 28 ? strcpy(s, "Option: volume envelope gets faster for high notes") :
+  id === 29 ? strcpy(s, "Option: filter envelope gets faster for high notes") :
+  id === 30 ? strcpy(s, "Option: volume scaling per key (higher notes louder)") :
+  id === 31 ? strcpy(s, "Option: filter frequency follows the key (higher notes brighter)") :
+  id === 32 ? strcpy(s, "Option: filter frequency follows the key in reverse (higher notes darker)") :
+  id === 33 ? strcpy(s, "Option: filter frequency = note frequency (replaces the key scaling options)") :
+  id === 34 ? strcpy(s, "Option: velocity scales the filter frequency") :
+  id === 35 ? strcpy(s, "Option: velocity scales the filter resonance") :
+  id === 36 ? strcpy(s, "Option: frequency / 2 (one octave down)") :
+  id === 37 ? strcpy(s, "Option: smooth frequency change (only for SunVox pitch slides: no effect with MIDI)") :
+  id === 38 ? strcpy(s, "Option: increased frequency accuracy (keeps the 2 lowest delta bits)") :
+  id === 39 ? strcpy(s, "Option: retain phase (a new note continues the oscillator phase)") :
+  id === 40 ? strcpy(s, "Option: random start phase") :
+  id === 41 ? strcpy(s, "Option: true zero attack / release (no 1.5 ms ramp, no anticlick)") :
+  id === 42 ? strcpy(s, "Option: always play Osc2 (also at pitch offset 0)") :
+  strcpy(s, "");
+);
+
+// ======================================================================================================
+// Custom UI (@gfx 900 600), same style and mechanics as the SpectraVoice / FMX / Generator panels. Sliders 1..42 are hidden in REAPER's
+// default panel (43 = the visible 'Wave file' slider); this panel edits them instead, by SLIDER NUMBER through the generated functions
+// ui_read / ui_write / ui_notify / ui_chg / ui_lbl / ui_cname / ui_desc and the generated metadata arrays (UMIN / UMAX / UDEF range +
+// default, UST wheel step, UL label set, UFM value format).
+// Editing protocol: every change writes the slider, calls slider_automate() (automation / touch recording) and asks @block to apply it
+// (ui_commit: the sound follows the drag live); at the end of the gesture (mouse release, or 0.4 s after the last wheel step) the touch
+// ends, the host gets sliderchange() and one undo point (sliderchange(-1)).
+// The pictures use their own plain double maths (EEL2 function locals are shared by all callers, so @gfx never calls the audio code).
+// Layout (logical units, scaled by ui_sc to the window): title bar (Drawn wave / Harmonics editor buttons), OSC 1 | OSC 2 | AMP
+// ENVELOPE, FILTER | GLOBAL, OPTIONS, status bar.
+// ======================================================================================================
+function ui_px(v) ( max(0, floor(v * ui_sc + 0.5)); );
+function ui_fill(x, y, w, h) local(x0, y0)
+(
+  x0 = ui_px(x); y0 = ui_px(y);
+  gfx_rect(x0, y0, max(1, ui_px(x + w) - x0), max(1, ui_px(y + h) - y0));
+);
+function ui_col(r, g, b) ( gfx_set(r / 255, g / 255, b / 255, 1); );
+function ui_text(s, x, y, w, h, fl) ( gfx_x = ui_px(x); gfx_y = ui_px(y); gfx_drawstr(s, fl, ui_px(x + w), ui_px(y + h)); );
+function ui_hl(x, y, w) ( ui_fill(x, y, w, max(1 / ui_sc, 1.4)); );
+function ui_vl(x, y, h) ( ui_fill(x, y, max(1 / ui_sc, 1.4), h); );
+function ui_head(s, x, y, w, lw)                // lw: label width (logical units)
+(
+  gfx_setfont(2); ui_col(0, 155, 255); ui_text(s, x, y, 120, 14, 4);
+  ui_col(48, 60, 76); ui_hl(x + lw, y + 7, w - lw); gfx_setfont(1);
+);
+function ui_tname(t, s) ( ui_lbl(UL[2], t, s); );
+
+// ---- wave file loading (file slider 43): the WHOLE file is one cycle, resampled (linear, wrapping) to 256 points and then averaged down
+// to the 32 values of the table (each = the mean of its 8 points). wav / ogg: first channel; txt: one number per line; raw: whatever
+// REAPER's file_mem decodes. Peaks above 1 are scaled down; values are scaled to the int8 range (1.0 -> 127). Runs in @slider.
+function cw_cl(v) ( v > 1 ? 1 : v < -1 ? -1 : v >= -1 ? v : 0 );                          // clamp to -1..1, NaN -> 0
+function cw_i8(v) ( v >= -128 ? (v > 127 ? 127 : floor(v + 0.5)) : v < -128 ? -128 : 0 ); // round + clamp to int8, NaN -> 0
+function cw_load_file() local(h, nch, sr, n, go, v, nfr, a, pos, i0, fr, i1, pk, sc, x, m, j)
+(
+  h = file_open(slider43);
+  h > 0 ? (
+    nch = 0; sr = 0; n = 0;
+    file_riff(h, nch, sr);
+    file_text(h) ? (
+      go = 1;
+      while (go && n < 32768) ( file_var(h, v); file_avail(h) ? ( LDB[n] = v; n += 1; ) : go = 0; );
+    ) : n = file_mem(h, LDB, min(file_avail(h), 32768));
+    file_close(h);
+    nch = max(1, nch);
+    nfr = floor(n / nch);
+    nfr >= 2 ? (
+      pk = 0; a = 0;
+      loop(256,
+        pos = a * nfr / 256; i0 = floor(pos); fr = pos - i0; i1 = i0 + 1 >= nfr ? 0 : i0 + 1;
+        x = LDB[i0 * nch] * (1 - fr) + LDB[i1 * nch] * fr;
+        x = (x > -1073741824 && x < 1073741824) ? x : 0;
+        CWT[a] = x; pk = max(pk, abs(x));
+        a += 1;
+      );
+      sc = pk > 1 ? 1 / pk : 1;
+      a = 0;
+      loop(32,
+        m = 0; j = 0; loop(8, m += CWT[a * 8 + j]; j += 1; );
+        DRAWN[a] = max(-127, min(127, cw_i8(cw_cl(m / 8 * sc) * 127)));
+        a += 1;
+      );
+    );
+  );
+);
+// file slider changed by the user -> load it. The first @slider after @init / @serialize only syncs: a saved project / preset already
+// carries the table itself (@serialize) and must not be overwritten by re-reading the file.
+function cw_filecheck()
+(
+  cw_fsel === -2 ? cw_fsel = slider43 : slider43 !== cw_fsel ? ( cw_fsel = slider43; cw_load_file(); );
+);
+
+// ---- edit lifecycle
+function ui_edit_begin() ( ui_drag = 1; ui_hold = 0; );
+function ui_edit_set(id, nv)
+(
+  nv = floor(nv + 0.5);
+  nv < UMIN[id] ? ( nv = UMIN[id] );
+  nv > UMAX[id] ? ( nv = UMAX[id] );
+  nv !== floor(UV[id] + 0.5) ? (
+    ui_write(id, nv); UV[id] = nv;
+    ui_notify(id, 0);                           // slider_automate(): records automation / touch
+    UT[id] === 0 ? ( UT[id] = 1; ui_touch_n += 1; );
+    ui_commit = 1;                              // @block applies it (live)
+  );
+);
+function ui_edit_end() local(i)
+(
+  ui_drag = 0; ui_hold = 0;
+  ui_touch_n > 0 ? (
+    i = 1;
+    loop(UNS,
+      UT[i] ? ( ui_notify(i, 1); ui_chg(i); UT[i] = 0; );   // end touch, then sliderchange()
+      i += 1;
+    );
+    ui_touch_n = 0;
+    ui_commit = 1;
+    sliderchange(-1);                           // new undo point
+  );
+);
+// SunVox's linked switches: retain phase / random phase exclude each other; "filter freq = note freq" clears both key scalings
+function ui_links(id, nv)
+(
+  nv ? (
+    id === 39 ? ui_edit_set(40, 0) : id === 40 ? ui_edit_set(39, 0) :
+    id === 33 ? ( ui_edit_set(31, 0); ui_edit_set(32, 0); );
+  );
+);
+function ui_set1(id, nv) ( ui_edit_begin(); ui_edit_set(id, nv); ui_links(id, floor(UV[id] + 0.5)); ui_edit_end(); );
+
+// ---- value text
+function ui_valstr(id, v, s)
+(
+  UFM[id] === 11 ? strcpy(s, v ? "on" : "off") :
+  UL[id] > 0 ? ui_lbl(UL[id], v - UMIN[id], s) :
+  UFM[id] === 1 ? ( v === 0 ? strcpy(s, "0") : sprintf(s, "%+d", v) ) :
+  UFM[id] === 7 ? ( v === 0 ? strcpy(s, "off") : sprintf(s, "%d st", v) ) :
+  UFM[id] === 9 ? sprintf(s, "%d Hz", v) :
+  UFM[id] === 10 ? ( v === 0 ? strcpy(s, "0") : sprintf(s, "%+d (%+.2f st)", v, v / 64) ) :
+  sprintf(s, "%d", v);
+);
+
+// ---- right-click menus (enum: pick a value; numeric: reset / min / max / x2 / half)
+function ui_menu(id, v) local(mn, mx, i, r)
+(
+  mn = UMIN[id]; mx = UMAX[id];
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  (UL[id] > 0 && UFM[id] !== 11) ? (
+    strcpy(#ui_m, "");
+    i = mn;
+    while (i <= mx) (
+      i === v ? strcat(#ui_m, "!");
+      ui_lbl(UL[id], i - mn, #ui_t);
+      strcat(#ui_m, #ui_t);
+      i < mx ? strcat(#ui_m, "|");
+      i += 1;
+    );
+    r = gfx_showmenu(#ui_m);
+    r > 0 ? ui_set1(id, mn + r - 1);
+  ) : UFM[id] === 11 ? (
+    r = gfx_showmenu(v ? "Off|!On|Reset to default" : "!Off|On|Reset to default");
+    r === 1 ? ui_set1(id, 0) : r === 2 ? ui_set1(id, 1) : r === 3 ? ui_set1(id, UDEF[id]);
+  ) : (
+    r = gfx_showmenu("Reset to default|Minimum|Maximum|Double (x2)|Half (/2)");
+    r === 1 ? ui_set1(id, UDEF[id]) :
+    r === 2 ? ui_set1(id, mn) :
+    r === 3 ? ui_set1(id, mx) :
+    r === 4 ? ui_set1(id, v * 2) :
+    r === 5 ? ui_set1(id, v / 2);
+  );
+  ui_ignore = 1;                                // swallow the mouse-up that closed the menu
+);
+
+// ---- one editable cell. bar = 1: tinted fill proportional to the value.
+//   drag (up / right = more; Shift or Ctrl = fine /10; both = /100), wheel (Shift/Ctrl = 1 unit),
+//   double-click = default, right-click = menu; enum cells: click = next (Shift: previous), wheel steps.
+function ui_hover(x, y, w, h) ( ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && !ui_ignore && !ui_modal && !ui_cwdrag; );
+function ui_cell(id, x, y, w, h, bar) local(hov, v, mn, mx, rng, isenum, fw, nv, act, d)
+(
+  v = floor(UV[id] + 0.5); mn = UMIN[id]; mx = UMAX[id]; rng = mx - mn; isenum = UL[id] > 0;
+  hov = ui_hover(x, y, w, h) && (ui_act === 0 || ui_act === id);
+  hov ? ( ui_hot = id );
+  hov && ui_lpress ? (
+    (ui_lastid === id && ui_now - ui_lastt < 0.35) ? (
+      ui_lastid = 0;
+      ui_set1(id, UDEF[id]);                    // double-click: default
+    ) : (
+      ui_lastid = id; ui_lastt = ui_now;
+      isenum ? (
+        nv = v + (ui_shift ? -1 : 1);
+        nv > mx ? ( nv = mn ) : nv < mn ? ( nv = mx );
+        ui_set1(id, nv);
+      ) : (
+        ui_act = id; ui_v0 = v; ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; ui_edit_begin();
+      );
+    );
+  );
+  hov && ui_rpress ? ui_menu(id, v);
+  ui_act === id && ui_l ? (
+    ui_fine !== ui_m0 ? ( ui_v0 = floor(UV[id] + 0.5); ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; );
+    fw = (ui_shift && ui_ctrl) ? 0.01 : ui_fine ? 0.1 : 1;
+    ui_edit_set(id, ui_v0 + ((ui_mx - ui_x0) - (ui_my - ui_y0)) * rng / 250 * fw);
+  );
+  hov && mouse_wheel !== 0 && ui_act === 0 ? (
+    ui_edit_begin();
+    d = mouse_wheel > 0 ? 1 : -1;
+    ui_edit_set(id, floor(UV[id] + 0.5) + d * ((isenum || ui_fine) ? 1 : UST[id]));
+    ui_links(id, floor(UV[id] + 0.5));
+    ui_hold = ui_now + 0.4;                     // end of wheel gesture
+    mouse_wheel = 0;
+  );
+  act = ui_act === id;
+  v = floor(UV[id] + 0.5);
+  act ? ui_col(78, 98, 124) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  (bar && rng > 0) ? (
+    gfx_set(0.20, 0.50, 0.85, 0.50);
+    (UFM[id] === 1 || UFM[id] === 10) ? (       // signed: bar from the centre
+      ui_fill(x + w * min(-mn, v - mn) / rng, y, w * abs(v) / rng, h);
+    ) : ui_fill(x, y, w * (v - mn) / rng, h);
+  );
+  ui_valstr(id, v, #ui_s);
+  ui_dim ? ui_col(125, 137, 150) : ui_col(228, 234, 240);
+  ui_text(#ui_s, x, y, w, h, 5);
+);
+// labelled cell: name above (12 high), value cell below (22 high)
+function ui_lcell(id, x, y, w, bar)
+(
+  gfx_setfont(2); ui_col(125, 137, 150); ui_cname(id, #ui_t); ui_text(#ui_t, x, y, w, 12, 4); gfx_setfont(1);
+  ui_cell(id, x, y + 13, w, 22, bar);
+);
+// option switch: one cell with a check mark and the option name; click toggles
+function ui_tog(id, x, y, w, h) local(hov, v)
+(
+  v = UV[id] >= 0.5;
+  hov = ui_hover(x, y, w, h) && ui_act === 0;
+  hov ? ui_hot = id;
+  hov && ui_lpress ? ui_set1(id, !v);
+  hov && ui_rpress ? ui_menu(id, v);
+  hov && mouse_wheel !== 0 ? ( ui_set1(id, mouse_wheel > 0); mouse_wheel = 0; );
+  v ? ui_col(0, 92, 160) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  ui_col(31, 39, 50); ui_fill(x + 4, y + (h - 10) / 2, 10, 10);
+  v ? ( ui_col(120, 210, 255); ui_fill(x + 6, y + (h - 6) / 2, 6, 6); );
+  gfx_setfont(2);
+  ui_dim ? ui_col(125, 137, 150) : ui_col(228, 234, 240);
+  ui_cname(id, #ui_t); ui_text(#ui_t, x + 18, y, w - 20, h, 4);
+  gfx_setfont(1);
+);
+function ui_btn(lab, x, y, w, h) local(hov)
+(
+  hov = ui_hover(x, y, w, h) && ui_act === 0;
+  hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  ui_col(228, 234, 240); ui_text(lab, x, y, w, h, 5);
+  hov && ui_lpress;
+);
+
+// ---- waveform maths for the pictures (plain double, SunVox's shapes): one period, x = 0..1
+function ui_spl(y0, y1, y2, y3, x) local(a, b, c2)
+( a = (3 * (y1 - y2) - y0 + y3) / 2; b = 2 * y2 + y0 - (5 * y1 + y3) / 2; c2 = (y2 - y0) / 2; ((a * x + b) * x + c2) * x + y1; );
+function ui_harmamp(k) local(v, a) ( v = DRAWN[k]; v === 127 ? v = 128; a = (v / 128) ^ 4; v < 0 ? -a : a; );
+function ui_w(t, x, k) local(d, p, f, s, i)
+(
+  x -= floor(x);
+  t === 0 ? ( x < 0.5 ? 1 - 4 * x : 4 * x - 3 ) :
+  t === 1 ? 1 - 2 * x :
+  t === 2 ? ( d = floor(UV[8] + 0.5); (x < d / 1024 ? 1 : -1) - (d - 512) / 512 ) :
+  t === 4 ? DRAWN[min(31, floor(x * 32))] / 128 :
+  t === 5 ? sin(2 * $pi * x) :
+  t === 6 ? (x < 0.5 ? sin(2 * $pi * x) : 0) - 0.328125 :
+  t === 7 ? sin($pi * x) - 0.6328125 :
+  t === 8 ? ( p = floor(x * 32); f = x * 32 - p;
+              ui_spl(DRAWN[(p + 31) & 31], DRAWN[p & 31], DRAWN[(p + 1) & 31], DRAWN[(p + 2) & 31], f) / 128 ) :
+  t === 16 ? ( s = 0; i = 0; loop(32, UIW[i] !== 0 ? s += UIW[i] * sin(2 * $pi * (i + 1) * x); i += 1; ); s ) :
+  NOISE[(k * 97 + 13) & 32767] / 128 * (t === 12 ? 0.4 : 1);   // noise types: a sample of SunVox's noise
+);
+// start phase of osc 2 as a fraction of the period: SET_PHASE = ((int)(phase << 16)) >> g_type_shift[type]
+function ui_o2frac(t, ph) local(x, P)
+(
+  x = ph * 65536; x >= 2147483648 ? x -= 4294967296;
+  x = floor(x / (2 ^ TSHIFT[t]));
+  P = (t === 0 || t === 1 || t === 7) ? 1048576 : 2097152;
+  x / P - floor(x / P);
+);
+// one point of a curve (y = ym - v * hh, pixel units); joined to the previous point by a 1-pixel-wide vertical run
+function ui_plot(px, ym, hh, v, first) local(y, y0, y1)
+(
+  y = floor(ym - max(-1.6, min(1.6, v)) * hh + 0.5);
+  first ? ui_py = y;
+  y0 = min(y, ui_py); y1 = max(y, ui_py);
+  gfx_rect(px, y0, max(1, ui_px(1.2)), max(1, y1 - y0 + max(1, ui_px(1.2))));
+  ui_py = y;
+);
+function ui_bg(x, y, w, h)
+(
+  ui_col(31, 39, 50); ui_fill(x, y, w, h);
+  ui_col(36, 46, 60); ui_hl(x, y + h * 0.25, w); ui_hl(x, y + h * 0.75, w);
+  ui_col(58, 72, 90); ui_hl(x, y + h / 2, w);
+);
+function ui_tabletype(t) ( t === 4 || t === 8 || t === 16 );
+
+// ---- OSC 1 picture: one period of the waveform (click: opens the table editor for drawn / harmonics types)
+function ui_osc1pic(x, y, w, h) local(t, px0, npx, k, v, ym, hh)
+(
+  t = max(0, min(16, floor(UV[2] + 0.5)));
+  (ui_hover(x, y, w, h) && ui_act === 0) ? ( ui_hint = 3; ui_lpress ? ( ui_cwopen = t === 16 ? 2 : 1; ui_cwjust = 1; ); );
+  ui_bg(x, y, w, h);
+  px0 = ui_px(x + 3); npx = ui_px(x + w - 3) - px0;
+  ym = ui_px(y + h / 2); hh = (ui_px(y + h - 8) - ui_px(y + 16)) / 2 / 1.1;
+  gfx_set(0.16, 0.75, 1, 0.9);
+  (t === 16 && floor(UV[18] + 0.5) <= 1) || t !== 16 ? 0;
+  k = 0;
+  loop(npx + 1,
+    v = ui_w(t, k / npx, k);
+    t === 16 ? v /= max(1, ui_hsum);
+    ui_plot(px0 + k, ym, hh, v, k === 0);
+    k += 1;
+  );
+  gfx_setfont(2); ui_col(150, 162, 175);
+  ui_tname(t, #ui_s);
+  ui_tabletype(t) ? strcat(#ui_s, "  (click to edit the table)") : (t === 3 || t >= 9 && t <= 15) ? strcat(#ui_s, "  (noise)");
+  t === 16 && ui_hsum > 1 ? ( sprintf(#ui_t, "  scaled 1/%.1f", ui_hsum); strcat(#ui_s, #ui_t); );
+  ui_text(#ui_s, x + 6, y + 2, w - 12, 12, 4);
+  gfx_setfont(1);
+);
+
+// ---- OSC 2 picture: two periods of osc 1 (dim), osc 2 with its pitch / phase / volume (dim) and the combination (bright)
+function ui_osc2pic(x, y, w, h) local(t, px0, npx, k, v1, v2, v, ym, hh, r, ph, vol, mode, on, xx, u1, u2, sc)
+(
+  t = max(0, min(16, floor(UV[2] + 0.5)));
+  r = 2 ^ (floor(UV[9] + 0.5) / 64 / 12);
+  ph = ui_o2frac(t, floor(UV[22] + 0.5));
+  vol = floor(UV[20] + 0.5) / 32768; mode = floor(UV[21] + 0.5);
+  on = floor(UV[9] + 0.5) !== 0 || UV[42] >= 0.5;
+  (ui_hover(x, y, w, h) && ui_act === 0) ? ui_hint = 4;
+  ui_bg(x, y, w, h);
+  px0 = ui_px(x + 3); npx = ui_px(x + w - 3) - px0;
+  ym = ui_px(y + h / 2); hh = (ui_px(y + h - 8) - ui_px(y + 16)) / 2 / 1.25;
+  sc = t === 16 ? 1 / max(1, ui_hsum) : 1;
+  gfx_set(0.45, 0.55, 0.65, 0.55);
+  k = 0; loop(npx + 1, ui_plot(px0 + k, ym, hh, ui_w(t, 2 * k / npx, k) * sc, k === 0); k += 1; );
+  on ? (
+    gfx_set(1, 0.65, 0.2, 0.55);
+    k = 0; loop(npx + 1, ui_plot(px0 + k, ym, hh, ui_w(t, 2 * k / npx * r + ph, k + 7) * vol * sc, k === 0); k += 1; );
+    gfx_set(0.16, 0.75, 1, 0.95);
+    k = 0;
+    loop(npx + 1,
+      xx = 2 * k / npx;
+      v1 = ui_w(t, xx, k) * sc; v2 = ui_w(t, xx * r + ph, k + 7) * vol * sc;
+      v = mode === 0 ? v1 + v2 : mode === 1 ? v1 - v2 : mode === 2 ? v1 * v2 : mode === 3 ? min(v1, v2) : mode === 4 ? max(v1, v2) :
+          mode === 7 ? (abs(v2) < abs(v1) ? v2 : v1) : mode === 8 ? (abs(v2) > abs(v1) ? v2 : v1) : (
+            u1 = max(-32768, min(32767, floor(v1 * 32768))); u1 < 0 ? u1 += 65536;
+            u2 = max(-32768, min(32767, floor(v2 * 32768))); u2 < 0 ? u2 += 65536;
+            u1 = mode === 5 ? (u1 & u2) : (u1 ~ u2); u1 >= 32768 ? u1 -= 65536; u1 / 32768 );
+      ui_plot(px0 + k, ym, hh, v, k === 0);
+      k += 1;
+    );
+  );
+  gfx_setfont(2); ui_col(150, 162, 175);
+  on ? ( ui_lbl(UL[21], mode, #ui_t); sprintf(#ui_s, "osc1 %s osc2  (2 periods)", #ui_t); ) :
+       strcpy(#ui_s, "Osc2 off: pitch offset 0 (see option 'Always play Osc2')");
+  ui_text(#ui_s, x + 6, y + 2, w - 12, 12, 4);
+  gfx_setfont(1);
+);
+
+// ---- envelope shape (attack, sustain plateau, release) with key times; lvlsq = level squared (exponential)
+function ui_envtime(c) local(a) ( a = 256 - c; a > 192 ? a = 192 + (a - 192) * 8; 33554432 / (a * a + 32) / 44100; );
+function ui_tstr(t, s) ( t < 1 ? sprintf(s, "%d ms", floor(t * 1000 + 0.5)) : sprintf(s, "%.2f s", t); );
+function ui_envshape(x, y, w, h, ta, tr, sus, lvlsq, dim, title) local(wa, wr, ws, tot, px0, npx, k, t, lv, ym, hh, yb)
+(
+  ui_col(31, 39, 50); ui_fill(x, y, w, h);
+  ui_col(36, 46, 60); ui_hl(x, y + 16 + (h - 22) * 0.5, w);
+  wa = sqrt(ta) + 0.02; wr = sqrt(tr) + 0.02; ws = sus ? (wa + wr) * 0.4 + 0.05 : 0;
+  tot = wa + ws + wr;
+  px0 = ui_px(x + 4); npx = ui_px(x + w - 4) - px0;
+  yb = ui_px(y + h - 5); hh = ui_px(y + h - 5) - ui_px(y + 17);
+  dim ? gfx_set(0.4, 0.45, 0.5, 0.5) : gfx_set(0.16, 0.75, 1, 0.85);
+  k = 0;
+  loop(npx,
+    t = (k + 0.5) / npx * tot;
+    lv = t < wa ? t / wa : t < wa + ws ? 1 : max(0, 1 - (t - wa - ws) / wr);
+    lvlsq ? lv *= lv;
+    lv > 0.004 ? gfx_rect(px0 + k, yb - floor(lv * hh + 0.5), 1, max(1, floor(lv * hh + 0.5)));
+    k += 1;
+  );
+  gfx_setfont(2); ui_col(150, 162, 175);
+  ui_tstr(ta, #ui_t); ui_tstr(tr, #ui_u);
+  sprintf(#ui_s, "%s  attack %s%s  release %s", title, #ui_t, sus ? "  sustain" : "", #ui_u);
+  ui_text(#ui_s, x + 6, y + 2, w - 12, 12, 4);
+  gfx_setfont(1);
+);
+
+// ---- filter response: the state-variable filter of SunVox (low = d2 + f*d1, high = in - low - q*d1, band = f*high + d1; f, q / 1024)
+// evaluated on the unit circle; HQ = the same filter run twice per sample (2x rate) and averaged. 24 dB = 2 stages (the 1st without
+// resonance). Shows the cutoff of the controls, or the live (enveloped) cutoff of the newest voice while a filter envelope runs.
+function ui_svf(th, F, Q, ty) local(ar, ai, ur, ui, dr, di, m, br, bi, xr, xi, tr, ti, lr, li, hr, hi)
+(
+  ur = cos(th); ui = -sin(th);                  // u = z^-1
+  ar = 1 - ur; ai = -ui;                        // a = 1 - u
+  m = ar * ar + ai * ai; m < 0.000000000000000000000000000001 ? m = 0.000000000000000000000000000001;
+  xr = (ur * ar + ui * ai) / m; xi = (ui * ar - ur * ai) / m;   // u / a
+  dr = ar / F + F * xr + Q * ur; di = ai / F + F * xi + Q * ui; // D = a/F + F u/a + Q u
+  m = dr * dr + di * di; m < 0.000000000000000000000000000001 ? m = 0.000000000000000000000000000001;
+  br = dr / m; bi = -di / m;                    // B = 1/D (band)
+  hr = (br * ar - bi * ai) / F; hi = (br * ai + bi * ar) / F;   // high = B a / F
+  lr = F * (br * xr - bi * xi); li = F * (br * xi + bi * xr);   // low = F u B / a
+  ty === 0 ? sqrt(lr * lr + li * li) : ty === 1 ? sqrt(hr * hr + hi * hi) : ty === 2 ? sqrt(br * br + bi * bi) :
+  sqrt((hr + lr) * (hr + lr) + (hi + li) * (hi + li));
+);
+function ui_fcoef(fcur, mode, fp) local(c, f)
+(
+  mode >= 2 ? ( fp ? fcur *= 2; c = floor(floor(fcur * 32768 / 2) / 44100); ) : c = floor(fcur * 32768 / 88200);
+  f = 6433 * c / 32768; f >= 1024 ? f = 1023;
+  f;
+);
+function ui_filtpic(x, y, w, h) local(ft, ty, roll, mode, fcur, f, Fc, Q, Q1, px0, npx, k, fr, th, g, db, yb, y0, ym, live, lq, xx, ffr, res, i, gx)
+(
+  ft = floor(UV[10] + 0.5); mode = floor(UV[18] + 0.5); lq = mode >= 2;
+  (ui_hover(x, y, w, h) && ui_act === 0) ? ui_hint = 5;
+  ui_col(31, 39, 50); ui_fill(x, y, w, h);
+  // grid: 100 Hz, 1 kHz, 10 kHz; 0 dB, -12, -24, +12
+  ui_col(42, 53, 68);
+  i = 0; loop(3, gx = x + 4 + (w - 8) * log(10 ^ (i + 2) / 20) / log(22050 / 20); ui_vl(gx, y + 14, h - 14); i += 1; );
+  i = -2; loop(4, ui_hl(x, y + 14 + (h - 18) * (24 - i * 12) / 60, w); i += 1; );
+  ui_col(70, 86, 106); ui_hl(x, y + 14 + (h - 18) * 24 / 60, w);
+  gfx_setfont(2); ui_col(110, 122, 135);
+  ui_text("100", x + 4 + (w - 8) * log(5) / log(22050 / 20) + 2, y + h - 13, 30, 12, 4);
+  ui_text("1k", x + 4 + (w - 8) * log(50) / log(22050 / 20) + 2, y + h - 13, 30, 12, 4);
+  ui_text("10k", x + 4 + (w - 8) * log(500) / log(22050 / 20) + 2, y + h - 13, 30, 12, 4);
+  ui_text("+12", x + 3, y + 14 + (h - 18) * 12 / 60 - 6, 30, 12, 4); ui_text("0 dB", x + 3, y + 14 + (h - 18) * 24 / 60 - 6, 30, 12, 4);
+  ui_text("-24", x + 3, y + 14 + (h - 18) * 48 / 60 - 6, 30, 12, 4);
+  ft > 0 ? (
+    ty = (ft - 1) % 4; roll = ft >= 5 ? 2 : 1;
+    live = floor(UV[16] + 0.5) !== 0 && ui_nvoices > 0 && UV[33] < 0.5;
+    UV[33] >= 0.5 ? (
+      fcur = -1;                                 // filter freq = note freq: depends on the note
+    ) : live ? fcur = ui_fcur : (
+      fcur = floor(UV[11] + 0.5);
+      UV[13] >= 0.5 ? fcur = floor(fcur * fcur / 14000);
+    );
+    fcur < 0 ? fcur = 1000;
+    f = ui_fcoef(fcur, mode, UV[33] >= 0.5);
+    res = floor(UV[12] + 0.5);
+    Fc = max(f, 0.05) / 1024; Q = (1536 - res) / 1024; Q1 = 1536 / 1024;
+    px0 = ui_px(x + 4); npx = ui_px(x + w - 4) - px0;
+    y0 = ui_px(y + 14); ym = ui_px(y + h - 4);
+    gfx_set(0.16, 0.75, 1, 0.9);
+    k = 0;
+    loop(npx + 1,
+      fr = 20 * (22050 / 20) ^ (k / npx);
+      th = 2 * $pi * fr / 44100;
+      lq ? (
+        g = ui_svf(th, Fc, Q, ty); roll === 2 ? g *= ui_svf(th, Fc, Q1, ty);
+        ty === 0 ? g *= roll === 2 ? 0.25 : 0.5;
+      ) : (
+        g = ui_svf(th / 2, Fc, Q, ty); roll === 2 ? g *= ui_svf(th / 2, Fc, Q1, ty);
+        g *= abs(cos(th / 4));
+      );
+      db = 20 * log10(max(g, 0.000001));
+      ui_plot(px0 + k, y0 + (ym - y0) * 24 / 60, (ym - y0) / 60 * 15, db / 15, k === 0);
+      k += 1;
+    );
+    gfx_setfont(2); ui_col(150, 162, 175);
+    ui_lbl(UL[10], ft, #ui_t);
+    UV[33] >= 0.5 ? sprintf(#ui_s, "%s   cutoff = note frequency   res %d", #ui_t, res) :
+    sprintf(#ui_s, "%s   cutoff %d Hz%s   res %d", #ui_t, fcur, live ? " (live)" : "", res);
+    ui_text(#ui_s, x + 6, y + 1, w - 12, 12, 4);
+  ) : (
+    gfx_setfont(2); ui_col(150, 162, 175); ui_text("filter off", x + 6, y + 1, w - 12, 12, 4);
+  );
+  gfx_setfont(1);
+);
+
+// ======================================================================================================
+// Table editor (modal panel; opened by the title-bar buttons or a click on the OSC 1 picture). ONE table of 32 values -128..127
+// (drawing gives -127..127 like SunVox's own editor) with two views: ui_cwopen = 1 "Drawn wave" (steps, as played by the drawn types)
+// or 2 "Harmonics" (bars = harmonics 1..32, amplitude (v/128)^4 with the sign of v; a dead zone around 0 snaps to 0 as in SunVox).
+// Drawing / buttons write DRAWN (the audio thread only reads it), bump the hidden revision slider (slider_automate: marks the
+// project dirty) and end the gesture with one undo point. The data itself is saved by @serialize.
+// ======================================================================================================
+function ui_cw_touch() ( ui_edit_begin(); ui_edit_set(27, UV[27] >= UMAX[27] ? 0 : UV[27] + 1); );
+function ui_cw_clamp() local(a) ( a = 0; loop(32, DRAWN[a] = max(-127, min(127, floor(DRAWN[a] + 0.5))); a += 1; ); );
+function ui_amp2v(a) local(v) ( v = floor(abs(a) ^ 0.25 * 128 + 0.5); v >= 128 ? v = 127; a < 0 ? -v : v; );
+// 32-step copy of a built-in shape (sampled at the middle of each step)
+function ui_cw_shape(k) local(a, ph, v)
+(
+  a = 0;
+  loop(32,
+    ph = (a + 0.5) / 32;
+    v = k === 0 ? ( ph < 0.5 ? 1 - 4 * ph : 4 * ph - 3 ) :       // triangle (SunVox phase: starts at +1)
+        k === 1 ? 1 - 2 * ph :                                    // saw
+        k === 2 ? ( ph < 0.5 ? 1 : -1 ) :                         // square
+        k === 3 ? sin(2 * $pi * ph) :                             // sin
+        k === 4 ? ( ph < 0.5 ? sin(2 * $pi * ph) : 0 ) :          // hsin
+        sin($pi * ph);                                            // asin
+    DRAWN[a] = floor(v * 127 + 0.5);
+    a += 1;
+  );
+);
+// harmonic series (amplitudes) -> table values
+function ui_cw_harm(k) local(a, n, amp)
+(
+  a = 0;
+  loop(32,
+    n = a + 1;
+    amp = k === 0 ? 1 / n :                                      // saw: all harmonics 1/n
+          k === 1 ? ( n & 1 ? 1 / n : 0 ) :                      // square: odd 1/n
+          k === 2 ? ( n & 1 ? ((n & 3) === 1 ? 1 : -1) / (n * n) : 0 ) :   // triangle: odd 1/n^2, alternating sign
+          k === 3 ? ( n === 1 ? 1 : 0 ) :                        // sine (fundamental only)
+          k === 4 ? ( n <= 8 ? 1 / n : 0 ) :                     // soft saw: first 8
+          ( n & 1 ? 0 : 1 / n );                                 // even harmonics only (octave-ish)
+    DRAWN[a] = ui_amp2v(amp);
+    a += 1;
+  );
+);
+function ui_cw_op(k) local(a, pk, m)
+(
+  ui_cw_touch();
+  k === 1 ? memcpy(DRAWN, DRAWN_DEF, 32) :                         // Reset: SunVox's default table
+  k === 2 ? memset(DRAWN, 0, 32) :                                 // Clear
+  k === 3 ? (                                                      // Smooth: one circular [1 2 1]/4 pass
+    a = 0; loop(32, CWT[a] = (DRAWN[(a + 31) & 31] + 2 * DRAWN[a] + DRAWN[(a + 1) & 31]) / 4; a += 1; );
+    a = 0; loop(32, DRAWN[a] = floor(CWT[a] + 0.5); a += 1; );
+  ) :
+  k === 4 ? (                                                      // Normalize to peak 127
+    pk = 0; a = 0; loop(32, pk = max(pk, abs(DRAWN[a])); a += 1; );
+    pk > 0 ? ( a = 0; loop(32, DRAWN[a] = floor(DRAWN[a] * 127 / pk + 0.5); a += 1; ); );
+  ) :
+  k === 5 ? (                                                      // Remove DC offset
+    m = 0; a = 0; loop(32, m += DRAWN[a]; a += 1; ); m /= 32;
+    a = 0; loop(32, DRAWN[a] = floor(DRAWN[a] - m + 0.5); a += 1; );
+  ) :
+  k === 6 ? ( a = 0; loop(32, DRAWN[a] = -DRAWN[a]; a += 1; ); ) : // Invert
+  k === 7 ? ( a = 0; loop(32, CWT[a] = DRAWN[31 - a]; a += 1; ); memcpy(DRAWN, CWT, 32); ) :   // Reverse
+  (k >= 8 && k <= 13) ? ui_cw_shape(k - 8) :                       // copy of a built-in shape
+  (k >= 20 && k <= 25) ? ui_cw_harm(k - 20);                       // harmonic series
+  ui_cw_clamp();
+  ui_edit_end();
+);
+function ui_cw_menu() local(r)
+(
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  ui_cwopen === 2 ? (
+    r = gfx_showmenu("Reset (SunVox default table)|Clear|Invert|Reverse||Harmonics: saw (1/n)|Harmonics: square (odd 1/n)|Harmonics: triangle (odd 1/n^2)|Harmonics: sine only|Harmonics: first 8 (1/n)|Harmonics: even only");
+    r === 1 ? ui_cw_op(1) : r === 2 ? ui_cw_op(2) : r === 3 ? ui_cw_op(6) : r === 4 ? ui_cw_op(7) : r >= 5 ? ui_cw_op(20 + r - 5);
+  ) : (
+    r = gfx_showmenu("Reset (SunVox default table)|Clear|Smooth|Normalize|Remove DC offset|Invert|Reverse|Copy: triangle|Copy: saw|Copy: square|Copy: sin|Copy: hsin|Copy: asin");
+    r > 0 ? ui_cw_op(r);
+  );
+  ui_ignore = 1;
+);
+// draw / interpolate at logical point (cx, cy) of the drawing area (SunVox's value formula: ((height / 2 - y) * 256) / height, truncated,
+// +-127; harmonics view: |height / 2 - y| <= the dead zone gives 0)
+function ui_cw_at(cx, cy) local(i, v, i0, k, f)
+(
+  i = max(0, min(31, floor((cx - ui_cax) * 32 / ui_caw)));
+  f = (0.5 - (cy - ui_cay) / ui_cah) * 256;
+  v = max(-127, min(127, f >= 0 ? floor(f) : -floor(-f)));
+  (ui_cwopen === 2 && abs(cy - (ui_cay + ui_cah / 2)) <= 4) ? v = 0;
+  (ui_cwprev >= 0 && ui_cwprev !== i) ? (
+    i0 = ui_cwprev; k = i0 < i ? 1 : -1;
+    while (i0 !== i) (
+      i0 += k;
+      DRAWN[i0] = floor(ui_cwprevv + (v - ui_cwprevv) * (i0 - ui_cwprev) / (i - ui_cwprev) + 0.5);
+    );
+  ) : DRAWN[i] = v;
+  ui_cwprev = i; ui_cwprevv = v;
+);
+// title-bar buttons with a thumbnail of the table (steps / bars)
+function ui_cwbtn(x, y, w, h, mode, lab) local(hov, px0, npx, k, ym, hh, v, x0, x1)
+(
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && !ui_ignore && ui_act === 0 && !ui_cwdrag;
+  hov ? ui_hint = mode === 2 ? 2 : 1;
+  hov && ui_lpress ? ( ui_cwopen = ui_cwopen === mode ? 0 : mode; ui_cwopen ? ui_cwjust = 1; );
+  ui_cwopen === mode ? ui_col(0, 112, 190) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  gfx_setfont(2); ui_col(228, 234, 240); ui_text(lab, x + 6, y, w - 50, h, 4);
+  ui_col(31, 39, 50); ui_fill(x + w - 44, y + 2, 40, h - 4);
+  px0 = ui_px(x + w - 43); npx = ui_px(x + w - 5) - px0; ym = ui_px(y + h / 2); hh = (ui_px(y + h - 3) - ui_px(y + 3)) / 2;
+  gfx_set(0.31, 0.78, 1, 1);
+  mode === 1 ? (
+    k = 0; loop(npx, v = max(-1, min(1, DRAWN[floor(k * 32 / npx)] / 128)); gfx_rect(px0 + k, ym - floor(v * hh + 0.5), 1, max(1, ui_px(1))); k += 1; );
+  ) : (
+    k = 0;
+    loop(32,
+      v = ui_harmamp(k); x0 = px0 + floor(k * npx / 32); x1 = px0 + floor((k + 1) * npx / 32);
+      v >= 0 ? gfx_rect(x0, ym - floor(v * hh + 0.5), max(1, x1 - x0), max(1, floor(v * hh + 0.5))) : gfx_rect(x0, ym, max(1, x1 - x0), max(1, floor(-v * hh + 0.5)));
+      k += 1;
+    );
+  );
+  gfx_setfont(1);
+);
+function ui_cwpanel() local(px, py, pw, ph, x, y, i, v, x0, x1, ym, inarea, gp, t, a)
+(
+  gfx_set(0.03, 0.05, 0.08, 0.68); ui_fill(0, 25, ui_lw, ui_lh - 25);
+  pw = 700; ph = min(430, ui_lh - 34 - 22 - 6); px = (ui_lw - pw) / 2; py = 34;
+  ui_col(26, 33, 43); ui_fill(px, py, pw, ph);
+  ui_col(0, 155, 255); ui_fill(px, py, pw, 2);
+  t = floor(UV[2] + 0.5);
+  gfx_setfont(3); ui_col(236, 240, 244); ui_text(ui_cwopen === 2 ? "Harmonics" : "Drawn wave", px + 12, py + 5, 180, 22, 4);
+  gfx_setfont(2); ui_col(125, 137, 150);
+  strcpy(#ui_t, ui_cwopen === 2 ? "Bars = harmonics 1..32, amplitude (v/128)^4. " : "32 steps, -128..127. ");
+  strcat(#ui_t, "Same table for both views. ");
+  ui_tabletype(t) ? strcat(#ui_t, "Waveform uses it: you hear it.") : strcat(#ui_t, "Pick drawn / drawn spline / harmonics to hear it.");
+  ui_text(#ui_t, px + 130, py + 5, pw - 170, 22, 4);
+  gfx_setfont(1);
+  ui_btn("X", px + pw - 30, py + 5, 22, 20) ? ui_cwopen = 0;
+  // buttons
+  x = px + 12; y = py + 32;
+  ui_cwopen === 1 ? ui_btn("Harmonics view", x, y, 106, 22) ? ( ui_cwopen = 2; ui_ignore = 1; );
+  ui_cwopen === 2 ? ui_btn("Wave view", x, y, 106, 22) ? ( ui_cwopen = 1; ui_ignore = 1; );
+  x += 112;
+  ui_btn("Reset", x, y, 50, 22) ? ui_cw_op(1); x += 56;
+  ui_btn("Clear", x, y, 46, 22) ? ui_cw_op(2); x += 52;
+  ui_btn("Smooth", x, y, 56, 22) ? ui_cw_op(3); x += 62;
+  ui_btn("Normalize", x, y, 70, 22) ? ui_cw_op(4); x += 76;
+  ui_btn("Invert", x, y, 50, 22) ? ui_cw_op(6); x += 56;
+  ui_btn("Reverse", x, y, 58, 22) ? ui_cw_op(7); x += 64;
+  gfx_setfont(2); ui_col(150, 162, 175); ui_text("Waveform:", x + 4, y, 60, 22, 4); gfx_setfont(1);
+  ui_cell(2, x + 64, y, px + pw - 12 - (x + 64), 22, 0);
+  // drawing area
+  ui_cax = px + 12; ui_cay = py + 62; ui_caw = pw - 24; ui_cah = ph - 62 - 50;
+  ui_col(18, 24, 32); ui_fill(ui_cax, ui_cay, ui_caw, ui_cah);
+  ui_col(36, 46, 60);
+  ui_fill(ui_cax, ui_cay + ui_cah * 0.25, ui_caw, 1); ui_fill(ui_cax, ui_cay + ui_cah * 0.75, ui_caw, 1);
+  ui_fill(ui_cax + ui_caw * 0.25, ui_cay, 1, ui_cah); ui_fill(ui_cax + ui_caw * 0.5, ui_cay, 1, ui_cah); ui_fill(ui_cax + ui_caw * 0.75, ui_cay, 1, ui_cah);
+  ui_col(70, 86, 106); ui_fill(ui_cax, ui_cay + ui_cah * 0.5, ui_caw, 1);
+  ym = ui_cay + ui_cah * 0.5;
+  gp = (ui_caw / 32 * ui_sc >= 4) ? 1 / ui_sc : 0;                // SunVox leaves a 1 px gap between the steps when they are wide enough
+  gfx_setfont(2);
+  i = 0;
+  loop(32,
+    v = max(-1, min(1, DRAWN[i] / 128));
+    x0 = ui_cax + ui_caw * i / 32; x1 = ui_cax + ui_caw * (i + 1) / 32 - gp;
+    ui_cwopen === 2 ? (
+      gfx_set(0.0, 0.42, 0.85, 0.75);
+      DRAWN[i] === 0 ? ( gfx_set(0.3, 0.35, 0.42, 0.8); ui_fill(x0, ym - 0.7, x1 - x0, 1.4); ) :
+      v >= 0 ? ui_fill(x0, ym - v * ui_cah / 2, x1 - x0, v * ui_cah / 2) : ui_fill(x0, ym, x1 - x0, -v * ui_cah / 2);
+      a = abs(ui_harmamp(i));                                       // the real amplitude as a bright inner bar
+      gfx_set(0.45, 0.82, 1, 1);
+      a > 0 ? ( DRAWN[i] > 0 ? ui_fill(x0 + (x1 - x0) * 0.3, ym - a * ui_cah / 2, (x1 - x0) * 0.4, a * ui_cah / 2) :
+                                ui_fill(x0 + (x1 - x0) * 0.3, ym, (x1 - x0) * 0.4, a * ui_cah / 2); );
+      ui_col(160, 172, 185); sprintf(#ui_s, "%d", i + 1); (i & 1) ? ui_col(110, 122, 135);
+      ui_text(#ui_s, x0, ym + 2, x1 - x0, 12, 1);
+    ) : (
+      gfx_set(0.0, 0.42, 0.85, 0.55);
+      v >= 0 ? ui_fill(x0, ym - v * ui_cah / 2, x1 - x0, v * ui_cah / 2) : ui_fill(x0, ym, x1 - x0, -v * ui_cah / 2);
+      gfx_set(0.45, 0.82, 1, 1);
+      ui_fill(x0, ym - v * ui_cah / 2 - 0.7, x1 - x0, 1.4);
+    );
+    i += 1;
+  );
+  ui_col(125, 137, 150);
+  ui_cwopen === 1 ? ( ui_text("+127", ui_cax + 3, ui_cay + 1, 30, 12, 4); ui_text("-127", ui_cax + 3, ui_cay + ui_cah - 13, 30, 12, 4); );
+  // editing
+  inarea = ui_hover(ui_cax, ui_cay, ui_caw, ui_cah) && ui_act === 0;
+  inarea ? ( ui_hint = ui_cwopen === 2 ? 7 : 6; ui_cwpt = max(0, min(31, floor((ui_mx - ui_cax) * 32 / ui_caw))); );
+  inarea && ui_lpress ? (
+    (ui_lastid === -2 && ui_now - ui_lastt < 0.35) ? ( ui_lastid = 0; ui_cw_op(1); ) : (
+      ui_lastid = -2; ui_lastt = ui_now;
+      ui_cwdrag = 1; ui_cwprev = -1; ui_cw_touch();
+      ui_cw_at(ui_mx, ui_my);
+    );
+  );
+  ui_cwdrag && ui_l ? ui_cw_at(ui_mx, ui_my);
+  inarea && ui_rpress ? ui_cw_menu();
+  // help
+  ui_col(150, 162, 175);
+  ui_cwopen === 2 ? (
+    ui_text("Drag to draw the harmonic levels (a band around the middle line snaps to 0). Bright inner bar = the real amplitude (v/128)^4.", px + 12, ui_cay + ui_cah + 6, pw - 24, 13, 4);
+    ui_text("Below the line = negative (inverted) harmonic. Right-click: harmonic series (saw, square, triangle, ...). Double-click: reset.", px + 12, ui_cay + ui_cah + 19, pw - 24, 13, 4);
+  ) : (
+    ui_text("Drag with the left mouse button to draw. Double-click: reset to SunVox's default table. Right-click: menu (more shapes).", px + 12, ui_cay + ui_cah + 6, pw - 24, 13, 4);
+    ui_text("Files: pick a .wav / .txt / .raw in the 'Wave file' slider (REAPER Data/FMXWaves, same folder as FMX); whole file = one cycle.", px + 12, ui_cay + ui_cah + 19, pw - 24, 13, 4);
+  );
+  ui_text("Saved with the project, presets and undo. Esc, X or a click outside closes.", px + 12, ui_cay + ui_cah + 32, pw - 24, 13, 4);
+  gfx_setfont(1);
+  // click outside the panel closes it (not on the click that opened it)
+  ui_cwjust ? ui_cwjust = 0 : ( ui_lpress && !(ui_mx >= px && ui_mx < px + pw && ui_my >= py && ui_my < py + ph) && !ui_cwdrag ) ? ui_cwopen = 0;
+);
+
+// ---- the panel
+function ui_frame() local(c, x, y, fy, w, k, t, bmax, cw3, cw2, cw4, mode, ta, tr, fe, i, s)
+(
+  ui_key = gfx_getchar();                       // flush keys; makes mouse_cap carry Shift / Ctrl without a click
+  ui_now = time_precise();
+  ui_key === 27 && ui_cwopen ? ui_cwopen = 0;
+  ui_modal = ui_cwopen !== 0;                   // while the editor is open the main window is inert
+  ui_hint = 0;
+  ui_sc = max(0.4, min(gfx_w / 900, gfx_h / 600));
+  ui_lw = gfx_w / ui_sc; ui_lh = gfx_h / ui_sc;
+  ui_mx = mouse_x / ui_sc; ui_my = mouse_y / ui_sc;
+  ui_l = (mouse_cap & 1) !== 0; ui_r = (mouse_cap & 2) !== 0;
+  ui_shift = (mouse_cap & 8) !== 0; ui_ctrl = (mouse_cap & 4) !== 0;
+  ui_fine = (ui_shift || ui_ctrl) ? 1 : 0;
+  (!ui_l && !ui_r) ? ( ui_ignore = 0 );
+  ui_lpress = ui_l && !ui_pl && !ui_ignore;
+  ui_rpress = ui_r && !ui_pr && !ui_ignore;
+  ui_hot = 0; ui_dim = 0;
+  ui_read();
+  // harmonic amplitudes (for the pictures) and their sum (the picture is scaled down when the sum exceeds 1)
+  ui_hsum = 0; i = 0; loop(32, UIW[i] = ui_harmamp(i); ui_hsum += abs(UIW[i]); i += 1; );
+
+  gfx_clear = 22 + 28 * 256 + 36 * 65536;
+  c = ui_px(12);
+  c !== ui_fs_last ? (
+    gfx_setfont(1, "Arial", c);
+    gfx_setfont(2, "Arial", ui_px(10.5));
+    gfx_setfont(3, "Arial", ui_px(14), 'b');
+    ui_fs_last = c;
+  );
+  mode = floor(UV[18] + 0.5); t = floor(UV[2] + 0.5);
+
+  // title bar
+  ui_col(30, 38, 50); ui_fill(0, 0, ui_lw, 24);
+  ui_col(0, 155, 255); ui_fill(0, 24, ui_lw, 1);
+  gfx_setfont(3); ui_col(236, 240, 244); ui_text("SunVox Analog Generator (port)", 10, 0, 300, 24, 4);
+  ui_cwbtn(262, 3, 126, 18, 1, "Drawn wave");
+  ui_cwbtn(394, 3, 126, 18, 2, "Harmonics");
+  gfx_setfont(2); ui_col(125, 137, 150);
+  ui_lbl(UL[18], mode, #ui_t);
+  bmax = 0; c = 0; loop(16, bmax = max(bmax, abs(PBC[c])); c += 1; );
+  bmax > 0.005 ? sprintf(#ui_s, "%s  |  bend %.2f st  |  voices: %d", #ui_t, bmax, ui_nvoices) : sprintf(#ui_s, "%s  |  voices: %d", #ui_t, ui_nvoices);
+  ui_text(#ui_s, ui_lw - 330, 0, 320, 24, 6);
+
+  // ---- row 1: OSC 1 | OSC 2 | AMP ENVELOPE
+  ui_head("OSC 1", 10, 30, 300, 52);
+  ui_osc1pic(10, 46, 300, 112);
+  cw3 = (300 - 12) / 3;
+  ui_col(125, 137, 150); gfx_setfont(2); ui_text("Waveform", 10, 162, 120, 12, 4); gfx_setfont(1);
+  ui_cell(2, 10, 175, cw3 * 2 + 6, 22, 0);
+  ui_dim = t !== 2; ui_lcell(8, 10 + 2 * (cw3 + 6), 162, cw3, 1); ui_dim = 0;
+  ui_lcell(1, 10, 202, cw3, 1);
+  ui_lcell(3, 10 + cw3 + 6, 202, cw3, 1);
+  ui_lcell(19, 10 + 2 * (cw3 + 6), 202, cw3, 1);
+
+  ui_head("OSC 2", 320, 30, 270, 52);
+  ui_osc2pic(320, 46, 270, 112);
+  cw2 = (270 - 6) / 2;
+  ui_lcell(9, 320, 162, cw2, 1);
+  ui_lcell(20, 320 + cw2 + 6, 162, cw2, 1);
+  ui_lcell(21, 320, 202, cw2, 0);
+  ui_lcell(22, 320 + cw2 + 6, 202, cw2, 1);
+
+  ui_head("AMP ENVELOPE", 600, 30, 290, 110);
+  ta = ui_envtime(floor(UV[4] + 0.5)); tr = ui_envtime(floor(UV[5] + 0.5));
+  (ui_hover(600, 46, 290, 112) && ui_act === 0) ? ui_hint = 8;
+  ui_envshape(600, 46, 290, 112, ta, tr, UV[6] >= 0.5, UV[7] >= 0.5, 0, "");
+  cw2 = (290 - 6) / 2;
+  ui_lcell(4, 600, 162, cw2, 1);
+  ui_lcell(5, 600 + cw2 + 6, 162, cw2, 1);
+  ui_lcell(6, 600, 202, cw2, 0);
+  ui_lcell(7, 600 + cw2 + 6, 202, cw2, 0);
+
+  // ---- row 2: FILTER | GLOBAL
+  ui_head("FILTER", 10, 246, 580, 58);
+  ui_filtpic(10, 262, 380, 150);
+  fe = floor(UV[16] + 0.5);
+  ta = ui_envtime(floor(UV[14] + 0.5)); tr = ui_envtime(floor(UV[15] + 0.5));
+  (ui_hover(400, 262, 190, 150) && ui_act === 0) ? ui_hint = 9;
+  ui_envshape(400, 262, 190, 150, ta, tr, fe === 2, UV[13] >= 0.5 && UV[33] < 0.5, fe === 0 || floor(UV[10] + 0.5) === 0, fe === 0 ? "env off" : "cutoff");
+  cw4 = (580 - 18) / 4;
+  ui_lcell(10, 10, 418, cw4, 0);
+  ui_dim = UV[33] >= 0.5; ui_lcell(11, 10 + cw4 + 6, 418, cw4, 1); ui_dim = 0;
+  ui_lcell(12, 10 + 2 * (cw4 + 6), 418, cw4, 1);
+  ui_dim = UV[33] >= 0.5; ui_lcell(13, 10 + 3 * (cw4 + 6), 418, cw4, 0); ui_dim = 0;
+  ui_dim = fe === 0; 
+  ui_lcell(14, 10, 458, cw4, 1);
+  ui_lcell(15, 10 + cw4 + 6, 458, cw4, 1);
+  ui_dim = 0;
+  ui_lcell(16, 10 + 2 * (cw4 + 6), 458, cw4, 0);
+  gfx_setfont(2); ui_col(110, 122, 135);
+  ui_text("env x cutoff (0 .. freq)", 10 + 3 * (cw4 + 6), 471, cw4, 22, 4);
+  gfx_setfont(1);
+
+  ui_head("GLOBAL", 600, 246, 290, 62);
+  cw2 = (290 - 6) / 2;
+  ui_lcell(17, 600, 262, cw2, 1);
+  ui_lcell(18, 600 + cw2 + 6, 262, cw2, 0);
+  ui_lcell(23, 600, 302, cw2, 1);
+  ui_lcell(24, 600 + cw2 + 6, 302, cw2, 1);
+  ui_lcell(26, 600, 342, cw2, 0);
+  ui_lcell(25, 600 + cw2 + 6, 342, cw2, 0);
+  gfx_setfont(2); ui_col(125, 137, 150); ui_text("Wave table (drawn wave / harmonics)", 600, 382, 290, 12, 4); gfx_setfont(1);
+  ui_btn("Edit drawn wave...", 600, 395, cw2, 22) ? ( ui_cwopen = 1; ui_cwjust = 1; );
+  ui_btn("Edit harmonics...", 600 + cw2 + 6, 395, cw2, 22) ? ( ui_cwopen = 2; ui_cwjust = 1; );
+  gfx_setfont(2); ui_col(110, 122, 135);
+  ui_text("Load a file with the 'Wave file' slider", 600, 420, 290, 14, 4);
+  ui_text("MIDI 60 = SunVox C5 (523 Hz): Relative note -12", 600, 440, 290, 14, 4);
+  ui_text("= standard pitch.  CC123 notes off, CC120 sound off.", 600, 455, 290, 14, 4);
+  ui_text("Pitch bend per channel, CC121 resets it.", 600, 470, 290, 14, 4);
+  gfx_setfont(1);
+
+  // ---- row 3: OPTIONS (SunVox module menu -> Options)
+  ui_head("OPTIONS", 10, 500, 880, 70);
+  w = (880 - 4 * 6) / 5;
+  k = 0;
+  loop(15,
+    x = 10 + (k % 5) * (w + 6); y = 516 + floor(k / 5) * 21;
+    ui_dim = (k + 28 === 31 || k + 28 === 32) && UV[33] >= 0.5;
+    ui_tog(28 + k, x, y, w, 18);
+    ui_dim = 0;
+    k += 1;
+  );
+
+  ui_cwopen ? ( ui_modal = 0; ui_cwpanel(); );
+
+  // status line
+  fy = ui_lh - 22;
+  ui_col(30, 38, 50); ui_fill(0, fy, ui_lw, 22);
+  gfx_setfont(2);
+  ui_hint === 1 ? strcpy(#ui_s, "Drawn wave: edit the 32-step table (shared with harmonics; saved with the project)") :
+  ui_hint === 2 ? strcpy(#ui_s, "Harmonics: edit the same table as 32 harmonic levels (used by the 'harmonics' waveform)") :
+  ui_hint === 3 ? strcpy(#ui_s, "One period of the waveform (click: edit the drawn wave / harmonics table)") :
+  ui_hint === 4 ? strcpy(#ui_s, "Osc 1 (grey), Osc 2 with its pitch, phase and volume (orange) and the combination (blue)") :
+  ui_hint === 5 ? strcpy(#ui_s, "Filter response (magnitude, 20 Hz - 22 kHz); live while a filter envelope moves the cutoff") :
+  ui_hint === 6 ? sprintf(#ui_s, "Drawn wave: step %d = %+d   (drag to draw, double-click = SunVox's default table)", ui_cwpt + 1, DRAWN[ui_cwpt]) :
+  ui_hint === 7 ? ( s = ui_harmamp(ui_cwpt);
+                    sprintf(#ui_s, "Harmonic %d = %+d  ->  amplitude %+.4f (%s)", ui_cwpt + 1, DRAWN[ui_cwpt], s, s === 0 ? "off" : "on"); ) :
+  ui_hint === 8 ? strcpy(#ui_s, "Volume envelope (time axis compressed); attack / release times at 44.1 kHz") :
+  ui_hint === 9 ? strcpy(#ui_s, "Filter envelope: how the cutoff moves (sustainON holds until note-off)") :
+  ui_hot ? ui_desc(ui_hot, #ui_s) : strcpy(#ui_s, "Hover a control for help");
+  ui_col(190, 200, 210); ui_text(#ui_s, 10, fy, ui_lw * 0.62, 22, 4);
+  ui_col(125, 137, 150);
+  (!ui_hot && !ui_hint) || ui_lw > 1100 ? ui_text("drag / wheel | Shift or Ctrl: fine | double-click: default | right-click: menu", ui_lw * 0.45, fy, ui_lw * 0.55 - 10, 22, 6);
+
+  // end of gestures
+  ui_act !== 0 && !ui_l ? ( ui_act = 0; ui_edit_end(); );
+  ui_cwdrag && !ui_l ? ( ui_cwdrag = 0; ui_edit_end(); );
+  (ui_act === 0 && ui_hold > 0 && ui_now >= ui_hold) ? ui_edit_end();
+  ui_pl = ui_l; ui_pr = ui_r;
+  mouse_wheel = 0;
+);
+
+
+// all derived values of the sliders (SunVox controllers); called by @slider and, for edits made in the panel, by @block
+function g2_apply() local(k, c)
+(
+  sv_exact = sv_prec < 0.5 || sv_prec >= 1.5;
+  ffm = sv_prec >= 1.5;
+  ctl_vol = max(0, min(256, floor(sv_vol + 0.5))) + 0;
+  ctl_type = max(0, min(16, floor(sv_type + 0.5))) + 0;
+  ctl_pan = max(-128, min(128, floor(sv_pan_ui + 0.5))) + 128;
+  ctl_attack = max(0, min(256, floor(sv_attack + 0.5))) + 0;
+  ctl_release = max(0, min(256, floor(sv_release + 0.5))) + 0;
+  ctl_sustain = max(0, min(1, floor(sv_sustain + 0.5))) + 0;
+  ctl_exp = max(0, min(1, floor(sv_exp + 0.5))) + 0;
+  ctl_duty = max(0, min(1024, floor(sv_duty + 0.5))) + 0;
+  ctl_pitch2 = max(-1000, min(1000, floor(sv_pitch2_ui + 0.5))) + 1000;
+  ctl_ftype = max(0, min(8, floor(sv_ftype + 0.5))) + 0;
+  ctl_ffreq = max(0, min(14000, floor(sv_ffreq + 0.5))) + 0;
+  ctl_fres = max(0, min(1530, floor(sv_fres + 0.5))) + 0;
+  ctl_fexp = max(0, min(1, floor(sv_fexp + 0.5))) + 0;
+  ctl_fatk = max(0, min(256, floor(sv_fatk + 0.5))) + 0;
+  ctl_frel = max(0, min(256, floor(sv_frel + 0.5))) + 0;
+  ctl_fenv = max(0, min(2, floor(sv_fenv + 0.5))) + 0;
+  ctl_poly = max(1, min(32, floor(sv_poly + 0.5))) + 0;
+  ctl_mode = max(0, min(3, floor(sv_mode + 0.5))) + 0;
+  ctl_noise = max(0, min(256, floor(sv_noise + 0.5))) + 0;
+  ctl_o2vol = max(0, min(32768, floor(sv_o2vol + 0.5))) + 0;
+  ctl_o2mode = max(0, min(8, floor(sv_o2mode + 0.5))) + 0;
+  ctl_o2phase = max(0, min(32768, floor(sv_o2phase + 0.5))) + 0;
+  relnote = max(-128, min(128, floor(sv_relnote + 0.5))) + 0;
+  finetune = max(-256, min(256, floor(sv_finetune + 0.5))) + 0;
+  opt_venvsc = sv_o_venvsc >= 0.5;
+  opt_fenvsc = sv_o_fenvsc >= 0.5;
+  opt_vsc = sv_o_vsc >= 0.5;
+  opt_fsc = sv_o_fsc >= 0.5;
+  opt_fscr = sv_o_fscr >= 0.5;
+  opt_fpitch = sv_o_fpitch >= 0.5;
+  opt_fvel = sv_o_fvel >= 0.5;
+  opt_rvel = sv_o_rvel >= 0.5;
+  opt_fdiv = sv_o_fdiv >= 0.5;
+  opt_smooth = sv_o_smooth >= 0.5;
+  opt_facc = sv_o_facc >= 0.5;
+  opt_retain = sv_o_retain >= 0.5;
+  opt_random = sv_o_random >= 0.5;
+  opt_fastzero = sv_o_fastzero >= 0.5;
+  opt_o2always = sv_o_o2always >= 0.5;
+  opt_retain = opt_retain && !opt_random;          // SunVox: the two switches exclude each other
+  k = max(0, min(24, floor(sv_bendrange + 0.5)));
+  k !== bend_rng ? ( bend_rng = k; c = 0; loop(16, PBT[c] = PBX[c] * k; c += 1; ); pb_dirty = 1; );
+);
+g2_apply();
+
+@slider
+g2_apply();
+cw_filecheck();
+
+@block
+ui_commit ? ( ui_commit = 0; g2_apply(); );
+nblk = min(samplesblock, BLKMAX);
+qn = 0;
+while (midirecv(ofs, m1, m2, m3)) (
+  qn < QMAX ? ( Q_OFS[qn] = ofs; Q_M1[qn] = m1; Q_M2[qn] = m2; Q_M3[qn] = m3; qn += 1; );
+  midisend(ofs, m1, m2, m3);
+);
+pos = 0; qi = 0;
+while (pos < nblk) (
+  while (qi < qn && (Q_OFS[qi] <= pos || !g2_ev_effective(qi))) (
+    st = Q_M1[qi] & 240; mch = Q_M1[qi] & 15;
+    (st == 144 && Q_M3[qi] > 0) ? (
+      g2_note_on(mch * 128 + Q_M2[qi], Q_M2[qi], Q_M3[qi]);
+    ) : (st == 128 || st == 144) ? (
+      g2_note_off(mch * 128 + Q_M2[qi]);
+    ) : (st == 176 && Q_M2[qi] == 123) ? (
+      g2_all_notes_off();
+    ) : (st == 176 && Q_M2[qi] == 120) ? (
+      g2_clean();
+    ) : st == 224 ? (                         // pitch bend (14 bit, 8192 = centre), per channel
+      PBX[mch] = (Q_M2[qi] + Q_M3[qi] * 128 - 8192) / 8192; PBT[mch] = PBX[mch] * bend_rng; pb_dirty = 1;
+    ) : (st == 176 && Q_M2[qi] == 121) ? (    // reset all controllers: bend back to centre
+      PBX[mch] = 0; PBT[mch] = 0; pb_dirty = 1;
+    );
+    qi += 1;
+  );
+  nxt = nblk;
+  (qi < qn && Q_OFS[qi] < nxt) ? nxt = Q_OFS[qi];
+  nxt - pos > SEGMAX ? nxt = pos + SEGMAX;
+  g2_render(pos, nxt - pos);
+  pos = nxt;
+);
+spos = 0;
+
+@sample
+spos < BLKMAX ? ( spl0 = OUT_L[spos]; spl1 = OUT_R[spos]; ) : ( spl0 = spl1 = 0; );
+spos += 1;
+
+@serialize
+// version 1: [1][file slider value][32 table values, int8 -128..127]. Nothing saved = SunVox's default table.
+cw_ver = 1;
+file_avail(0) < 0 ? (                            // writing (project / preset / undo state)
+  file_var(0, cw_ver);
+  cw_fs = cw_fsel === -2 ? slider43 : cw_fsel;
+  file_var(0, cw_fs);
+  file_mem(0, DRAWN, 32);
+) : (                                            // reading: unknown / missing data is ignored
+  cw_ver = 0;
+  file_avail(0) > 0 ? file_var(0, cw_ver);
+  (cw_ver === 1 && file_avail(0) >= 33) ? (
+    file_var(0, cw_fs);
+    cw_fsel = cw_fs;
+    file_mem(0, DRAWN, 32);
+    cw_k = 0;
+    loop(32, DRAWN[cw_k] = cw_i8(DRAWN[cw_k]); cw_k += 1; );
+  );
+);
+
+@gfx 900 600
+ui_frame();
+// ---------------------------------------------------------------------------------------
+// SunVox library: Copyright (c) 2007-2025 Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+// and associated documentation files (the "Software"), to deal in the Software without
+// restriction, including without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions: The above copyright
+// notice and this permission notice shall be included in all copies or substantial portions of
+// the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+// PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+// LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.

@@ -1,0 +1,715 @@
+desc:SunVox FFT (port)
+tags:fft spectral frequency shift sunvox
+//author: JSFX port for J. D., from SunVox library source psynths_fft.cpp (+ lib_dsp fft() / dsp_window_function, psynth_net resampler)
+//
+// Port of the SunVox "FFT" module (SunVox library (c) 2007-2025 Alexander Zolotov, WarmPlace.ru, MIT license -
+// see the notice at the end of this file). "FFT-based frequency transformator": the input is cut into frames of
+// 64..8192 samples (hop = frame, frame/2 or frame/4 with overlap off / 2x / 4x), every frame goes through a forward FFT,
+// a chain of spectrum manipulations, an inverse FFT and (with overlap) a Hann window + overlap-add. Output is therefore
+// delayed by one frame. Order of the spectrum stages, exactly as in SunVox:
+//   random frequency spread -> noise reduction -> phase gain -> all-pass -> random phase -> random phase (lite) ->
+//   frequency shift -> deform 1 -> deform 2 -> HP / LP cutoff -> volume.   Feedback adds the previous inverse-FFT
+//   result back into the next frame's input.
+//   Sample rate   8000..192000 Hz: the module works at this rate (the buffer length is in samples of THIS rate) and
+//                 is resampled from/to the host rate (SunVox's spline resampler pair; off when it equals the host rate)
+//   Channels      stereo / mono (mono processes the LEFT input only and sends it to both outputs)
+//   Buffer        64..8192 samples      Overlap  off / 2x / 4x (the 2x and 4x modes window the frames with Hann)
+//   Feedback 0..32768   Noise reduction 0..32768 (bins quieter than the level are zeroed)   Phase gain 16384 = unchanged,
+//   0 = zero phase (magnitudes only)   All-pass 0..32768 (rotates every bin's phase by w*2pi)
+//   Random frequency spread / Random phase / Random phase (lite): noise from SunVox's LCG (seed below)
+//   Freq shift -4096..+4096: shifts the spectrum by +-(buffer/2) bins at the extremes (a frequency shifter, not a pitch shifter)
+//   Deform1 (phase * bin number) / Deform2 (soft spectral compressor)   HP / LP cutoff (linear in frequency: 32768 = Nyquist of the module rate) / Volume 0..32768
+// SunVox seeds the random generator from the clock when the module is created: "Random seed" 0 does the same here
+// (each time playback starts); any other value makes the noise reproducible.
+// The input is treated as always present (as when SunVox's Input module feeds the FFT), so SunVox's silence
+// auto-stop never triggers. The module runs in blocks of 128 host frames: it hears its input one block late, and
+// "Report latency" tells REAPER (plugin delay compensation) the total delay: 128 + frame length (at the host rate).
+//
+// PRECISION (hidden slider; see NOTES.md): 0 = source order: every float32 operation emulated, matches an IEEE-strict
+// compile of psynths_fft.cpp bit for bit. 2 = official: the same, with the operation order of the official x86_64
+// SunVox binary (FFT butterflies, libmvec Hann window); matches the prebuilt sunvox.so (see NOTES.md for the few exceptions). 1 = fast: plain doubles + REAPER's native FFT
+// (about 1e-6 relative difference, inaudible). The two bit-exact modes cost far more CPU (the whole FFT is
+// emulated in float32).
+//@@SLIDERS@@
+
+in_pin:left
+in_pin:right
+out_pin:left
+out_pin:right
+
+import sunvox_lib/sv_common.jsfx-inc
+import sunvox_lib/sv_synth.jsfx-inc
+
+@init
+// ---- memory layout
+TW_WPR = 0; TW_WPI_S = 16; TW_WPI_F = 32;                   // FFT twiddles per stage (mmax = 2^k)
+RATES = 48; FPR = 60;                                       // FPR: fft_phase_rotate per channel
+CHUNK = 128;                                                // internal block (host frames)
+BM = 8192;                                                  // max FFT frame
+B0 = 256; B1 = B0 + BM; C0 = B1 + BM; C1 = C0 + BM; FB0 = C1 + BM; FB1 = FB0 + BM;
+FR = FB1 + BM; FI = FR + BM; WIN = FI + BM; WINN = WIN + BM; TMP = WINN + BM;
+CIN0 = TMP + 2 * BM; CIN1 = CIN0 + 256; COUT0 = CIN1 + 256; COUT1 = COUT0 + 256;
+R1B0 = COUT1 + 256; R1B1 = R1B0 + 4096; R2B0 = R1B1 + 4096; R2B1 = R2B0 + 1024; R2D0 = R2B1 + 1024; R2D1 = R2D0 + 256;
+RS_T1 = R2D1 + 256; RS_T2 = RS_T1 + 16;                    // resampler input_buf_tail (4 per channel)
+ND = 200; DSP_IN = RS_T2 + 16; DSP_OUT = DSP_IN + ND; BANDIDX = DSP_OUT + ND; BIDMAX = 4100;
+UI = BANDIDX + BIDMAX; INVP = UI + 1000; WCP = INVP + 32; SMI = WCP + 700; SMO = SMI + ND; sv_memtop = SMO + ND;
+UV = UI; UMIN = UI + 100; UMAX = UI + 200; UDEF = UI + 300; UST = UI + 400; UT = UI + 500; UL = UI + 600; UU = UI + 700; UH = UI + 800; UF = UI + 900;
+freembuf(sv_memtop);
+memset(0, 0, sv_memtop);
+b_i = 0; loop(ND, SMI[b_i] = -120; SMO[b_i] = -120; b_i += 1; );
+//@@UIMETA@@
+INVP[0] = 0xa2; INVP[1] = 0xa2f9; INVP[2] = 0xa2f983; INVP[3] = 0xa2f9836e; INVP[4] = 0xf9836e4e; INVP[5] = 0x836e4e44;
+INVP[6] = 0x6e4e4415; INVP[7] = 0x4e441529; INVP[8] = 0x441529fc; INVP[9] = 0x1529fc27; INVP[10] = 0x29fc2757; INVP[11] = 0xfc2757d1;
+INVP[12] = 0x2757d1f5; INVP[13] = 0x57d1f534; INVP[14] = 0xd1f534dd; INVP[15] = 0xf534ddc0; INVP[16] = 0x34ddc0db; INVP[17] = 0xddc0db62;
+INVP[18] = 0xc0db6295; INVP[19] = 0xdb629599; INVP[20] = 0x6295993c; INVP[21] = 0x95993c43; INVP[22] = 0x993c4390; INVP[23] = 0x3c439041;
+//@@WINCORR@@
+ui_sc = 1; ui_lastid = 0; ui_act = 0; ui_drag = 0; ui_commit = 0;
+gfx_ext_retina = 1;
+//@@TWIDDLE@@
+RATES[0] = 8000; RATES[1] = 11025; RATES[2] = 16000; RATES[3] = 22050; RATES[4] = 32000; RATES[5] = 44100;
+RATES[6] = 48000; RATES[7] = 88200; RATES[8] = 96000; RATES[9] = 192000;
+sr_i = floor(srate + 0.5);
+F_2_3 = 11184811 * (2 ^ (-24));                              // (float)(1.0f / 1.5f)
+PI_F = 13176795 * (2 ^ (-22));                               // (float)M_PI
+TP = 2 * $pi;
+noise_seed = sv_seed >= 1 ? floor(sv_seed) : floor(time_precise() * 1000000) - floor(time_precise() * 1000000 / 4294967296) * 4294967296;
+buf_size = 1024; buf_ptr = 0; changed = 7; setup_done = 0; use_rs = 0; rs_created = 0; rs_inrate = 0;
+win_size = -1; disp_due = 0; disp_cnt = 0; disp_new = 0; chunk_i = 0; latency = 0;
+ext_noinit = 0;
+
+// ---- glibc cosf() (s_cosf.c, same algorithm / table as svs_sinf in sv_synth.jsfx-inc), result rounded to float32
+function svs_cosf(y) local(x, s, ay, r, n, x2, x3, x4, x6, x7, c, c1, c2, s1, sg)
+(
+  sv_exact ? (
+    ay = abs(y);
+    ay < 0.75 ? (
+      ay < 0.000244140625 ? 1 : (
+        x2 = y * y; x4 = x2 * x2; c2 = SVS_C3 + x2 * SVS_C4;
+        c1 = 1 + x2 * SVS_C1; x6 = x4 * x2; c = c1 + x4 * SVS_C2;
+        sv_f32(c + x6 * c2);
+      );
+    ) : ay < 120 ? (
+      r = y * SVS_HPIINV;
+      n = floor(((r < 0 ? ceil(r) : floor(r)) + 8388608) / 16777216);
+      x = y - n * SVS_HPI;
+      n = n - floor(n / 4) * 4;
+      x2 = x * x;
+      (n & 1) == 0 ? (                                   // cosine polynomial (sinf_poly with n ^ 1 odd), table by n & 2
+        sg = n == 2 ? -1 : 1;
+        x4 = x2 * x2;
+        c2 = sg * SVS_C3 + x2 * (sg * SVS_C4);
+        c1 = sg + x2 * (sg * SVS_C1);
+        x6 = x4 * x2; c = c1 + x4 * (sg * SVS_C2);
+        sv_f32(c + x6 * c2);
+      ) : (                                              // sine polynomial of x * sign[n & 3] (n = 1: -1, n = 3: +1)
+        sg = n == 1 ? -1 : 1;
+        x = x * sg;
+        x3 = x * x2; s1 = SVS_S2 + x2 * SVS_S3;
+        x7 = x3 * x2; s = x + x3 * SVS_S1;
+        sv_f32(s + x7 * s1);
+      );
+    ) : sv_f32(cos(y));
+  ) : cos(y);
+);
+// ---- glibc sinf/cosf for |y| >= 120 (reduce_large(): 4/pi table, exact 32x96-bit multiply, done here in 16-bit limbs)
+function svs_mul32(a, b) local(ah, al, bh, bl, mid, lo, c)           // a, b < 2^32 -> m_hi:m_lo
+(
+  ah = floor(a / 65536); al = a - ah * 65536; bh = floor(b / 65536); bl = b - bh * 65536;
+  mid = ah * bl + al * bh;
+  lo = al * bl + (mid - floor(mid / 65536) * 65536) * 65536;
+  c = floor(lo / 4294967296); m_lo = lo - c * 4294967296;
+  m_hi = ah * bh + floor(mid / 65536) + c;
+);
+function svs_large(y, iscos) local(ay, e, m24, eb, idx, sh, xi, a0, a4, a8, p0, h2, r1h, lo2, c, hi2, n, hi3, q, s, x, x2, x3, x4, x6, x7, c1, c2, s1, sg, nn)
+(
+  ay = abs(y);
+  e = floor(log(ay) / log(2)); 2 ^ e > ay ? e -= 1; 2 ^ (e + 1) <= ay ? e += 1;
+  m24 = ay * (2 ^ (23 - e)); eb = e + 127;
+  idx = floor(eb / 8); idx = idx - floor(idx / 16) * 16; sh = eb - floor(eb / 8) * 8;
+  xi = m24 * (2 ^ sh);
+  a0 = INVP[idx]; a4 = INVP[idx + 4]; a8 = INVP[idx + 8];
+  svs_mul32(xi, a0); p0 = m_lo;
+  svs_mul32(xi, a8); h2 = m_hi;
+  svs_mul32(xi, a4); r1h = m_hi;
+  lo2 = h2 + m_lo; c = lo2 >= 4294967296 ? 1 : 0; lo2 -= c * 4294967296;
+  hi2 = p0 + r1h + c; hi2 -= floor(hi2 / 4294967296) * 4294967296;
+  n = hi2 + 536870912; n -= floor(n / 4294967296) * 4294967296; n = floor(n / 1073741824);
+  hi3 = hi2 - n * 1073741824; hi3 -= floor(hi3 / 4294967296) * 4294967296; hi3 >= 2147483648 ? hi3 -= 4294967296;
+  x = (hi3 * 4294967296 + lo2) * (SVS_HPI * (2 ^ -62));
+  q = (n + (y < 0 ? 1 : 0)) & 3; s = (q == 1 || q == 2) ? -1 : 1; sg = q >= 2 ? -1 : 1;
+  nn = iscos ? 1 - (n & 1) : (n & 1);                                           // 0: sine polynomial, 1: cosine polynomial
+  x2 = x * x;
+  nn == 0 ? (
+    x = x * s; x3 = x * x2; s1 = SVS_S2 + x2 * SVS_S3;
+    x7 = x3 * x2; s = x + x3 * SVS_S1;
+    sv_f32(s + x7 * s1);
+  ) : (
+    x4 = x2 * x2; c2 = sg * SVS_C3 + x2 * (sg * SVS_C4);
+    c1 = sg + x2 * (sg * SVS_C1); x6 = x4 * x2; c = c1 + x4 * (sg * SVS_C2);
+    sv_f32(c + x6 * c2);
+  );
+);
+// float32 rounding that is also active in fast mode (3 flops; ties are not treated)
+function fq(x) local(c) ( sv_exact ? sv_f32(x) : (c = x * 536870913; c - (c - x)); );
+function fsin(x) ( sv_exact ? (abs(x) >= 120 ? svs_large(x, 0) : svs_sinf(x)) : sin(x); );
+function fcos(x) ( sv_exact ? (abs(x) >= 120 ? svs_large(x, 1) : svs_cosf(x)) : cos(x); );
+// C fmod(x, y) for y > 0, exact (q * y by Dekker splitting), result is a double
+function svs_fmod(x, y) local(q, ax, ch, yh, yl, r, k, sgn)
+(
+  sgn = x < 0 ? -1 : 1; ax = abs(x);
+  q = floor(ax / y);
+  ch = y * 134217729; yh = ch - (ch - y); yl = y - yh;
+  k = 0;
+  r = (ax - q * yh) - q * yl;
+  while ((r < 0 || r >= y) && k < 3) (
+    r < 0 ? q -= 1 : q += 1;
+    r = (ax - q * yh) - q * yl;
+    k += 1;
+  );
+  r * sgn;
+);
+// pseudo_random(&noise_seed): 0..32767
+function fft_rnd() ( noise_seed = sv_lcg_next(noise_seed); floor(noise_seed / 65536) & 32767; );
+
+// ---- lib_dsp do_fft<float>( flags, fi = FI, fr = FR, size ): Numerical Recipes style (inv = 0: forward, 1: inverse)
+function fft_do(size, inv) local(size2, i, j, k, t, mmax, istep, st, wpr, wpi, wpr1, wr, wi, wt, m, jj, a, b, fri, fii, tr, ti, scale)
+(
+  size2 = size / 2;
+  i = 1; j = size2;
+  while (i < size - 1) (
+    i < j ? (
+      t = FR[j]; FR[j] = FR[i]; FR[i] = t;
+      t = FI[j]; FI[j] = FI[i]; FI[i] = t;
+    );
+    k = size2;
+    while (k <= j) ( j -= k; k = floor(k / 2); );
+    j += k;
+    i += 1;
+  );
+  mmax = 1; st = 0;
+  while (mmax < size) (
+    istep = mmax * 2;
+    wpr = TW_WPR[st];
+    wpi = ffm ? TW_WPI_F[st] : TW_WPI_S[st];
+    inv ? wpi = -wpi;
+    wpr1 = sv_f32(1 + wpr);
+    wr = 1; wi = 0;
+    m = 0;
+    loop(mmax,
+      i = m;
+      ffm ? (
+        // official x86_64 build (gcc -O3 -ffast-math): fr[j] = (fr[i] + wi*fi[j]) - wr*fr[j];
+        // fr[i] = (fr[i] + wr*fr[j]) - wi*fi[j]; recurrence wi = wi*(1+wpr) + wr*wpi
+        while (i < size) (
+          jj = i + mmax;
+          a = FR[jj]; b = FI[jj]; fri = FR[i]; fii = FI[i];
+          ti = sv_f32(sv_f32(wr * b) + sv_f32(wi * a));
+          FR[jj] = sv_f32(sv_f32(fri + sv_f32(wi * b)) - sv_f32(wr * a));
+          FI[jj] = sv_f32(fii - ti);
+          FR[i] = sv_f32(sv_f32(fri + sv_f32(wr * a)) - sv_f32(wi * b));
+          FI[i] = sv_f32(fii + ti);
+          i += istep;
+        );
+        wt = wr;
+        wr = sv_f32(sv_f32(sv_f32(wt * wpr) - sv_f32(wi * wpi)) + wt);
+        wi = sv_f32(sv_f32(wi * wpr1) + sv_f32(wt * wpi));
+      ) : (
+        while (i < size) (
+          jj = i + mmax;
+          a = FR[jj]; b = FI[jj]; fri = FR[i]; fii = FI[i];
+          tr = sv_f32(sv_f32(wr * a) - sv_f32(wi * b));
+          ti = sv_f32(sv_f32(wr * b) + sv_f32(wi * a));
+          FR[jj] = sv_f32(fri - tr);
+          FI[jj] = sv_f32(fii - ti);
+          FR[i] = sv_f32(fri + tr);
+          FI[i] = sv_f32(fii + ti);
+          i += istep;
+        );
+        wt = wr;
+        wr = sv_f32(wr + sv_f32(sv_f32(wt * wpr) - sv_f32(wi * wpi)));
+        wi = sv_f32(wi + sv_f32(sv_f32(wt * wpi) + sv_f32(wi * wpr)));
+      );
+      m += 1;
+    );
+    mmax = istep; st += 1;
+  );
+  inv ? (                                            // x * (1/size): exact (power of two); only fr is used afterwards
+    scale = 1 / size; i = 0;
+    loop(size, FR[i] = sv_ftz(FR[i] * scale); i += 1; );
+  );
+);
+// fast mode: REAPER's native FFT (unnormalised; permuted order -> fft_permute)
+function fft_native(size, inv) local(i, scale)
+(
+  i = 0;
+  inv ? (
+    loop(size, TMP[2 * i] = FR[i]; TMP[2 * i + 1] = -FI[i]; i += 1; );   // conjugate input: forward FFT of conj = conj(inverse)
+    fft(TMP, size); fft_permute(TMP, size);
+    scale = 1 / size; i = 0;
+    loop(size, FR[i] = TMP[2 * i] * scale; i += 1; );
+  ) : (
+    loop(size, TMP[2 * i] = FR[i]; TMP[2 * i + 1] = 0; i += 1; );
+    fft(TMP, size); fft_permute(TMP, size);
+    i = 0;
+    loop(size, FR[i] = TMP[2 * i]; FI[i] = TMP[2 * i + 1]; i += 1; );
+  );
+);
+
+// Hann window table for a frame size: dsp_window_function( win, size, dsp_win_fn_hann )  v = sinf( M_PI * i / size2 ); v *= v
+// The official x86_64 build vectorises this loop (-ffast-math) with libmvec's _ZGVbN4v_sinf, which differs from the scalar
+// sinf in the last bit for about 20% of the entries: precision 2 applies a table of float steps (2 bits per entry, made
+// by tools/build_fft.py from this machine's libmvec) to the sinf value.
+function svs_nudge(v, d) local(a, sg, e)
+(
+  a = abs(v); sg = v < 0 ? -1 : 1;
+  while (d > 0) (
+    e = floor(log(a) / log(2)); 2 ^ e > a ? e -= 1; 2 ^ (e + 1) <= a ? e += 1;
+    a += 2 ^ (e - 23); d -= 1;
+  );
+  while (d < 0) (
+    e = floor(log(a) / log(2)); 2 ^ e > a ? e -= 1; 2 ^ (e + 1) <= a ? e += 1;
+    a -= (a == 2 ^ e) ? 2 ^ (e - 24) : 2 ^ (e - 23); d += 1;
+  );
+  sg * a;
+);
+function fft_make_window(dst, size) local(i, v, s2, j, k, w, d)
+(
+  s2 = size - 1; i = 0;
+  loop(size,
+    v = fsin(sv_f32($pi * i / s2));
+    ffm && sv_exact ? (
+      j = size - 64 + i; k = floor(j / 24); w = WCP[k];
+      d = floor(w / (4 ^ (j - 24 * k))); d = d - 4 * floor(d / 4) - 2;
+      d != 0 ? v = svs_nudge(v, d);
+    );
+    dst[i] = sv_f32(v * v);
+    i += 1;
+  );
+);
+
+// ---- SunVox stream resamplers (psynth_net.cpp): resamp1 = module rate -> host (mode 0), resamp2 = host -> module rate (mode 1)
+function rs_reset1() ( R1_PTR = 4 * 65536; memset(RS_T1, 0, 16); );
+function rs_reset2() ( R2_PTR = 4 * 65536; memset(RS_T2, 0, 16); R2_OFF = 0; memset(R2D0, 0, 256); memset(R2D1, 0, 256); );
+function rs_setup(mr)
+(
+  R1_RATIO = floor(mr * 65536 / sr_i);                                  // (int64)in * 65536 / out
+  R2_RATIO = floor(4294967296 / R1_RATIO);                                 // (int64)65536 * 65536 / resamp1->ratio_fp
+  R2_DELAY = floor(3 * R2_RATIO / 65536) + 3;                              // ((AFTER + 1) * ratio) / 65536 + AFTER + 1
+  rs_reset1(); rs_reset2();
+);
+// resampler 1 begin: number of module-rate frames needed for n host output frames
+function rs1_begin(n) local(last)
+(
+  R1_IFP = n * R1_RATIO;
+  last = floor(sv_u32(R1_PTR + R1_IFP - R1_RATIO) / 65536) + 2;
+  R1_NIN = (last + 1 - 4) & 65535;
+  R1_NOUT = n;
+  R1_NIN;
+);
+function rs2_begin(avail, nout) local(last)
+(
+  R2_IFP = nout * R2_RATIO;
+  last = floor(sv_u32(R2_PTR + R2_IFP - R2_RATIO) / 65536) + 2;
+  R2_NIN = (last + 1 - 4) & 65535;
+  R2_AVAIL = avail; R2_NOUT = nout;
+);
+// resampler 2 end (input already copied to R2Bx + 4 + delay): fills R1Bx + 4 with R2_NOUT module-rate frames
+function rs2_end(nch) local(c, buf, dly, out, view, off, ptr, i, tl)
+(
+  c = 0;
+  loop(nch,
+    buf = c ? R2B1 : R2B0; dly = c ? R2D1 : R2D0;
+    memcpy(buf + 4, dly, R2_DELAY);
+    memcpy(dly, buf + 4 + R2_AVAIL, R2_DELAY);
+    c += 1;
+  );
+  R2_OFF < 0 ? R2_OFF = 0;
+  R2_OFF > R2_DELAY - 1 ? R2_OFF = R2_DELAY - 1;
+  off = R2_OFF;
+  R2_OFF += R2_NIN - R2_AVAIL;
+  c = 0;
+  loop(nch,
+    view = (c ? R2B1 : R2B0) + off; out = (c ? R1B1 : R1B0) + 4; tl = RS_T2 + c * 4;
+    view[0] = tl[0]; view[1] = tl[1]; view[2] = tl[2]; view[3] = tl[3];
+    ptr = R2_PTR; i = 0;
+    loop(R2_NOUT,
+      out[i] = svs_spline(view, floor(ptr / 65536), (ptr & 65535) / 65536);
+      ptr = sv_u32(ptr + R2_RATIO); i += 1;
+    );
+    R2_NIN ? ( tl[0] = view[R2_NIN]; tl[1] = view[R2_NIN + 1]; tl[2] = view[R2_NIN + 2]; tl[3] = view[R2_NIN + 3]; );
+    c += 1;
+  );
+  R2_PTR = sv_u32(R2_PTR + R2_IFP - R2_NIN * 65536);
+);
+function rs1_end(nch) local(c, view, out, ptr, i, tl)
+(
+  c = 0;
+  loop(nch,
+    view = c ? R1B1 : R1B0; out = c ? COUT1 : COUT0; tl = RS_T1 + c * 4;
+    view[0] = tl[0]; view[1] = tl[1]; view[2] = tl[2]; view[3] = tl[3];
+    ptr = R1_PTR; i = 0;
+    loop(R1_NOUT,
+      out[i] = svs_spline(view, floor(ptr / 65536), (ptr & 65535) / 65536);
+      ptr = sv_u32(ptr + R1_RATIO); i += 1;
+    );
+    R1_NIN ? ( tl[0] = view[R1_NIN]; tl[1] = view[R1_NIN + 1]; tl[2] = view[R1_NIN + 2]; tl[3] = view[R1_NIN + 3]; );
+    c += 1;
+  );
+  R1_PTR = sv_u32(R1_PTR + R1_IFP - R1_NIN * 65536);
+);
+
+// ---- fft_handle_changes()
+function fft_handle_changes() local(ns)
+(
+  (changed & 2) ? (                                  // CHANGED_RESAMPLER
+    ns = RATES[ctl_srate];
+    mrate = ns;
+    use_rs = ns != sr_i;
+    use_rs ? (
+      (!rs_created || rs_inrate != ns) ? ( rs_setup(ns); rs_created = 1; rs_inrate = ns; );
+    );
+  );
+  (changed & 4) ? (                                  // CHANGED_BUF
+    buf_size = 64 * (2 ^ ctl_buf);
+    buf_ptr = 0;
+    
+  );
+  (changed & 12) ? memcpy(WIN, WINN, 64 * (2 ^ ctl_buf));
+  changed = 0;
+);
+
+// ---- display (live spectrum): band peaks of |X|^2, bins -> ND log-spaced bands, 20 Hz .. module Nyquist
+function disp_bands() local(k, half, f, b)
+(
+  // band index per bin (rebuilt when the frame size or module rate changes)
+  (bid_size != buf_size || bid_rate != mrate) ? (
+    bid_size = buf_size; bid_rate = mrate;
+    k = 1; half = buf_size / 2;
+    loop(half,
+      f = k * mrate / buf_size;
+      b = f < 20 ? 0 : floor(ND * log(f / 20) / log(mrate / 2 / 20));
+      BANDIDX[k] = max(0, min(ND - 1, b));
+      k += 1;
+    );
+  );
+);
+function disp_accum(dst) local(k, half, b, e)
+(
+  half = buf_size / 2; k = 1;
+  loop(half - 1,
+    e = FR[k] * FR[k] + FI[k] * FI[k];
+    b = BANDIDX[k];
+    e > dst[b] ? dst[b] = e;
+    k += 1;
+  );
+);
+
+// ---- one FFT frame of channel ch (buf_ptr already incremented to bp)
+function fft_hop(ch, bp) local(buf, fbuf, size, half, mask, t, v, mirror, width, c, rnd, t2, re, im, mn, g, phase, md, w, s, rr, ii, shift, shift2, pr, prc, prs, re2, im2, p, mx, mul1, mul2, d, rrii, low, high, vol, fbv, hop, buf2, upd)
+(
+  size = buf_size; half = size / 2; mask = size - 1;
+  buf = ch ? B1 : B0; buf2 = ch ? C1 : C0; fbuf = ch ? FB1 : FB0;
+  hop = ctl_overlap == 1 ? size / 2 : ctl_overlap == 2 ? size / 4 : size;
+  t = 0;
+  loop(size, FR[t] = buf[(bp + t) & mask]; t += 1; );
+  ctl_overlap == 2 ? ( t = 0; loop(size, FR[t] = sv_f32(FR[t] * WIN[t]); t += 1; ); );
+  ctl_fb ? (
+    fb_clean = 0;
+    fbv = ctl_fb / 32768;
+    t = 0; loop(size, FR[t] = sv_f32(FR[t] + sv_f32(fbuf[t] * fbv)); t += 1; );
+  );
+  memset(FI, 0, size);
+  sv_exact ? fft_do(size, 0) : fft_native(size, 0);
+  upd = ch == 0 && disp_due;
+  upd ? ( disp_bands(); memset(DSP_IN, 0, ND); disp_accum(DSP_IN); );
+  mirror = 0;
+  ctl_rf ? (
+    width = sv_f32(sv_f32(ctl_rf / 32768) * (size / 16));
+    width >= 1 ? (
+      c = sv_f32(width / 16384);
+      t = 1;
+      loop(half - 1,
+        rnd = sv_f2i(sv_f32((fft_rnd() - 16384) * c));
+        t2 = t + rnd;
+        t2 < 1 ? t2 = 1;
+        t2 >= half ? t2 = half - 1;
+        re = FR[size - t2]; im = -FI[size - t2];
+        FR[t] = re; FI[t] = im;
+        t += 1;
+      );
+      mirror = 1;
+    );
+  );
+  ctl_nr ? (
+    mn = ctl_nr / 32768;
+    mn = sv_f32(mn * half);
+    mn = sv_f32(mn * mn);
+    t = 0;
+    loop(half + 1,
+      re = FR[t]; im = FI[t];
+      sv_f32(sv_f32(re * re) + sv_f32(im * im)) < mn ? ( FR[t] = 0; FI[t] = 0; );
+      t += 1;
+    );
+    mirror = 1;
+  );
+  ctl_pg != 16384 ? (
+    ctl_pg == 0 ? (
+      t = 1;
+      loop(half - 1,
+        re = FR[t]; im = FI[t];
+        FR[t] = sv_f32(sqrt(sv_f32(sv_f32(re * re) + sv_f32(im * im)))); FI[t] = 0;
+        t += 1;
+      );
+    ) : (
+      g = ctl_pg / 16384;
+      t = 1;
+      loop(half - 1,
+        re = FR[t]; im = FI[t];
+        phase = sv_f32(sv_f32(atan2(im, re)) * g);
+        md = sv_f32(sqrt(sv_f32(sv_f32(re * re) + sv_f32(im * im))));
+        FR[t] = sv_f32(md * fcos(phase));
+        FI[t] = sv_f32(md * fsin(phase));
+        t += 1;
+      );
+    );
+    mirror = 1;
+  );
+  ctl_ap ? (
+    w = ctl_ap / 32768;
+    c = sv_f32(cos(w * $pi * 2)); s = sv_f32(sin(w * $pi * 2));
+    t = 1;
+    loop(half - 1,
+      rr = FR[t]; ii = FI[t];
+      FR[t] = sv_f32(sv_f32(rr * c) - sv_f32(ii * s));
+      FI[t] = sv_f32(sv_f32(rr * s) + sv_f32(ii * c));
+      t += 1;
+    );
+    mirror = 1;
+  );
+  ctl_rp ? (
+    c = sv_f32(sv_f32(sv_f32((2 ^ (-14)) * PI_F) * ctl_rp) / 32768);
+    t = 1;
+    loop(half - 1,
+      rnd = sv_f32((fft_rnd() - 16384) * c);
+      re = FR[t]; im = FI[t];
+      phase = sv_f32(sv_f32(atan2(im, re)) + rnd);
+      md = sv_f32(sqrt(sv_f32(sv_f32(re * re) + sv_f32(im * im))));
+      FR[t] = sv_f32(md * fcos(phase));
+      FI[t] = sv_f32(md * fsin(phase));
+      t += 1;
+    );
+    mirror = 1;
+  );
+  ctl_rpl ? (
+    w = fft_rnd() / 32768;
+    w = sv_f32(sv_f32(w * ctl_rpl) / 32768);
+    c = sv_f32(cos(w * $pi * 2)); s = sv_f32(sin(w * $pi * 2));
+    t = 1;
+    loop(half - 1,
+      rr = FR[t]; ii = FI[t];
+      FR[t] = sv_f32(sv_f32(rr * c) - sv_f32(ii * s));
+      FI[t] = sv_f32(sv_f32(rr * s) + sv_f32(ii * c));
+      t += 1;
+    );
+    mirror = 1;
+  );
+  ctl_shift != 4096 ? (
+    shift = sv_idiv((ctl_shift - 4096) * half, 4096);
+    shift ? (
+      pr = FPR[ch];
+      prc = sv_f32(fcos(pr)); prs = sv_f32(fsin(pr));
+      shift < 0 ? (
+        shift2 = -shift;
+        FR[half] = sv_ftz(FR[half] / 2);
+        t = 1;
+        while (t <= half - shift2) (
+          re = FR[t + shift2]; im = FI[t + shift2];
+          re2 = sv_f32(sv_f32(re * prc) - sv_f32(im * prs));
+          im2 = sv_f32(sv_f32(re * prs) + sv_f32(im * prc));
+          FR[t] = re2; FI[t] = im2;
+          t += 1;
+        );
+        while (t <= half) ( FR[t] = 0; FI[t] = 0; t += 1; );
+      ) : (
+        t = half;
+        FR[0] = sv_ftz(FR[0] / 2);
+        while (t > shift) (
+          re = FR[t - shift]; im = FI[t - shift];
+          re2 = sv_f32(sv_f32(re * prc) - sv_f32(im * prs));
+          im2 = sv_f32(sv_f32(re * prs) + sv_f32(im * prc));
+          FR[t] = re2; FI[t] = im2;
+          t -= 1;
+        );
+        while (t > 0) ( FR[t] = 0; FI[t] = 0; t -= 1; );
+      );
+      pr = fq(pr + fq(fq(fq(shift / (2 ^ ctl_overlap)) * 2) * PI_F));      // float32 rounding also in fast mode: shift * 2pi is ~1e2 rad, a double would drift audibly from SunVox
+      FPR[ch] = fq(svs_fmod(pr, TP));
+      mirror = 1;
+    );
+  );
+  ctl_d1 ? (
+    t = 1;
+    loop(half,
+      re = FR[t]; im = FI[t];
+      phase = sv_f32(sv_f32(sv_f32(sv_f32(atan2(im, re)) * t) * ctl_d1) / 32768);
+      md = sv_f32(sqrt(sv_f32(sv_f32(re * re) + sv_f32(im * im))));
+      FR[t] = sv_f32(md * fcos(phase));
+      FI[t] = sv_f32(md * fsin(phase));
+      t += 1;
+    );
+    mirror = 1;
+  );
+  ctl_d2 ? (
+    p = sv_f32(sv_f32(ctl_d2 / 32768) * 0.9);
+    mx = sv_f32(1 - p);
+    mul2 = sv_f32(sqrt(mx));
+    mx = sv_f32(mx * mx); mx = sv_f32(mx * mx);
+    mul1 = sv_f32(1 / mx);
+    mx = half;
+    t = 1;
+    loop(half,
+      re = sv_f32(FR[t] * mul1); im = sv_f32(FI[t] * mul1);
+      rrii = sv_f32(sv_f32(re * re) + sv_f32(im * im));
+      rrii != 0 ? (
+        d = sv_f32(mx / sv_f32(sqrt(rrii)));
+        d < 1 ? ( re = sv_f32(re * d); im = sv_f32(im * d); );
+      );
+      FR[t] = sv_f32(re * mul2); FI[t] = sv_f32(im * mul2);
+      t += 1;
+    );
+    mirror = 1;
+  );
+  (ctl_hp || ctl_lp != 32768) ? (
+    low = sv_idiv(ctl_hp * half, 32768);
+    high = sv_idiv(ctl_lp * half, 32768);
+    high < low ? (
+      t = high; loop(low - high + 1, FR[t] = 0; FI[t] = 0; t += 1; );
+    ) : (
+      low ? ( t = 0; loop(low + 1, FR[t] = 0; FI[t] = 0; t += 1; ); );
+      t = high; loop(half - high + 1, FR[t] = 0; FI[t] = 0; t += 1; );
+    );
+    mirror = 1;
+  );
+  ctl_vol != 32768 ? (
+    vol = ctl_vol / 32768;
+    t = 0; loop(half + 1, FR[t] = sv_ftz(sv_f32(FR[t] * vol)); t += 1; );
+    t = 0; loop(half + 1, FI[t] = sv_ftz(sv_f32(FI[t] * vol)); t += 1; );
+    mirror = 1;
+  );
+  upd ? ( memset(DSP_OUT, 0, ND); disp_accum(DSP_OUT); disp_due = 0; disp_new += 1; );
+  mirror ? (
+    t = 0; loop(half - 1, FR[size - 1 - t] = FR[t + 1]; t += 1; );
+    t = 0; loop(half - 1, FI[size - 1 - t] = -FI[t + 1]; t += 1; );
+  );
+  sv_exact ? fft_do(size, 1) : fft_native(size, 1);
+  ctl_fb ? memcpy(fbuf, FR, size);
+  ctl_overlap ? (
+    t = 0; loop(size, FR[t] = sv_f32(FR[t] * WIN[t]); t += 1; );
+    ctl_overlap == 2 ? ( t = 0; loop(size, FR[t] = sv_f32(FR[t] * F_2_3); t += 1; ); );
+    memcpy(buf2, buf2 + hop, size - hop);
+    t = 0; loop(size - hop, buf2[t] = sv_f32(buf2[t] + FR[t]); t += 1; );
+    memcpy(buf2 + size - hop, FR + size - hop, hop);
+  ) : (
+    memcpy(buf2, FR, size);
+  );
+);
+
+// ---- PS_CMD_RENDER_REPLACE for one internal block of n = CHUNK host frames: CIN0/1 -> COUT0/1
+function fft_render(n) local(nch, hop, mask, mask2, c, i, bp, inp, outp, buf, buf2, size, nf, ib, ob, retv)
+(
+  changed ? fft_handle_changes();
+  nch = ctl_stereo ? 2 : 1;
+  size = buf_size;
+  hop = ctl_overlap == 1 ? size / 2 : ctl_overlap == 2 ? size / 4 : size;
+  mask = size - 1; mask2 = hop - 1;
+  nf = n;
+  use_rs ? (
+    nf = rs1_begin(n);
+    rs2_begin(n, nf);
+    c = 0;
+    loop(nch,
+      ib = (c ? CIN1 : CIN0); ob = (c ? R2B1 : R2B0) + 4 + R2_DELAY;
+      memcpy(ob, ib, n);
+      c += 1;
+    );
+    rs2_end(nch);
+  );
+  c = 0;
+  loop(nch,
+    inp = use_rs ? (c ? R1B1 : R1B0) + 4 : (c ? CIN1 : CIN0);
+    outp = use_rs ? inp : (c ? COUT1 : COUT0);
+    buf = c ? B1 : B0; buf2 = c ? C1 : C0;
+    bp = buf_ptr;
+    i = 0;
+    loop(nf,
+      buf[bp] = inp[i];
+      outp[i] = buf2[bp & mask2];
+      bp += 1;
+      (bp & mask2) == 0 ? (
+        fft_hop(c, bp);
+        bp >= size ? bp = 0;
+      );
+      i += 1;
+    );
+    c += 1;
+    last_bp = bp;
+  );
+  buf_ptr = last_bp;
+  use_rs ? rs1_end(nch);
+  nch == 1 ? memcpy(COUT1, COUT0, n);
+  disp_cnt += n;
+  disp_cnt >= sr_i / 25 ? ( disp_cnt = 0; disp_due = 1; );
+);
+
+//@@UIFUNCS@@
+//@@UICODE@@
+
+// ---- control mapping (SunVox ctl values) + deferred-change flags
+function sv_apply() local(nbuf, nsr, nst)
+(
+  sv_exact = sv_prec < 0.5 || sv_prec >= 1.5;
+  ffm = sv_prec >= 1.5;
+  nsr = max(0, min(9, floor(sv_srate + 0.5)));
+  nst = sv_stereo >= 0.5;
+  nbuf = max(0, min(7, floor(sv_bufsz + 0.5)));
+  !setup_done ? ( ctl_srate = nsr; ctl_stereo = nst; ctl_buf = nbuf; changed = 7; );
+  nsr != ctl_srate ? ( ctl_srate = nsr; changed |= 2; );
+  nst != ctl_stereo ? ( ctl_stereo = nst; changed |= 1; );
+  nbuf != ctl_buf ? ( ctl_buf = nbuf; changed |= 4; );
+  ctl_overlap = max(0, min(2, floor(sv_overlap + 0.5)));
+  ctl_fb = max(0, min(32768, floor(sv_fb + 0.5)));
+  ctl_nr = max(0, min(32768, floor(sv_nr + 0.5)));
+  ctl_pg = max(0, min(32768, floor(sv_pg + 0.5)));
+  ctl_ap = max(0, min(32768, floor(sv_ap + 0.5)));
+  ctl_rf = max(0, min(32768, floor(sv_rf + 0.5)));
+  ctl_rp = max(0, min(32768, floor(sv_rp + 0.5)));
+  ctl_rpl = max(0, min(32768, floor(sv_rpl + 0.5)));
+  ctl_shift = max(0, min(8192, floor(sv_shift + 0.5)));
+  ctl_d1 = max(0, min(32768, floor(sv_d1 + 0.5)));
+  ctl_d2 = max(0, min(32768, floor(sv_d2 + 0.5)));
+  ctl_hp = max(0, min(32768, floor(sv_hp + 0.5)));
+  ctl_lp = max(0, min(32768, floor(sv_lp + 0.5)));
+  ctl_vol = max(0, min(32768, floor(sv_vol + 0.5)));
+  // the Hann window of the new frame size is built here (never in @sample) and copied in when the change is applied
+  (win_size != ctl_buf || win_exact != sv_exact + 2 * ffm) ? ( win_size = ctl_buf; win_exact = sv_exact + 2 * ffm; fft_make_window(WINN, 64 * (2 ^ ctl_buf)); changed |= 8; );
+  !setup_done ? ( sr_i = floor(srate + 0.5); fft_handle_changes(); setup_done = 1; );
+  // total delay in host frames: the module's frame (host-rate equivalent) + the internal block
+  lat_new = CHUNK + (RATES[ctl_srate] != sr_i ? floor(64 * (2 ^ ctl_buf) * sr_i / RATES[ctl_srate]) : 64 * (2 ^ ctl_buf));
+  sv_pdc >= 0.5 ? ( pdc_delay = lat_new; pdc_bot_ch = 0; pdc_top_ch = 2; ) : ( pdc_delay = 0; );
+);
+
+@slider
+sv_apply();
+
+@block
+ui_commit ? ( ui_commit = 0; sv_apply(); );
+
+@sample
+x0 = spl0; x1 = spl1;
+spl0 = COUT0[chunk_i]; spl1 = COUT1[chunk_i];
+CIN0[chunk_i] = sv_ftz(sv_f32(x0)); CIN1[chunk_i] = sv_ftz(sv_f32(x1));
+chunk_i += 1;
+chunk_i >= CHUNK ? ( fft_render(CHUNK); chunk_i = 0; );
+
+@gfx 640 520
+ui_frame();

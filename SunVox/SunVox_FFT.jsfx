@@ -1,0 +1,1260 @@
+desc:SunVox FFT (port)
+tags:fft spectral frequency shift sunvox
+//author: JSFX port for J. D., from SunVox library source psynths_fft.cpp (+ lib_dsp fft() / dsp_window_function, psynth_net resampler)
+//
+// Port of the SunVox "FFT" module (SunVox library (c) 2007-2025 Alexander Zolotov, WarmPlace.ru, MIT license -
+// see the notice at the end of this file). "FFT-based frequency transformator": the input is cut into frames of
+// 64..8192 samples (hop = frame, frame/2 or frame/4 with overlap off / 2x / 4x), every frame goes through a forward FFT,
+// a chain of spectrum manipulations, an inverse FFT and (with overlap) a Hann window + overlap-add. Output is therefore
+// delayed by one frame. Order of the spectrum stages, exactly as in SunVox:
+//   random frequency spread -> noise reduction -> phase gain -> all-pass -> random phase -> random phase (lite) ->
+//   frequency shift -> deform 1 -> deform 2 -> HP / LP cutoff -> volume.   Feedback adds the previous inverse-FFT
+//   result back into the next frame's input.
+//   Sample rate   8000..192000 Hz: the module works at this rate (the buffer length is in samples of THIS rate) and
+//                 is resampled from/to the host rate (SunVox's spline resampler pair; off when it equals the host rate)
+//   Channels      stereo / mono (mono processes the LEFT input only and sends it to both outputs)
+//   Buffer        64..8192 samples      Overlap  off / 2x / 4x (the 2x and 4x modes window the frames with Hann)
+//   Feedback 0..32768   Noise reduction 0..32768 (bins quieter than the level are zeroed)   Phase gain 16384 = unchanged,
+//   0 = zero phase (magnitudes only)   All-pass 0..32768 (rotates every bin's phase by w*2pi)
+//   Random frequency spread / Random phase / Random phase (lite): noise from SunVox's LCG (seed below)
+//   Freq shift -4096..+4096: shifts the spectrum by +-(buffer/2) bins at the extremes (a frequency shifter, not a pitch shifter)
+//   Deform1 (phase * bin number) / Deform2 (soft spectral compressor)   HP / LP cutoff (linear in frequency: 32768 = Nyquist of the module rate) / Volume 0..32768
+// SunVox seeds the random generator from the clock when the module is created: "Random seed" 0 does the same here
+// (each time playback starts); any other value makes the noise reproducible.
+// The input is treated as always present (as when SunVox's Input module feeds the FFT), so SunVox's silence
+// auto-stop never triggers. The module runs in blocks of 128 host frames: it hears its input one block late, and
+// "Report latency" tells REAPER (plugin delay compensation) the total delay: 128 + frame length (at the host rate).
+//
+// PRECISION (hidden slider; see NOTES.md): 0 = source order: every float32 operation emulated, matches an IEEE-strict
+// compile of psynths_fft.cpp bit for bit. 2 = official: the same, with the operation order of the official x86_64
+// SunVox binary (FFT butterflies, libmvec Hann window); matches the prebuilt sunvox.so (see NOTES.md for the few exceptions). 1 = fast: plain doubles + REAPER's native FFT
+// (about 1e-6 relative difference, inaudible). The two bit-exact modes cost far more CPU (the whole FFT is
+// emulated in float32).
+slider1:sv_srate=5<0,9,1{8000 Hz,11025 Hz,16000 Hz,22050 Hz,32000 Hz,44100 Hz,48000 Hz,88200 Hz,96000 Hz,192000 Hz}>-Sample rate
+slider2:sv_stereo=1<0,1,1{mono,stereo}>-Channels
+slider3:sv_bufsz=4<0,7,1{64,128,256,512,1024,2048,4096,8192}>-Buffer size (samples)
+slider4:sv_overlap=1<0,2,1{off,2x,4x}>-Buf overlap
+slider5:sv_fb=0<0,32768,1>-Feedback
+slider6:sv_nr=0<0,32768,1:sqr!=3>-Noise reduction
+slider7:sv_pg=16384<0,32768,1>-Phase gain (16384 = unchanged)
+slider8:sv_ap=0<0,32768,1>-All-pass filter
+slider9:sv_rf=0<0,32768,1:sqr!=3>-Random frequency spread
+slider10:sv_rp=0<0,32768,1:sqr!=3>-Random phase
+slider11:sv_rpl=0<0,32768,1:sqr!=3>-Random phase (lite)
+slider12:sv_shift=4096<0,8192,1>-Freq shift (-4096..4096)
+slider13:sv_d1=0<0,32768,1>-Deform1
+slider14:sv_d2=0<0,32768,1>-Deform2
+slider15:sv_hp=0<0,32768,1:sqr!=3>-HP cutoff
+slider16:sv_lp=32768<0,32768,1:sqr!=3>-LP cutoff
+slider17:sv_vol=32768<0,32768,1>-Volume
+slider18:sv_prec=1<0,2,1{bit-exact: source order (strict IEEE build),fast (double + native FFT),bit-exact: official SunVox x86_64 build (-ffast-math order)}>-Precision
+slider19:sv_seed=0<0,4294967295,1>-Random seed (0 = from clock)
+slider20:sv_pdc=1<0,1,1{off,on}>-Report latency (PDC)
+
+in_pin:left
+in_pin:right
+out_pin:left
+out_pin:right
+
+import sunvox_lib/sv_common.jsfx-inc
+import sunvox_lib/sv_synth.jsfx-inc
+
+@init
+// ---- memory layout
+TW_WPR = 0; TW_WPI_S = 16; TW_WPI_F = 32;                   // FFT twiddles per stage (mmax = 2^k)
+RATES = 48; FPR = 60;                                       // FPR: fft_phase_rotate per channel
+CHUNK = 128;                                                // internal block (host frames)
+BM = 8192;                                                  // max FFT frame
+B0 = 256; B1 = B0 + BM; C0 = B1 + BM; C1 = C0 + BM; FB0 = C1 + BM; FB1 = FB0 + BM;
+FR = FB1 + BM; FI = FR + BM; WIN = FI + BM; WINN = WIN + BM; TMP = WINN + BM;
+CIN0 = TMP + 2 * BM; CIN1 = CIN0 + 256; COUT0 = CIN1 + 256; COUT1 = COUT0 + 256;
+R1B0 = COUT1 + 256; R1B1 = R1B0 + 4096; R2B0 = R1B1 + 4096; R2B1 = R2B0 + 1024; R2D0 = R2B1 + 1024; R2D1 = R2D0 + 256;
+RS_T1 = R2D1 + 256; RS_T2 = RS_T1 + 16;                    // resampler input_buf_tail (4 per channel)
+ND = 200; DSP_IN = RS_T2 + 16; DSP_OUT = DSP_IN + ND; BANDIDX = DSP_OUT + ND; BIDMAX = 4100;
+UI = BANDIDX + BIDMAX; INVP = UI + 1000; WCP = INVP + 32; SMI = WCP + 700; SMO = SMI + ND; sv_memtop = SMO + ND;
+UV = UI; UMIN = UI + 100; UMAX = UI + 200; UDEF = UI + 300; UST = UI + 400; UT = UI + 500; UL = UI + 600; UU = UI + 700; UH = UI + 800; UF = UI + 900;
+freembuf(sv_memtop);
+memset(0, 0, sv_memtop);
+b_i = 0; loop(ND, SMI[b_i] = -120; SMO[b_i] = -120; b_i += 1; );
+UMIN[1]=0;UMAX[1]=9;UDEF[1]=5;UST[1]=1;UL[1]=1;
+UMIN[2]=0;UMAX[2]=1;UDEF[2]=1;UST[2]=1;UL[2]=2;
+UMIN[3]=0;UMAX[3]=7;UDEF[3]=4;UST[3]=1;UL[3]=3;
+UMIN[4]=0;UMAX[4]=2;UDEF[4]=1;UST[4]=1;UL[4]=4;
+UMIN[5]=0;UMAX[5]=32768;UDEF[5]=0;UST[5]=512;UL[5]=0;
+UMIN[6]=0;UMAX[6]=32768;UDEF[6]=0;UST[6]=512;UL[6]=0;
+UMIN[7]=0;UMAX[7]=32768;UDEF[7]=16384;UST[7]=512;UL[7]=0;
+UMIN[8]=0;UMAX[8]=32768;UDEF[8]=0;UST[8]=512;UL[8]=0;
+UMIN[9]=0;UMAX[9]=32768;UDEF[9]=0;UST[9]=512;UL[9]=0;
+UMIN[10]=0;UMAX[10]=32768;UDEF[10]=0;UST[10]=512;UL[10]=0;
+UMIN[11]=0;UMAX[11]=32768;UDEF[11]=0;UST[11]=512;UL[11]=0;
+UMIN[12]=0;UMAX[12]=8192;UDEF[12]=4096;UST[12]=32;UL[12]=0;
+UMIN[13]=0;UMAX[13]=32768;UDEF[13]=0;UST[13]=512;UL[13]=0;
+UMIN[14]=0;UMAX[14]=32768;UDEF[14]=0;UST[14]=512;UL[14]=0;
+UMIN[15]=0;UMAX[15]=32768;UDEF[15]=0;UST[15]=512;UL[15]=0;
+UMIN[16]=0;UMAX[16]=32768;UDEF[16]=32768;UST[16]=512;UL[16]=0;
+UMIN[17]=0;UMAX[17]=32768;UDEF[17]=32768;UST[17]=512;UL[17]=0;
+UMIN[18]=0;UMAX[18]=2;UDEF[18]=1;UST[18]=1;UL[18]=5;
+UMIN[19]=0;UMAX[19]=4294967295;UDEF[19]=0;UST[19]=1;UL[19]=0;
+UMIN[20]=0;UMAX[20]=1;UDEF[20]=1;UST[20]=1;UL[20]=6;
+INVP[0] = 0xa2; INVP[1] = 0xa2f9; INVP[2] = 0xa2f983; INVP[3] = 0xa2f9836e; INVP[4] = 0xf9836e4e; INVP[5] = 0x836e4e44;
+INVP[6] = 0x6e4e4415; INVP[7] = 0x4e441529; INVP[8] = 0x441529fc; INVP[9] = 0x1529fc27; INVP[10] = 0x29fc2757; INVP[11] = 0xfc2757d1;
+INVP[12] = 0x2757d1f5; INVP[13] = 0x57d1f534; INVP[14] = 0xd1f534dd; INVP[15] = 0xf534ddc0; INVP[16] = 0x34ddc0db; INVP[17] = 0xddc0db62;
+INVP[18] = 0xc0db6295; INVP[19] = 0xdb629599; INVP[20] = 0x6295993c; INVP[21] = 0x95993c43; INVP[22] = 0x993c4390; INVP[23] = 0x3c439041;
+WCP[0]=116456606575274;WCP[1]=205173384801946;WCP[2]=187650252909306;WCP[3]=186550472845994;WCP[4]=193126063580842;WCP[5]=168957229754857;WCP[6]=187930231362982;WCP[7]=191979240204975;
+WCP[8]=258018728651434;WCP[9]=187649984473770;WCP[10]=187649984473770;WCP[11]=187649984473770;WCP[12]=130479674530473;WCP[13]=253565904792427;WCP[14]=168957213039274;WCP[15]=262490863609430;
+WCP[16]=209641312807914;WCP[17]=112883193789098;WCP[18]=187649917348522;WCP[19]=187649984473770;WCP[20]=187649984473770;WCP[21]=187650252909226;WCP[22]=187649984539306;WCP[23]=187580996561578;
+WCP[24]=187649984473770;WCP[25]=187645685312170;WCP[26]=117285468154522;WCP[27]=252589889989222;WCP[28]=182428399021466;WCP[29]=188474571795162;WCP[30]=191767701547751;WCP[31]=187649695062698;
+WCP[32]=186275594671770;WCP[33]=205310894205290;WCP[34]=276731972463274;WCP[35]=280099492113322;WCP[36]=187650325261306;WCP[37]=187649980279466;WCP[38]=187649984473770;WCP[39]=187668304144810;
+WCP[40]=187649984473770;WCP[41]=187649984473770;WCP[42]=187649984473770;WCP[43]=187649984473770;WCP[44]=187649984473770;WCP[45]=192048031247018;WCP[46]=187654346615726;WCP[47]=187924862642858;
+WCP[48]=187924866575018;WCP[49]=187649984473769;WCP[50]=117276945329130;WCP[51]=187649984473770;WCP[52]=170056786553513;WCP[53]=183255964494442;WCP[54]=187718702901930;WCP[55]=186276466305706;
+WCP[56]=188754126892650;WCP[57]=112883193785065;WCP[58]=168704815326575;WCP[59]=186551550842473;WCP[60]=117281244423765;WCP[61]=187645488261803;WCP[62]=187374031760297;WCP[63]=274218203130522;
+WCP[64]=186477188978342;WCP[65]=187923776055705;WCP[66]=115906779462310;WCP[67]=112608047437497;WCP[68]=115819876623785;WCP[69]=187651058543525;WCP[70]=258092837812922;WCP[71]=187650005510826;
+WCP[72]=192323262282666;WCP[73]=258363467935470;WCP[74]=258092032770043;WCP[75]=188016470179515;WCP[76]=187649984473770;WCP[77]=187649967696554;WCP[78]=186550472844714;WCP[79]=187649984473770;
+WCP[80]=117264060425898;WCP[81]=209566124582570;WCP[82]=187649716038590;WCP[83]=187649984473770;WCP[84]=187649984473770;WCP[85]=187649984473770;WCP[86]=187649967696554;WCP[87]=187649984473770;
+WCP[88]=187649984473770;WCP[89]=187649984473770;WCP[90]=187649984473770;WCP[91]=187924862380714;WCP[92]=187650051582634;WCP[93]=187649984478122;WCP[94]=187650005445610;WCP[95]=205263646407338;
+WCP[96]=187924933683882;WCP[97]=187649984543402;WCP[98]=188750569908906;WCP[99]=187650051582638;WCP[100]=187648910731947;WCP[101]=187649984472746;WCP[102]=187649913170598;WCP[103]=187649967691433;
+WCP[104]=187649716038314;WCP[105]=187581260802729;WCP[106]=187649913170602;WCP[107]=258018728651430;WCP[108]=186550473108138;WCP[109]=117211379968682;WCP[110]=183251870836329;WCP[111]=187645689506474;
+WCP[112]=258001548782186;WCP[113]=187714413177514;WCP[114]=187654280488618;WCP[115]=200843314182827;WCP[116]=275881497636522;WCP[117]=187667164605034;WCP[118]=258069110648794;WCP[119]=258843650730671;
+WCP[120]=170057458674361;WCP[121]=118174849083050;WCP[122]=168958218577338;WCP[123]=252537540008682;WCP[124]=187651393689259;WCP[125]=187648965192378;WCP[126]=186206869941181;WCP[127]=188461733017261;
+WCP[128]=187924924229529;WCP[129]=170040617507438;WCP[130]=187919208458902;WCP[131]=170058016531934;WCP[132]=187645622331994;WCP[133]=118307737483947;WCP[134]=188680772430506;WCP[135]=236029486258858;
+WCP[136]=120304627527081;WCP[137]=168936543529641;WCP[138]=187357841746346;WCP[139]=186201439573674;WCP[140]=275605192600218;WCP[141]=187649997142954;WCP[142]=258023023619758;WCP[143]=192065211920062;
+WCP[144]=259393186343659;WCP[145]=258018812542638;WCP[146]=187651129518762;WCP[147]=187651125407674;WCP[148]=205603283315435;WCP[149]=192340092956399;WCP[150]=205247543503786;WCP[151]=206411828800427;
+WCP[152]=263791182539771;WCP[153]=281474687236794;WCP[154]=187649984823295;WCP[155]=187649984473770;WCP[156]=187649984473770;WCP[157]=187645689506474;WCP[158]=187649984473770;WCP[159]=187645622397610;
+WCP[160]=187649913105002;WCP[161]=187564085127594;WCP[162]=186550468651674;WCP[163]=187649984473770;WCP[164]=170036323326554;WCP[165]=187631461362330;WCP[166]=192069795228266;WCP[167]=183182933010794;
+WCP[168]=187649984473770;WCP[169]=187649984473770;WCP[170]=187649984473770;WCP[171]=187649984473770;WCP[172]=187649984473770;WCP[173]=187649984473770;WCP[174]=187649984473770;WCP[175]=187649984473770;
+WCP[176]=187649984473770;WCP[177]=187649984473770;WCP[178]=187649984473770;WCP[179]=187649984473770;WCP[180]=187649984473770;WCP[181]=187649984473770;WCP[182]=187649984473770;WCP[183]=187649984473770;
+WCP[184]=187649984473770;WCP[185]=187649984473770;WCP[186]=187649984473770;WCP[187]=187649984473771;WCP[188]=187651058216618;WCP[189]=187649984473770;WCP[190]=187654279445162;WCP[191]=187649984539306;
+WCP[192]=187649984539386;WCP[193]=187649984473786;WCP[194]=187649984752302;WCP[195]=187654279522986;WCP[196]=187650252909226;WCP[197]=187651058215594;WCP[198]=187649984735978;WCP[199]=275885792602794;
+WCP[200]=187649988668074;WCP[201]=187924862380970;WCP[202]=187649984473770;WCP[203]=187649984473770;WCP[204]=183251937963690;WCP[205]=187581264734890;WCP[206]=183251937962666;WCP[207]=170057798429354;
+WCP[208]=187576970029738;WCP[209]=187653205682858;WCP[210]=187649984473770;WCP[211]=187649983421098;WCP[212]=187581264997034;WCP[213]=187648910730922;WCP[214]=187649984473770;WCP[215]=117281239247514;
+WCP[216]=187649984408154;WCP[217]=183251921118886;WCP[218]=174455576504682;WCP[219]=187650256774826;WCP[220]=186532218956394;WCP[221]=187375089789610;WCP[222]=187649984407978;WCP[223]=135148304263834;
+WCP[224]=187645689505449;WCP[225]=187649778952602;WCP[226]=192099571378854;WCP[227]=205259350321818;WCP[228]=117211647355561;WCP[229]=187649963502250;WCP[230]=117285535245994;WCP[231]=188474633923241;
+WCP[232]=240426794266265;WCP[233]=187667186084586;WCP[234]=170062071376550;WCP[235]=258018711890602;WCP[236]=205259350334122;WCP[237]=205226060212714;WCP[238]=259118256007850;WCP[239]=187662883270329;
+WCP[240]=169786124922598;WCP[241]=188771036983225;WCP[242]=209640218340009;WCP[243]=165316422708906;WCP[244]=170052715981463;WCP[245]=188956808944297;WCP[246]=192030917945070;WCP[247]=257936049806238;
+WCP[248]=187662449864350;WCP[249]=210670991354474;WCP[250]=117280967680919;WCP[251]=257971227814591;WCP[252]=187649967762346;WCP[253]=117282309762479;WCP[254]=271217167276650;WCP[255]=187578307926759;
+WCP[256]=113154781325734;WCP[257]=117006360995498;WCP[258]=253620951542598;WCP[259]=169697226712745;WCP[260]=184617484786362;WCP[261]=117280166276603;WCP[262]=199657374789289;WCP[263]=187581198129838;
+WCP[264]=275815999383206;WCP[265]=252521237620394;WCP[266]=117280988682858;WCP[267]=187713403401706;WCP[268]=168975466669734;WCP[269]=117006307867307;WCP[270]=184080597215914;WCP[271]=187632535137962;
+WCP[272]=187374834984302;WCP[273]=183239051931110;WCP[274]=187648843639385;WCP[275]=117000993663658;WCP[276]=183233667574442;WCP[277]=187632804538793;WCP[278]=187649980275366;WCP[279]=183183197497770;
+WCP[280]=186532940655274;WCP[281]=186477436298602;WCP[282]=169970488470186;WCP[283]=182151285467814;WCP[284]=258087180003750;WCP[285]=200844459813547;WCP[286]=209657465055918;WCP[287]=258293628578478;
+WCP[288]=259136493890218;WCP[289]=187651058215850;WCP[290]=205517052881642;WCP[291]=188749496118190;WCP[292]=275611183197930;WCP[293]=206341682228906;WCP[294]=258035929492394;WCP[295]=192117824207610;
+WCP[296]=187654346616554;WCP[297]=188749496119034;WCP[298]=192324004735662;WCP[299]=187649984475050;WCP[300]=187651063721706;WCP[301]=187924862463978;WCP[302]=205246554618538;WCP[303]=275628381093550;
+WCP[304]=193496793923259;WCP[305]=188755221409450;WCP[306]=280302176681962;WCP[307]=210005289512638;WCP[308]=209920804519919;WCP[309]=263877350587387;WCP[310]=281474976710334;WCP[311]=187649990066175;
+WCP[312]=187649984473770;WCP[313]=187649984490154;WCP[314]=187650001267370;WCP[315]=187649984473770;WCP[316]=187649984473770;WCP[317]=187649984473786;WCP[318]=187632804604586;WCP[319]=187649984473706;
+WCP[320]=187649984473770;WCP[321]=187649984473770;WCP[322]=187649980279466;WCP[323]=187649984469674;WCP[324]=187649983425194;WCP[325]=187649648925350;WCP[326]=117262718233258;WCP[327]=112882119977578;
+WCP[328]=187581264991653;WCP[329]=170057781635754;WCP[330]=187374032819622;WCP[331]=183251937962666;WCP[332]=117211379903126;WCP[333]=165316153485722;WCP[334]=111779364842154;WCP[335]=209713504168602;
+WCP[336]=206363430678442;WCP[337]=187644615764649;WCP[338]=187649963484570;WCP[339]=187649984473770;WCP[340]=187649984473770;WCP[341]=187649984473770;WCP[342]=187649984473770;WCP[343]=187649984473770;
+WCP[344]=187649984473770;WCP[345]=187649984473770;WCP[346]=187649984473770;WCP[347]=187649984473770;WCP[348]=187649984473770;WCP[349]=187649984473770;WCP[350]=187649984473770;WCP[351]=187649984473770;
+WCP[352]=187649984473770;WCP[353]=187649984473770;WCP[354]=187649984473770;WCP[355]=187649984473770;WCP[356]=187649984473770;WCP[357]=187649984473770;WCP[358]=187649984473770;WCP[359]=187649984473770;
+WCP[360]=187649984473770;WCP[361]=187649984473770;WCP[362]=187649984472746;WCP[363]=187649984473770;WCP[364]=187649984473770;WCP[365]=187649984473770;WCP[366]=187649984473770;WCP[367]=187649984473770;
+WCP[368]=187649984473770;WCP[369]=187649984473770;WCP[370]=187649984473770;WCP[371]=187649984473770;WCP[372]=187649984473770;WCP[373]=187649984473770;WCP[374]=187649984473770;WCP[375]=187649984473770;
+WCP[376]=187649984473770;WCP[377]=192048030984874;WCP[378]=192048030984874;WCP[379]=187649984474858;WCP[380]=187925130816170;WCP[381]=187649984473770;WCP[382]=187654279441066;WCP[383]=187651058215594;
+WCP[384]=205517333637818;WCP[385]=258023090727594;WCP[386]=258363399862954;WCP[387]=188818215594730;WCP[388]=187924866575035;WCP[389]=187650001250986;WCP[390]=188766677084842;WCP[391]=192052393062334;
+WCP[392]=187651059264490;WCP[393]=188750569843371;WCP[394]=262416792005310;WCP[395]=187667164343034;WCP[396]=187654279441066;WCP[397]=192116750462650;WCP[398]=187654279441066;WCP[399]=187649984473774;
+WCP[400]=188750569843370;WCP[401]=187649984473770;WCP[402]=205242170519210;WCP[403]=187649984735982;WCP[404]=187718703950522;WCP[405]=187649984473770;WCP[406]=187649984473834;WCP[407]=187649984473770;
+WCP[408]=187667164342954;WCP[409]=187649988668074;WCP[410]=258018728651434;WCP[411]=187649984474794;WCP[412]=183251937962666;WCP[413]=187649984211626;WCP[414]=117281240296122;WCP[415]=186550467537322;
+WCP[416]=170057714543274;WCP[417]=187644615764330;WCP[418]=187648910469550;WCP[419]=187654262598315;WCP[420]=187649984473770;WCP[421]=187649984473770;WCP[422]=188748421311146;WCP[423]=187633073040042;
+WCP[424]=187580191255194;WCP[425]=187645688457898;WCP[426]=187924858186410;WCP[427]=187648910731946;WCP[428]=117280095250858;WCP[429]=187649984211370;WCP[430]=170057798429350;WCP[431]=187649980279466;
+WCP[432]=187649984211562;WCP[433]=135148303198886;WCP[434]=169782853413546;WCP[435]=117264061471146;WCP[436]=187649984457386;WCP[437]=187564080933546;WCP[438]=187580192037530;WCP[439]=187580174473706;
+WCP[440]=112883193785002;WCP[441]=187649984540586;WCP[442]=187650000988842;WCP[443]=240426542343854;WCP[444]=187375039457958;WCP[445]=187648910715306;WCP[446]=187649984473766;WCP[447]=187649980279466;
+WCP[448]=187649984477850;WCP[449]=186550472846074;WCP[450]=168958286801578;WCP[451]=187649984473770;WCP[452]=186825333959358;WCP[453]=205517048157869;WCP[454]=182151352592746;WCP[455]=117349955578534;
+WCP[456]=99757839985322;WCP[457]=170056456252074;WCP[458]=183457894017430;WCP[459]=187443821913962;WCP[460]=183251937962665;WCP[461]=200844123989690;WCP[462]=187631735057062;WCP[463]=192048030919338;
+WCP[464]=183166055377578;WCP[465]=183526815869354;WCP[466]=174455848921770;WCP[467]=187911909321130;WCP[468]=133825433348782;WCP[469]=275541125675685;WCP[470]=187718993292202;WCP[471]=116524235528874;
+WCP[472]=188681851152102;WCP[473]=187701503105642;WCP[474]=118655898528406;WCP[475]=256906331864997;WCP[476]=187649984671417;WCP[477]=186550204406250;WCP[478]=188749501409706;WCP[479]=187924863773690;
+WCP[480]=256913786186425;WCP[481]=118312117381818;WCP[482]=205247804517819;WCP[483]=187586897930934;WCP[484]=169784011058617;WCP[485]=169714150431327;WCP[486]=187650072340150;WCP[487]=186550472583098;
+WCP[488]=187632821398426;WCP[489]=241460825418153;WCP[490]=187667969649258;WCP[491]=170045936851370;WCP[492]=186892660092778;WCP[493]=261318403354281;WCP[494]=253334060445530;WCP[495]=177964848686490;
+WCP[496]=187375107615207;WCP[497]=187667232565914;WCP[498]=258018979310503;WCP[499]=188749478538922;WCP[500]=187559437838777;WCP[501]=186270162003690;WCP[502]=188461664877225;WCP[503]=99941382728346;
+WCP[504]=182202619569833;WCP[505]=170796578941350;WCP[506]=94192295919195;WCP[507]=187649980360086;WCP[508]=187559990434474;WCP[509]=113157266303653;WCP[510]=187920563025502;WCP[511]=187353358068138;
+WCP[512]=164817854698919;WCP[513]=174111974664826;WCP[514]=118358470470057;WCP[515]=169228802684521;WCP[516]=186274521455257;WCP[517]=165659735119785;WCP[518]=187923801221466;WCP[519]=117010389968490;
+WCP[520]=205225791776366;WCP[521]=186481753384618;WCP[522]=234516327870122;WCP[523]=256854703118058;WCP[524]=187722646592123;WCP[525]=192867363956409;WCP[526]=99671929940629;WCP[527]=205242182773483;
+WCP[528]=253899838237355;WCP[529]=170056724736681;WCP[530]=187443477898859;WCP[531]=187582404795046;WCP[532]=183251651647913;WCP[533]=112059545659866;WCP[534]=183182144809579;WCP[535]=240374734563758;
+WCP[536]=182129855473051;WCP[537]=112612677168122;WCP[538]=113156981174105;WCP[539]=187650068315626;WCP[540]=182977122969513;WCP[541]=183251950299830;WCP[542]=187373848000938;WCP[543]=118100502162090;
+WCP[544]=95286360455850;WCP[545]=187581247957354;WCP[546]=186252760882858;WCP[547]=186463494514025;WCP[548]=183527084223462;WCP[549]=169729954851498;WCP[550]=99683667712362;WCP[551]=99740606441130;
+WCP[552]=188680508119702;WCP[553]=165589958699690;WCP[554]=117280904747625;WCP[555]=98499281186474;WCP[556]=99344030803882;WCP[557]=187649983425193;WCP[558]=187648893954473;WCP[559]=188457441469802;
+WCP[560]=99687913395882;WCP[561]=169971608622486;WCP[562]=183178902530666;WCP[563]=111696423787178;WCP[564]=183251933424041;WCP[565]=187373743151785;WCP[566]=187644548322922;WCP[567]=99396992019046;
+WCP[568]=187649913170346;WCP[569]=187302070085290;WCP[570]=187632736381334;WCP[571]=187925130795365;WCP[572]=258036730604202;WCP[573]=187651063479978;WCP[574]=205310906772138;WCP[575]=187649984539566;
+WCP[576]=205310957169327;WCP[577]=192065215064826;WCP[578]=206342772731546;WCP[579]=187667432783855;WCP[580]=258310786427882;WCP[581]=188749785508586;WCP[582]=187649984473770;WCP[583]=187924863429610;
+WCP[584]=187650001316522;WCP[585]=187924862647210;WCP[586]=262417854410411;WCP[587]=192052326214314;WCP[588]=206341682146987;WCP[589]=187650252909230;WCP[590]=187654549187306;WCP[591]=187650006493882;
+WCP[592]=187667231517354;WCP[593]=187924862708410;WCP[594]=210756912791470;WCP[595]=258023024684735;WCP[596]=205517048425467;WCP[597]=187649988930538;WCP[598]=258087469099691;WCP[599]=187999223196654;
+WCP[600]=205329433012970;WCP[601]=193151838698155;WCP[602]=188835412307899;WCP[603]=258036244085675;WCP[604]=187667453751211;WCP[605]=276780286979818;WCP[606]=188749512961786;WCP[607]=189041641962154;
+WCP[608]=192116835396266;WCP[609]=206414701116154;WCP[610]=263590710853291;WCP[611]=189042644660218;WCP[612]=187655438385131;WCP[613]=206341703117818;WCP[614]=188753792121578;WCP[615]=209662027410431;
+WCP[616]=276728748113839;WCP[617]=188839695657918;WCP[618]=206707829419007;WCP[619]=187740245899966;WCP[620]=262778643283707;WCP[621]=263533824228030;WCP[622]=275632456645294;WCP[623]=281474976710655;
+WCP[624]=281474972516351;WCP[625]=187926293774335;WCP[626]=187924862380714;WCP[627]=187651343428267;WCP[628]=187718703950506;WCP[629]=187649984539562;WCP[630]=187650051586730;WCP[631]=187718720728746;
+WCP[632]=187649984473770;WCP[633]=187649984473770;WCP[634]=187649984473770;WCP[635]=187649984473770;WCP[636]=187649984473770;WCP[637]=187649984473770;WCP[638]=187632804604586;WCP[639]=187649984473770;
+WCP[640]=187649984473754;WCP[641]=117280971860650;WCP[642]=187649984473770;WCP[643]=183251937962666;WCP[644]=187649984473770;WCP[645]=187648893954730;WCP[646]=187649984473766;WCP[647]=117281240295082;
+WCP[648]=187649984473770;WCP[649]=187649984473770;WCP[650]=187649917364906;WCP[651]=187649967696554;WCP[652]=187649983425193;WCP[653]=187649984457385;WCP[654]=187357926696618;WCP[655]=117280971860650;
+WCP[656]=117276945066342;WCP[657]=169971827780266;WCP[658]=187649984473514;WCP[659]=186546177616550;WCP[660]=187649916250778;WCP[661]=187649984473705;WCP[662]=186550472583834;WCP[663]=117279898117786;
+WCP[664]=187649917363881;WCP[665]=187632800410010;WCP[666]=182147057625510;WCP[667]=165569557342809;WCP[668]=116176358906534;WCP[669]=183166038551194;WCP[670]=187649984468582;WCP[671]=111714891109994;
+WCP[672]=169778625555094;WCP[673]=280014619343274;WCP[674]=280285181291499;WCP[675]=259398554267323;WCP[676]=187650002649087;WCP[677]=187648910731942;WCP[678]=117264060426922;WCP[679]=187627435878742;
+ui_sc = 1; ui_lastid = 0; ui_act = 0; ui_drag = 0; ui_commit = 0;
+gfx_ext_retina = 1;
+TW_WPR[0]=-8388608*(2^(-22));TW_WPI_S[0]=12303662*(2^(-47));TW_WPI_F[0]=12303662*(2^(-47));
+TW_WPR[1]=-16777215*(2^(-24));TW_WPI_S[1]=-8388608*(2^(-23));TW_WPI_F[1]=-8388608*(2^(-23));
+TW_WPR[2]=-9827867*(2^(-25));TW_WPI_S[2]=-11863283*(2^(-24));TW_WPI_F[2]=-11863283*(2^(-24));
+TW_WPR[3]=-10216716*(2^(-27));TW_WPI_S[3]=-12840726*(2^(-25));TW_WPI_F[3]=-12840726*(2^(-25));
+TW_WPR[4]=-10315824*(2^(-29));TW_WPI_S[4]=-13092290*(2^(-26));TW_WPI_F[4]=-13092290*(2^(-26));
+TW_WPR[5]=-10340721*(2^(-31));TW_WPI_S[5]=-13155638*(2^(-27));TW_WPI_F[5]=-13155638*(2^(-27));
+TW_WPR[6]=-10346953*(2^(-33));TW_WPI_S[6]=-13171504*(2^(-28));TW_WPI_F[6]=-13171504*(2^(-28));
+TW_WPR[7]=-10348511*(2^(-35));TW_WPI_S[7]=-13175472*(2^(-29));TW_WPI_F[7]=-13175472*(2^(-29));
+TW_WPR[8]=-10348901*(2^(-37));TW_WPI_S[8]=-13176464*(2^(-30));TW_WPI_F[8]=-13176464*(2^(-30));
+TW_WPR[9]=-10348998*(2^(-39));TW_WPI_S[9]=-13176712*(2^(-31));TW_WPI_F[9]=-13176712*(2^(-31));
+TW_WPR[10]=-10349023*(2^(-41));TW_WPI_S[10]=-13176774*(2^(-32));TW_WPI_F[10]=-13176774*(2^(-32));
+TW_WPR[11]=-10349029*(2^(-43));TW_WPI_S[11]=-13176790*(2^(-33));TW_WPI_F[11]=-13176790*(2^(-33));
+TW_WPR[12]=-10349031*(2^(-45));TW_WPI_S[12]=-13176794*(2^(-34));TW_WPI_F[12]=-13176794*(2^(-34));
+TW_WPR[13]=-10349031*(2^(-47));TW_WPI_S[13]=-13176795*(2^(-35));TW_WPI_F[13]=-13176795*(2^(-35));
+TW_WPR[14]=-10349031*(2^(-49));TW_WPI_S[14]=-13176795*(2^(-36));TW_WPI_F[14]=-13176795*(2^(-36));
+TW_WPR[15]=-10349031*(2^(-51));TW_WPI_S[15]=-13176795*(2^(-37));TW_WPI_F[15]=-13176795*(2^(-37));
+TW_WPR[16]=-10349031*(2^(-53));TW_WPI_S[16]=-13176795*(2^(-38));TW_WPI_F[16]=-13176795*(2^(-38));
+RATES[0] = 8000; RATES[1] = 11025; RATES[2] = 16000; RATES[3] = 22050; RATES[4] = 32000; RATES[5] = 44100;
+RATES[6] = 48000; RATES[7] = 88200; RATES[8] = 96000; RATES[9] = 192000;
+sr_i = floor(srate + 0.5);
+F_2_3 = 11184811 * (2 ^ (-24));                              // (float)(1.0f / 1.5f)
+PI_F = 13176795 * (2 ^ (-22));                               // (float)M_PI
+TP = 2 * $pi;
+noise_seed = sv_seed >= 1 ? floor(sv_seed) : floor(time_precise() * 1000000) - floor(time_precise() * 1000000 / 4294967296) * 4294967296;
+buf_size = 1024; buf_ptr = 0; changed = 7; setup_done = 0; use_rs = 0; rs_created = 0; rs_inrate = 0;
+win_size = -1; disp_due = 0; disp_cnt = 0; disp_new = 0; chunk_i = 0; latency = 0;
+ext_noinit = 0;
+
+// ---- glibc cosf() (s_cosf.c, same algorithm / table as svs_sinf in sv_synth.jsfx-inc), result rounded to float32
+function svs_cosf(y) local(x, s, ay, r, n, x2, x3, x4, x6, x7, c, c1, c2, s1, sg)
+(
+  sv_exact ? (
+    ay = abs(y);
+    ay < 0.75 ? (
+      ay < 0.000244140625 ? 1 : (
+        x2 = y * y; x4 = x2 * x2; c2 = SVS_C3 + x2 * SVS_C4;
+        c1 = 1 + x2 * SVS_C1; x6 = x4 * x2; c = c1 + x4 * SVS_C2;
+        sv_f32(c + x6 * c2);
+      );
+    ) : ay < 120 ? (
+      r = y * SVS_HPIINV;
+      n = floor(((r < 0 ? ceil(r) : floor(r)) + 8388608) / 16777216);
+      x = y - n * SVS_HPI;
+      n = n - floor(n / 4) * 4;
+      x2 = x * x;
+      (n & 1) == 0 ? (                                   // cosine polynomial (sinf_poly with n ^ 1 odd), table by n & 2
+        sg = n == 2 ? -1 : 1;
+        x4 = x2 * x2;
+        c2 = sg * SVS_C3 + x2 * (sg * SVS_C4);
+        c1 = sg + x2 * (sg * SVS_C1);
+        x6 = x4 * x2; c = c1 + x4 * (sg * SVS_C2);
+        sv_f32(c + x6 * c2);
+      ) : (                                              // sine polynomial of x * sign[n & 3] (n = 1: -1, n = 3: +1)
+        sg = n == 1 ? -1 : 1;
+        x = x * sg;
+        x3 = x * x2; s1 = SVS_S2 + x2 * SVS_S3;
+        x7 = x3 * x2; s = x + x3 * SVS_S1;
+        sv_f32(s + x7 * s1);
+      );
+    ) : sv_f32(cos(y));
+  ) : cos(y);
+);
+// ---- glibc sinf/cosf for |y| >= 120 (reduce_large(): 4/pi table, exact 32x96-bit multiply, done here in 16-bit limbs)
+function svs_mul32(a, b) local(ah, al, bh, bl, mid, lo, c)           // a, b < 2^32 -> m_hi:m_lo
+(
+  ah = floor(a / 65536); al = a - ah * 65536; bh = floor(b / 65536); bl = b - bh * 65536;
+  mid = ah * bl + al * bh;
+  lo = al * bl + (mid - floor(mid / 65536) * 65536) * 65536;
+  c = floor(lo / 4294967296); m_lo = lo - c * 4294967296;
+  m_hi = ah * bh + floor(mid / 65536) + c;
+);
+function svs_large(y, iscos) local(ay, e, m24, eb, idx, sh, xi, a0, a4, a8, p0, h2, r1h, lo2, c, hi2, n, hi3, q, s, x, x2, x3, x4, x6, x7, c1, c2, s1, sg, nn)
+(
+  ay = abs(y);
+  e = floor(log(ay) / log(2)); 2 ^ e > ay ? e -= 1; 2 ^ (e + 1) <= ay ? e += 1;
+  m24 = ay * (2 ^ (23 - e)); eb = e + 127;
+  idx = floor(eb / 8); idx = idx - floor(idx / 16) * 16; sh = eb - floor(eb / 8) * 8;
+  xi = m24 * (2 ^ sh);
+  a0 = INVP[idx]; a4 = INVP[idx + 4]; a8 = INVP[idx + 8];
+  svs_mul32(xi, a0); p0 = m_lo;
+  svs_mul32(xi, a8); h2 = m_hi;
+  svs_mul32(xi, a4); r1h = m_hi;
+  lo2 = h2 + m_lo; c = lo2 >= 4294967296 ? 1 : 0; lo2 -= c * 4294967296;
+  hi2 = p0 + r1h + c; hi2 -= floor(hi2 / 4294967296) * 4294967296;
+  n = hi2 + 536870912; n -= floor(n / 4294967296) * 4294967296; n = floor(n / 1073741824);
+  hi3 = hi2 - n * 1073741824; hi3 -= floor(hi3 / 4294967296) * 4294967296; hi3 >= 2147483648 ? hi3 -= 4294967296;
+  x = (hi3 * 4294967296 + lo2) * (SVS_HPI * (2 ^ -62));
+  q = (n + (y < 0 ? 1 : 0)) & 3; s = (q == 1 || q == 2) ? -1 : 1; sg = q >= 2 ? -1 : 1;
+  nn = iscos ? 1 - (n & 1) : (n & 1);                                           // 0: sine polynomial, 1: cosine polynomial
+  x2 = x * x;
+  nn == 0 ? (
+    x = x * s; x3 = x * x2; s1 = SVS_S2 + x2 * SVS_S3;
+    x7 = x3 * x2; s = x + x3 * SVS_S1;
+    sv_f32(s + x7 * s1);
+  ) : (
+    x4 = x2 * x2; c2 = sg * SVS_C3 + x2 * (sg * SVS_C4);
+    c1 = sg + x2 * (sg * SVS_C1); x6 = x4 * x2; c = c1 + x4 * (sg * SVS_C2);
+    sv_f32(c + x6 * c2);
+  );
+);
+// float32 rounding that is also active in fast mode (3 flops; ties are not treated)
+function fq(x) local(c) ( sv_exact ? sv_f32(x) : (c = x * 536870913; c - (c - x)); );
+function fsin(x) ( sv_exact ? (abs(x) >= 120 ? svs_large(x, 0) : svs_sinf(x)) : sin(x); );
+function fcos(x) ( sv_exact ? (abs(x) >= 120 ? svs_large(x, 1) : svs_cosf(x)) : cos(x); );
+// C fmod(x, y) for y > 0, exact (q * y by Dekker splitting), result is a double
+function svs_fmod(x, y) local(q, ax, ch, yh, yl, r, k, sgn)
+(
+  sgn = x < 0 ? -1 : 1; ax = abs(x);
+  q = floor(ax / y);
+  ch = y * 134217729; yh = ch - (ch - y); yl = y - yh;
+  k = 0;
+  r = (ax - q * yh) - q * yl;
+  while ((r < 0 || r >= y) && k < 3) (
+    r < 0 ? q -= 1 : q += 1;
+    r = (ax - q * yh) - q * yl;
+    k += 1;
+  );
+  r * sgn;
+);
+// pseudo_random(&noise_seed): 0..32767
+function fft_rnd() ( noise_seed = sv_lcg_next(noise_seed); floor(noise_seed / 65536) & 32767; );
+
+// ---- lib_dsp do_fft<float>( flags, fi = FI, fr = FR, size ): Numerical Recipes style (inv = 0: forward, 1: inverse)
+function fft_do(size, inv) local(size2, i, j, k, t, mmax, istep, st, wpr, wpi, wpr1, wr, wi, wt, m, jj, a, b, fri, fii, tr, ti, scale)
+(
+  size2 = size / 2;
+  i = 1; j = size2;
+  while (i < size - 1) (
+    i < j ? (
+      t = FR[j]; FR[j] = FR[i]; FR[i] = t;
+      t = FI[j]; FI[j] = FI[i]; FI[i] = t;
+    );
+    k = size2;
+    while (k <= j) ( j -= k; k = floor(k / 2); );
+    j += k;
+    i += 1;
+  );
+  mmax = 1; st = 0;
+  while (mmax < size) (
+    istep = mmax * 2;
+    wpr = TW_WPR[st];
+    wpi = ffm ? TW_WPI_F[st] : TW_WPI_S[st];
+    inv ? wpi = -wpi;
+    wpr1 = sv_f32(1 + wpr);
+    wr = 1; wi = 0;
+    m = 0;
+    loop(mmax,
+      i = m;
+      ffm ? (
+        // official x86_64 build (gcc -O3 -ffast-math): fr[j] = (fr[i] + wi*fi[j]) - wr*fr[j];
+        // fr[i] = (fr[i] + wr*fr[j]) - wi*fi[j]; recurrence wi = wi*(1+wpr) + wr*wpi
+        while (i < size) (
+          jj = i + mmax;
+          a = FR[jj]; b = FI[jj]; fri = FR[i]; fii = FI[i];
+          ti = sv_f32(sv_f32(wr * b) + sv_f32(wi * a));
+          FR[jj] = sv_f32(sv_f32(fri + sv_f32(wi * b)) - sv_f32(wr * a));
+          FI[jj] = sv_f32(fii - ti);
+          FR[i] = sv_f32(sv_f32(fri + sv_f32(wr * a)) - sv_f32(wi * b));
+          FI[i] = sv_f32(fii + ti);
+          i += istep;
+        );
+        wt = wr;
+        wr = sv_f32(sv_f32(sv_f32(wt * wpr) - sv_f32(wi * wpi)) + wt);
+        wi = sv_f32(sv_f32(wi * wpr1) + sv_f32(wt * wpi));
+      ) : (
+        while (i < size) (
+          jj = i + mmax;
+          a = FR[jj]; b = FI[jj]; fri = FR[i]; fii = FI[i];
+          tr = sv_f32(sv_f32(wr * a) - sv_f32(wi * b));
+          ti = sv_f32(sv_f32(wr * b) + sv_f32(wi * a));
+          FR[jj] = sv_f32(fri - tr);
+          FI[jj] = sv_f32(fii - ti);
+          FR[i] = sv_f32(fri + tr);
+          FI[i] = sv_f32(fii + ti);
+          i += istep;
+        );
+        wt = wr;
+        wr = sv_f32(wr + sv_f32(sv_f32(wt * wpr) - sv_f32(wi * wpi)));
+        wi = sv_f32(wi + sv_f32(sv_f32(wt * wpi) + sv_f32(wi * wpr)));
+      );
+      m += 1;
+    );
+    mmax = istep; st += 1;
+  );
+  inv ? (                                            // x * (1/size): exact (power of two); only fr is used afterwards
+    scale = 1 / size; i = 0;
+    loop(size, FR[i] = sv_ftz(FR[i] * scale); i += 1; );
+  );
+);
+// fast mode: REAPER's native FFT (unnormalised; permuted order -> fft_permute)
+function fft_native(size, inv) local(i, scale)
+(
+  i = 0;
+  inv ? (
+    loop(size, TMP[2 * i] = FR[i]; TMP[2 * i + 1] = -FI[i]; i += 1; );   // conjugate input: forward FFT of conj = conj(inverse)
+    fft(TMP, size); fft_permute(TMP, size);
+    scale = 1 / size; i = 0;
+    loop(size, FR[i] = TMP[2 * i] * scale; i += 1; );
+  ) : (
+    loop(size, TMP[2 * i] = FR[i]; TMP[2 * i + 1] = 0; i += 1; );
+    fft(TMP, size); fft_permute(TMP, size);
+    i = 0;
+    loop(size, FR[i] = TMP[2 * i]; FI[i] = TMP[2 * i + 1]; i += 1; );
+  );
+);
+
+// Hann window table for a frame size: dsp_window_function( win, size, dsp_win_fn_hann )  v = sinf( M_PI * i / size2 ); v *= v
+// The official x86_64 build vectorises this loop (-ffast-math) with libmvec's _ZGVbN4v_sinf, which differs from the scalar
+// sinf in the last bit for about 20% of the entries: precision 2 applies a table of float steps (2 bits per entry, made
+// by tools/build_fft.py from this machine's libmvec) to the sinf value.
+function svs_nudge(v, d) local(a, sg, e)
+(
+  a = abs(v); sg = v < 0 ? -1 : 1;
+  while (d > 0) (
+    e = floor(log(a) / log(2)); 2 ^ e > a ? e -= 1; 2 ^ (e + 1) <= a ? e += 1;
+    a += 2 ^ (e - 23); d -= 1;
+  );
+  while (d < 0) (
+    e = floor(log(a) / log(2)); 2 ^ e > a ? e -= 1; 2 ^ (e + 1) <= a ? e += 1;
+    a -= (a == 2 ^ e) ? 2 ^ (e - 24) : 2 ^ (e - 23); d += 1;
+  );
+  sg * a;
+);
+function fft_make_window(dst, size) local(i, v, s2, j, k, w, d)
+(
+  s2 = size - 1; i = 0;
+  loop(size,
+    v = fsin(sv_f32($pi * i / s2));
+    ffm && sv_exact ? (
+      j = size - 64 + i; k = floor(j / 24); w = WCP[k];
+      d = floor(w / (4 ^ (j - 24 * k))); d = d - 4 * floor(d / 4) - 2;
+      d != 0 ? v = svs_nudge(v, d);
+    );
+    dst[i] = sv_f32(v * v);
+    i += 1;
+  );
+);
+
+// ---- SunVox stream resamplers (psynth_net.cpp): resamp1 = module rate -> host (mode 0), resamp2 = host -> module rate (mode 1)
+function rs_reset1() ( R1_PTR = 4 * 65536; memset(RS_T1, 0, 16); );
+function rs_reset2() ( R2_PTR = 4 * 65536; memset(RS_T2, 0, 16); R2_OFF = 0; memset(R2D0, 0, 256); memset(R2D1, 0, 256); );
+function rs_setup(mr)
+(
+  R1_RATIO = floor(mr * 65536 / sr_i);                                  // (int64)in * 65536 / out
+  R2_RATIO = floor(4294967296 / R1_RATIO);                                 // (int64)65536 * 65536 / resamp1->ratio_fp
+  R2_DELAY = floor(3 * R2_RATIO / 65536) + 3;                              // ((AFTER + 1) * ratio) / 65536 + AFTER + 1
+  rs_reset1(); rs_reset2();
+);
+// resampler 1 begin: number of module-rate frames needed for n host output frames
+function rs1_begin(n) local(last)
+(
+  R1_IFP = n * R1_RATIO;
+  last = floor(sv_u32(R1_PTR + R1_IFP - R1_RATIO) / 65536) + 2;
+  R1_NIN = (last + 1 - 4) & 65535;
+  R1_NOUT = n;
+  R1_NIN;
+);
+function rs2_begin(avail, nout) local(last)
+(
+  R2_IFP = nout * R2_RATIO;
+  last = floor(sv_u32(R2_PTR + R2_IFP - R2_RATIO) / 65536) + 2;
+  R2_NIN = (last + 1 - 4) & 65535;
+  R2_AVAIL = avail; R2_NOUT = nout;
+);
+// resampler 2 end (input already copied to R2Bx + 4 + delay): fills R1Bx + 4 with R2_NOUT module-rate frames
+function rs2_end(nch) local(c, buf, dly, out, view, off, ptr, i, tl)
+(
+  c = 0;
+  loop(nch,
+    buf = c ? R2B1 : R2B0; dly = c ? R2D1 : R2D0;
+    memcpy(buf + 4, dly, R2_DELAY);
+    memcpy(dly, buf + 4 + R2_AVAIL, R2_DELAY);
+    c += 1;
+  );
+  R2_OFF < 0 ? R2_OFF = 0;
+  R2_OFF > R2_DELAY - 1 ? R2_OFF = R2_DELAY - 1;
+  off = R2_OFF;
+  R2_OFF += R2_NIN - R2_AVAIL;
+  c = 0;
+  loop(nch,
+    view = (c ? R2B1 : R2B0) + off; out = (c ? R1B1 : R1B0) + 4; tl = RS_T2 + c * 4;
+    view[0] = tl[0]; view[1] = tl[1]; view[2] = tl[2]; view[3] = tl[3];
+    ptr = R2_PTR; i = 0;
+    loop(R2_NOUT,
+      out[i] = svs_spline(view, floor(ptr / 65536), (ptr & 65535) / 65536);
+      ptr = sv_u32(ptr + R2_RATIO); i += 1;
+    );
+    R2_NIN ? ( tl[0] = view[R2_NIN]; tl[1] = view[R2_NIN + 1]; tl[2] = view[R2_NIN + 2]; tl[3] = view[R2_NIN + 3]; );
+    c += 1;
+  );
+  R2_PTR = sv_u32(R2_PTR + R2_IFP - R2_NIN * 65536);
+);
+function rs1_end(nch) local(c, view, out, ptr, i, tl)
+(
+  c = 0;
+  loop(nch,
+    view = c ? R1B1 : R1B0; out = c ? COUT1 : COUT0; tl = RS_T1 + c * 4;
+    view[0] = tl[0]; view[1] = tl[1]; view[2] = tl[2]; view[3] = tl[3];
+    ptr = R1_PTR; i = 0;
+    loop(R1_NOUT,
+      out[i] = svs_spline(view, floor(ptr / 65536), (ptr & 65535) / 65536);
+      ptr = sv_u32(ptr + R1_RATIO); i += 1;
+    );
+    R1_NIN ? ( tl[0] = view[R1_NIN]; tl[1] = view[R1_NIN + 1]; tl[2] = view[R1_NIN + 2]; tl[3] = view[R1_NIN + 3]; );
+    c += 1;
+  );
+  R1_PTR = sv_u32(R1_PTR + R1_IFP - R1_NIN * 65536);
+);
+
+// ---- fft_handle_changes()
+function fft_handle_changes() local(ns)
+(
+  (changed & 2) ? (                                  // CHANGED_RESAMPLER
+    ns = RATES[ctl_srate];
+    mrate = ns;
+    use_rs = ns != sr_i;
+    use_rs ? (
+      (!rs_created || rs_inrate != ns) ? ( rs_setup(ns); rs_created = 1; rs_inrate = ns; );
+    );
+  );
+  (changed & 4) ? (                                  // CHANGED_BUF
+    buf_size = 64 * (2 ^ ctl_buf);
+    buf_ptr = 0;
+    
+  );
+  (changed & 12) ? memcpy(WIN, WINN, 64 * (2 ^ ctl_buf));
+  changed = 0;
+);
+
+// ---- display (live spectrum): band peaks of |X|^2, bins -> ND log-spaced bands, 20 Hz .. module Nyquist
+function disp_bands() local(k, half, f, b)
+(
+  // band index per bin (rebuilt when the frame size or module rate changes)
+  (bid_size != buf_size || bid_rate != mrate) ? (
+    bid_size = buf_size; bid_rate = mrate;
+    k = 1; half = buf_size / 2;
+    loop(half,
+      f = k * mrate / buf_size;
+      b = f < 20 ? 0 : floor(ND * log(f / 20) / log(mrate / 2 / 20));
+      BANDIDX[k] = max(0, min(ND - 1, b));
+      k += 1;
+    );
+  );
+);
+function disp_accum(dst) local(k, half, b, e)
+(
+  half = buf_size / 2; k = 1;
+  loop(half - 1,
+    e = FR[k] * FR[k] + FI[k] * FI[k];
+    b = BANDIDX[k];
+    e > dst[b] ? dst[b] = e;
+    k += 1;
+  );
+);
+
+// ---- one FFT frame of channel ch (buf_ptr already incremented to bp)
+function fft_hop(ch, bp) local(buf, fbuf, size, half, mask, t, v, mirror, width, c, rnd, t2, re, im, mn, g, phase, md, w, s, rr, ii, shift, shift2, pr, prc, prs, re2, im2, p, mx, mul1, mul2, d, rrii, low, high, vol, fbv, hop, buf2, upd)
+(
+  size = buf_size; half = size / 2; mask = size - 1;
+  buf = ch ? B1 : B0; buf2 = ch ? C1 : C0; fbuf = ch ? FB1 : FB0;
+  hop = ctl_overlap == 1 ? size / 2 : ctl_overlap == 2 ? size / 4 : size;
+  t = 0;
+  loop(size, FR[t] = buf[(bp + t) & mask]; t += 1; );
+  ctl_overlap == 2 ? ( t = 0; loop(size, FR[t] = sv_f32(FR[t] * WIN[t]); t += 1; ); );
+  ctl_fb ? (
+    fb_clean = 0;
+    fbv = ctl_fb / 32768;
+    t = 0; loop(size, FR[t] = sv_f32(FR[t] + sv_f32(fbuf[t] * fbv)); t += 1; );
+  );
+  memset(FI, 0, size);
+  sv_exact ? fft_do(size, 0) : fft_native(size, 0);
+  upd = ch == 0 && disp_due;
+  upd ? ( disp_bands(); memset(DSP_IN, 0, ND); disp_accum(DSP_IN); );
+  mirror = 0;
+  ctl_rf ? (
+    width = sv_f32(sv_f32(ctl_rf / 32768) * (size / 16));
+    width >= 1 ? (
+      c = sv_f32(width / 16384);
+      t = 1;
+      loop(half - 1,
+        rnd = sv_f2i(sv_f32((fft_rnd() - 16384) * c));
+        t2 = t + rnd;
+        t2 < 1 ? t2 = 1;
+        t2 >= half ? t2 = half - 1;
+        re = FR[size - t2]; im = -FI[size - t2];
+        FR[t] = re; FI[t] = im;
+        t += 1;
+      );
+      mirror = 1;
+    );
+  );
+  ctl_nr ? (
+    mn = ctl_nr / 32768;
+    mn = sv_f32(mn * half);
+    mn = sv_f32(mn * mn);
+    t = 0;
+    loop(half + 1,
+      re = FR[t]; im = FI[t];
+      sv_f32(sv_f32(re * re) + sv_f32(im * im)) < mn ? ( FR[t] = 0; FI[t] = 0; );
+      t += 1;
+    );
+    mirror = 1;
+  );
+  ctl_pg != 16384 ? (
+    ctl_pg == 0 ? (
+      t = 1;
+      loop(half - 1,
+        re = FR[t]; im = FI[t];
+        FR[t] = sv_f32(sqrt(sv_f32(sv_f32(re * re) + sv_f32(im * im)))); FI[t] = 0;
+        t += 1;
+      );
+    ) : (
+      g = ctl_pg / 16384;
+      t = 1;
+      loop(half - 1,
+        re = FR[t]; im = FI[t];
+        phase = sv_f32(sv_f32(atan2(im, re)) * g);
+        md = sv_f32(sqrt(sv_f32(sv_f32(re * re) + sv_f32(im * im))));
+        FR[t] = sv_f32(md * fcos(phase));
+        FI[t] = sv_f32(md * fsin(phase));
+        t += 1;
+      );
+    );
+    mirror = 1;
+  );
+  ctl_ap ? (
+    w = ctl_ap / 32768;
+    c = sv_f32(cos(w * $pi * 2)); s = sv_f32(sin(w * $pi * 2));
+    t = 1;
+    loop(half - 1,
+      rr = FR[t]; ii = FI[t];
+      FR[t] = sv_f32(sv_f32(rr * c) - sv_f32(ii * s));
+      FI[t] = sv_f32(sv_f32(rr * s) + sv_f32(ii * c));
+      t += 1;
+    );
+    mirror = 1;
+  );
+  ctl_rp ? (
+    c = sv_f32(sv_f32(sv_f32((2 ^ (-14)) * PI_F) * ctl_rp) / 32768);
+    t = 1;
+    loop(half - 1,
+      rnd = sv_f32((fft_rnd() - 16384) * c);
+      re = FR[t]; im = FI[t];
+      phase = sv_f32(sv_f32(atan2(im, re)) + rnd);
+      md = sv_f32(sqrt(sv_f32(sv_f32(re * re) + sv_f32(im * im))));
+      FR[t] = sv_f32(md * fcos(phase));
+      FI[t] = sv_f32(md * fsin(phase));
+      t += 1;
+    );
+    mirror = 1;
+  );
+  ctl_rpl ? (
+    w = fft_rnd() / 32768;
+    w = sv_f32(sv_f32(w * ctl_rpl) / 32768);
+    c = sv_f32(cos(w * $pi * 2)); s = sv_f32(sin(w * $pi * 2));
+    t = 1;
+    loop(half - 1,
+      rr = FR[t]; ii = FI[t];
+      FR[t] = sv_f32(sv_f32(rr * c) - sv_f32(ii * s));
+      FI[t] = sv_f32(sv_f32(rr * s) + sv_f32(ii * c));
+      t += 1;
+    );
+    mirror = 1;
+  );
+  ctl_shift != 4096 ? (
+    shift = sv_idiv((ctl_shift - 4096) * half, 4096);
+    shift ? (
+      pr = FPR[ch];
+      prc = sv_f32(fcos(pr)); prs = sv_f32(fsin(pr));
+      shift < 0 ? (
+        shift2 = -shift;
+        FR[half] = sv_ftz(FR[half] / 2);
+        t = 1;
+        while (t <= half - shift2) (
+          re = FR[t + shift2]; im = FI[t + shift2];
+          re2 = sv_f32(sv_f32(re * prc) - sv_f32(im * prs));
+          im2 = sv_f32(sv_f32(re * prs) + sv_f32(im * prc));
+          FR[t] = re2; FI[t] = im2;
+          t += 1;
+        );
+        while (t <= half) ( FR[t] = 0; FI[t] = 0; t += 1; );
+      ) : (
+        t = half;
+        FR[0] = sv_ftz(FR[0] / 2);
+        while (t > shift) (
+          re = FR[t - shift]; im = FI[t - shift];
+          re2 = sv_f32(sv_f32(re * prc) - sv_f32(im * prs));
+          im2 = sv_f32(sv_f32(re * prs) + sv_f32(im * prc));
+          FR[t] = re2; FI[t] = im2;
+          t -= 1;
+        );
+        while (t > 0) ( FR[t] = 0; FI[t] = 0; t -= 1; );
+      );
+      pr = fq(pr + fq(fq(fq(shift / (2 ^ ctl_overlap)) * 2) * PI_F));      // float32 rounding also in fast mode: shift * 2pi is ~1e2 rad, a double would drift audibly from SunVox
+      FPR[ch] = fq(svs_fmod(pr, TP));
+      mirror = 1;
+    );
+  );
+  ctl_d1 ? (
+    t = 1;
+    loop(half,
+      re = FR[t]; im = FI[t];
+      phase = sv_f32(sv_f32(sv_f32(sv_f32(atan2(im, re)) * t) * ctl_d1) / 32768);
+      md = sv_f32(sqrt(sv_f32(sv_f32(re * re) + sv_f32(im * im))));
+      FR[t] = sv_f32(md * fcos(phase));
+      FI[t] = sv_f32(md * fsin(phase));
+      t += 1;
+    );
+    mirror = 1;
+  );
+  ctl_d2 ? (
+    p = sv_f32(sv_f32(ctl_d2 / 32768) * 0.9);
+    mx = sv_f32(1 - p);
+    mul2 = sv_f32(sqrt(mx));
+    mx = sv_f32(mx * mx); mx = sv_f32(mx * mx);
+    mul1 = sv_f32(1 / mx);
+    mx = half;
+    t = 1;
+    loop(half,
+      re = sv_f32(FR[t] * mul1); im = sv_f32(FI[t] * mul1);
+      rrii = sv_f32(sv_f32(re * re) + sv_f32(im * im));
+      rrii != 0 ? (
+        d = sv_f32(mx / sv_f32(sqrt(rrii)));
+        d < 1 ? ( re = sv_f32(re * d); im = sv_f32(im * d); );
+      );
+      FR[t] = sv_f32(re * mul2); FI[t] = sv_f32(im * mul2);
+      t += 1;
+    );
+    mirror = 1;
+  );
+  (ctl_hp || ctl_lp != 32768) ? (
+    low = sv_idiv(ctl_hp * half, 32768);
+    high = sv_idiv(ctl_lp * half, 32768);
+    high < low ? (
+      t = high; loop(low - high + 1, FR[t] = 0; FI[t] = 0; t += 1; );
+    ) : (
+      low ? ( t = 0; loop(low + 1, FR[t] = 0; FI[t] = 0; t += 1; ); );
+      t = high; loop(half - high + 1, FR[t] = 0; FI[t] = 0; t += 1; );
+    );
+    mirror = 1;
+  );
+  ctl_vol != 32768 ? (
+    vol = ctl_vol / 32768;
+    t = 0; loop(half + 1, FR[t] = sv_ftz(sv_f32(FR[t] * vol)); t += 1; );
+    t = 0; loop(half + 1, FI[t] = sv_ftz(sv_f32(FI[t] * vol)); t += 1; );
+    mirror = 1;
+  );
+  upd ? ( memset(DSP_OUT, 0, ND); disp_accum(DSP_OUT); disp_due = 0; disp_new += 1; );
+  mirror ? (
+    t = 0; loop(half - 1, FR[size - 1 - t] = FR[t + 1]; t += 1; );
+    t = 0; loop(half - 1, FI[size - 1 - t] = -FI[t + 1]; t += 1; );
+  );
+  sv_exact ? fft_do(size, 1) : fft_native(size, 1);
+  ctl_fb ? memcpy(fbuf, FR, size);
+  ctl_overlap ? (
+    t = 0; loop(size, FR[t] = sv_f32(FR[t] * WIN[t]); t += 1; );
+    ctl_overlap == 2 ? ( t = 0; loop(size, FR[t] = sv_f32(FR[t] * F_2_3); t += 1; ); );
+    memcpy(buf2, buf2 + hop, size - hop);
+    t = 0; loop(size - hop, buf2[t] = sv_f32(buf2[t] + FR[t]); t += 1; );
+    memcpy(buf2 + size - hop, FR + size - hop, hop);
+  ) : (
+    memcpy(buf2, FR, size);
+  );
+);
+
+// ---- PS_CMD_RENDER_REPLACE for one internal block of n = CHUNK host frames: CIN0/1 -> COUT0/1
+function fft_render(n) local(nch, hop, mask, mask2, c, i, bp, inp, outp, buf, buf2, size, nf, ib, ob, retv)
+(
+  changed ? fft_handle_changes();
+  nch = ctl_stereo ? 2 : 1;
+  size = buf_size;
+  hop = ctl_overlap == 1 ? size / 2 : ctl_overlap == 2 ? size / 4 : size;
+  mask = size - 1; mask2 = hop - 1;
+  nf = n;
+  use_rs ? (
+    nf = rs1_begin(n);
+    rs2_begin(n, nf);
+    c = 0;
+    loop(nch,
+      ib = (c ? CIN1 : CIN0); ob = (c ? R2B1 : R2B0) + 4 + R2_DELAY;
+      memcpy(ob, ib, n);
+      c += 1;
+    );
+    rs2_end(nch);
+  );
+  c = 0;
+  loop(nch,
+    inp = use_rs ? (c ? R1B1 : R1B0) + 4 : (c ? CIN1 : CIN0);
+    outp = use_rs ? inp : (c ? COUT1 : COUT0);
+    buf = c ? B1 : B0; buf2 = c ? C1 : C0;
+    bp = buf_ptr;
+    i = 0;
+    loop(nf,
+      buf[bp] = inp[i];
+      outp[i] = buf2[bp & mask2];
+      bp += 1;
+      (bp & mask2) == 0 ? (
+        fft_hop(c, bp);
+        bp >= size ? bp = 0;
+      );
+      i += 1;
+    );
+    c += 1;
+    last_bp = bp;
+  );
+  buf_ptr = last_bp;
+  use_rs ? rs1_end(nch);
+  nch == 1 ? memcpy(COUT1, COUT0, n);
+  disp_cnt += n;
+  disp_cnt >= sr_i / 25 ? ( disp_cnt = 0; disp_due = 1; );
+);
+
+function ui_read() ( UV[1] = sv_srate; UV[2] = sv_stereo; UV[3] = sv_bufsz; UV[4] = sv_overlap; UV[5] = sv_fb; UV[6] = sv_nr; UV[7] = sv_pg; UV[8] = sv_ap; UV[9] = sv_rf; UV[10] = sv_rp; UV[11] = sv_rpl; UV[12] = sv_shift; UV[13] = sv_d1; UV[14] = sv_d2; UV[15] = sv_hp; UV[16] = sv_lp; UV[17] = sv_vol; UV[18] = sv_prec; UV[19] = sv_seed; UV[20] = sv_pdc; );
+function ui_write(id, v) ( id === 1 ? ( sv_srate = v );
+  id === 2 ? ( sv_stereo = v );
+  id === 3 ? ( sv_bufsz = v );
+  id === 4 ? ( sv_overlap = v );
+  id === 5 ? ( sv_fb = v );
+  id === 6 ? ( sv_nr = v );
+  id === 7 ? ( sv_pg = v );
+  id === 8 ? ( sv_ap = v );
+  id === 9 ? ( sv_rf = v );
+  id === 10 ? ( sv_rp = v );
+  id === 11 ? ( sv_rpl = v );
+  id === 12 ? ( sv_shift = v );
+  id === 13 ? ( sv_d1 = v );
+  id === 14 ? ( sv_d2 = v );
+  id === 15 ? ( sv_hp = v );
+  id === 16 ? ( sv_lp = v );
+  id === 17 ? ( sv_vol = v );
+  id === 18 ? ( sv_prec = v );
+  id === 19 ? ( sv_seed = v );
+  id === 20 ? ( sv_pdc = v ); );
+function ui_notify(id, e) ( id === 1 ? ( e ? slider_automate(sv_srate, 1) : slider_automate(sv_srate) );
+  id === 2 ? ( e ? slider_automate(sv_stereo, 1) : slider_automate(sv_stereo) );
+  id === 3 ? ( e ? slider_automate(sv_bufsz, 1) : slider_automate(sv_bufsz) );
+  id === 4 ? ( e ? slider_automate(sv_overlap, 1) : slider_automate(sv_overlap) );
+  id === 5 ? ( e ? slider_automate(sv_fb, 1) : slider_automate(sv_fb) );
+  id === 6 ? ( e ? slider_automate(sv_nr, 1) : slider_automate(sv_nr) );
+  id === 7 ? ( e ? slider_automate(sv_pg, 1) : slider_automate(sv_pg) );
+  id === 8 ? ( e ? slider_automate(sv_ap, 1) : slider_automate(sv_ap) );
+  id === 9 ? ( e ? slider_automate(sv_rf, 1) : slider_automate(sv_rf) );
+  id === 10 ? ( e ? slider_automate(sv_rp, 1) : slider_automate(sv_rp) );
+  id === 11 ? ( e ? slider_automate(sv_rpl, 1) : slider_automate(sv_rpl) );
+  id === 12 ? ( e ? slider_automate(sv_shift, 1) : slider_automate(sv_shift) );
+  id === 13 ? ( e ? slider_automate(sv_d1, 1) : slider_automate(sv_d1) );
+  id === 14 ? ( e ? slider_automate(sv_d2, 1) : slider_automate(sv_d2) );
+  id === 15 ? ( e ? slider_automate(sv_hp, 1) : slider_automate(sv_hp) );
+  id === 16 ? ( e ? slider_automate(sv_lp, 1) : slider_automate(sv_lp) );
+  id === 17 ? ( e ? slider_automate(sv_vol, 1) : slider_automate(sv_vol) );
+  id === 18 ? ( e ? slider_automate(sv_prec, 1) : slider_automate(sv_prec) );
+  id === 19 ? ( e ? slider_automate(sv_seed, 1) : slider_automate(sv_seed) );
+  id === 20 ? ( e ? slider_automate(sv_pdc, 1) : slider_automate(sv_pdc) ); );   // slider_automate(var) = touch / change, (var, 1) = end touch
+function ui_chg(id) ( id === 1 ? sliderchange(sv_srate);
+  id === 2 ? sliderchange(sv_stereo);
+  id === 3 ? sliderchange(sv_bufsz);
+  id === 4 ? sliderchange(sv_overlap);
+  id === 5 ? sliderchange(sv_fb);
+  id === 6 ? sliderchange(sv_nr);
+  id === 7 ? sliderchange(sv_pg);
+  id === 8 ? sliderchange(sv_ap);
+  id === 9 ? sliderchange(sv_rf);
+  id === 10 ? sliderchange(sv_rp);
+  id === 11 ? sliderchange(sv_rpl);
+  id === 12 ? sliderchange(sv_shift);
+  id === 13 ? sliderchange(sv_d1);
+  id === 14 ? sliderchange(sv_d2);
+  id === 15 ? sliderchange(sv_hp);
+  id === 16 ? sliderchange(sv_lp);
+  id === 17 ? sliderchange(sv_vol);
+  id === 18 ? sliderchange(sv_prec);
+  id === 19 ? sliderchange(sv_seed);
+  id === 20 ? sliderchange(sv_pdc); );
+function ui_lbl(set, v, s) ( set === 1 && v === 0 ? strcpy(s, "8000 Hz");
+  set === 1 && v === 1 ? strcpy(s, "11025 Hz");
+  set === 1 && v === 2 ? strcpy(s, "16000 Hz");
+  set === 1 && v === 3 ? strcpy(s, "22050 Hz");
+  set === 1 && v === 4 ? strcpy(s, "32000 Hz");
+  set === 1 && v === 5 ? strcpy(s, "44100 Hz");
+  set === 1 && v === 6 ? strcpy(s, "48000 Hz");
+  set === 1 && v === 7 ? strcpy(s, "88200 Hz");
+  set === 1 && v === 8 ? strcpy(s, "96000 Hz");
+  set === 1 && v === 9 ? strcpy(s, "192000 Hz");
+  set === 2 && v === 0 ? strcpy(s, "mono");
+  set === 2 && v === 1 ? strcpy(s, "stereo");
+  set === 3 && v === 0 ? strcpy(s, "64");
+  set === 3 && v === 1 ? strcpy(s, "128");
+  set === 3 && v === 2 ? strcpy(s, "256");
+  set === 3 && v === 3 ? strcpy(s, "512");
+  set === 3 && v === 4 ? strcpy(s, "1024");
+  set === 3 && v === 5 ? strcpy(s, "2048");
+  set === 3 && v === 6 ? strcpy(s, "4096");
+  set === 3 && v === 7 ? strcpy(s, "8192");
+  set === 4 && v === 0 ? strcpy(s, "off");
+  set === 4 && v === 1 ? strcpy(s, "2x");
+  set === 4 && v === 2 ? strcpy(s, "4x");
+  set === 5 && v === 0 ? strcpy(s, "bit-exact (strict)");
+  set === 5 && v === 1 ? strcpy(s, "fast (double)");
+  set === 5 && v === 2 ? strcpy(s, "bit-exact (official)");
+  set === 6 && v === 0 ? strcpy(s, "off");
+  set === 6 && v === 1 ? strcpy(s, "on"); );
+function ui_hlabel(k, s) ( k === 1 ? strcpy(s, "Sample rate"); k === 2 ? strcpy(s, "Channels"); k === 3 ? strcpy(s, "Buffer (samples)"); k === 4 ? strcpy(s, "Overlap"); k === 5 ? strcpy(s, "Feedback"); k === 6 ? strcpy(s, "Noise reduction"); k === 7 ? strcpy(s, "Phase gain"); k === 8 ? strcpy(s, "All-pass"); k === 9 ? strcpy(s, "Random freq spread"); k === 10 ? strcpy(s, "Random phase"); k === 11 ? strcpy(s, "Random phase (lite)"); k === 12 ? strcpy(s, "Freq shift"); k === 13 ? strcpy(s, "Deform 1"); k === 14 ? strcpy(s, "Deform 2"); k === 15 ? strcpy(s, "HP cutoff"); k === 16 ? strcpy(s, "LP cutoff"); k === 17 ? strcpy(s, "Volume"); k === 18 ? strcpy(s, "Precision"); k === 19 ? strcpy(s, "Random seed"); k === 20 ? strcpy(s, "Report latency"); );
+function ui_desc(id, s) (
+  id === 1 ? strcpy(s, "Module sample rate (SunVox default 44100); other rates are resampled to the host rate") :
+  id === 2 ? strcpy(s, "Mono processes the left input only (click = next, right-click = menu)") :
+  id === 3 ? strcpy(s, "FFT frame size in samples: bigger = finer frequency resolution, more latency") :
+  id === 4 ? strcpy(s, "Overlapping frames: off / 2x / 4x (Hann window)") :
+  id === 5 ? strcpy(s, "Feedback of the previous frame into the next one (0-32768)") :
+  id === 6 ? strcpy(s, "Noise reduction: attenuates bins below the frame average (0-32768)") :
+  id === 7 ? strcpy(s, "Phase gain: 16384 = unchanged, 0 = zero phase, more = phase multiplied") :
+  id === 8 ? strcpy(s, "All-pass: phase rotation of every bin (0-32768 = 0..360 degrees)") :
+  id === 9 ? strcpy(s, "Random frequency spread: bins moved randomly") :
+  id === 10 ? strcpy(s, "Random phase: every bin gets a random phase offset") :
+  id === 11 ? strcpy(s, "Random phase (lite): one random rotation for the whole frame") :
+  id === 12 ? strcpy(s, "Frequency shift in bins, -4096..+4096 (shifts the spectrum, not a pitch shifter)") :
+  id === 13 ? strcpy(s, "Deform 1: phase multiplied by bin number") :
+  id === 14 ? strcpy(s, "Deform 2: soft spectral compressor") :
+  id === 15 ? strcpy(s, "High-pass cutoff (linear in frequency); also draggable in the spectrum") :
+  id === 16 ? strcpy(s, "Low-pass cutoff (linear in frequency); also draggable in the spectrum") :
+  id === 17 ? strcpy(s, "Output volume (32768 = 100%)") :
+  id === 18 ? strcpy(s, "Precision: bit-exact strict / fast (low CPU) / bit-exact official x86_64 (high CPU)") :
+  id === 19 ? strcpy(s, "Seed for the random controls: 0 = from the clock, any other value repeats") :
+  id === 20 ? strcpy(s, "Tell REAPER the total delay for plugin delay compensation") :
+  strcpy(s, "");
+);
+
+// ======================================================================================================
+// Custom UI (@gfx). All 20 sliders are hidden in REAPER's default panel; this panel edits them instead.
+// Slider access is by SLIDER NUMBER through the generated functions ui_read / ui_write / ui_notify / ui_lbl and
+// the generated metadata arrays (min, max, default, wheel step, label set).
+// Editing protocol (see NOTES.md): a change is written to the slider and sent to the host with slider_automate() on
+// every step (automation / touch recording); ui_commit makes the audio thread run sv_apply() at its next block, so
+// the sound follows the mouse. When the gesture ends (mouse release, or 0.4 s after the last wheel step) the touch is
+// ended, the host gets sliderchange() and a new undo point is made. Nothing here runs on the audio thread: the
+// spectrum comes from the 200-band peak arrays DSP_IN / DSP_OUT that the audio thread fills 25 times per second.
+// ======================================================================================================
+function ui_px(v) ( max(0, floor(v * ui_sc + 0.5)); );
+function ui_fill(x, y, w, h) local(x0, y0)
+(
+  x0 = ui_px(x); y0 = ui_px(y);
+  gfx_rect(x0, y0, max(1, ui_px(x + w) - x0), max(1, ui_px(y + h) - y0));
+);
+function ui_col(r, g, b) ( gfx_set(r / 255, g / 255, b / 255, 1); );
+function ui_text(s, x, y, w, h, fl) ( gfx_x = ui_px(x); gfx_y = ui_px(y); gfx_drawstr(s, fl, ui_px(x + w), ui_px(y + h)); );
+
+// ---- edit lifecycle
+function ui_edit_begin() ( ui_drag = 1; ui_hold = 0; );
+function ui_edit_set(id, nv)
+(
+  nv = floor(nv + 0.5);
+  nv < UMIN[id] ? ( nv = UMIN[id] );
+  nv > UMAX[id] ? ( nv = UMAX[id] );
+  nv !== floor(UV[id] + 0.5) ? (
+    ui_write(id, nv); UV[id] = nv;
+    ui_notify(id, 0);                           // slider_automate(): records automation / touch
+    UT[id] === 0 ? ( UT[id] = 1; ui_touch_n += 1; );
+    ui_commit = 1;                              // audio thread: sv_apply() at its next block
+  );
+);
+function ui_edit_end() local(i)
+(
+  ui_drag = 0; ui_hold = 0;
+  ui_touch_n > 0 ? (
+    i = 1;
+    loop(30,
+      UT[i] ? ( ui_notify(i, 1); ui_chg(i); UT[i] = 0; );   // end touch, then sliderchange()
+      i += 1;
+    );
+    ui_touch_n = 0;
+    ui_commit = 1;
+    sliderchange(-1);                           // new undo point
+  );
+);
+function ui_set1(id, nv) ( ui_edit_begin(); ui_edit_set(id, nv); ui_edit_end(); );
+
+// ---- right-click menus (enum: pick a value; numeric: reset / min / max)
+function ui_menu(id, v) local(mn, mx, i, r)
+(
+  mn = UMIN[id]; mx = UMAX[id];
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  UL[id] > 0 ? (
+    strcpy(#ui_m, "");
+    i = mn;
+    while (i <= mx) (
+      i === v ? strcat(#ui_m, "!");
+      ui_lbl(UL[id], i - mn, #ui_t);
+      strcat(#ui_m, #ui_t);
+      i < mx ? strcat(#ui_m, "|");
+      i += 1;
+    );
+    r = gfx_showmenu(#ui_m);
+    r > 0 ? ui_set1(id, mn + r - 1);
+  ) : (
+    r = gfx_showmenu("Reset to default|Minimum|Maximum");
+    r === 1 ? ui_set1(id, UDEF[id]) :
+    r === 2 ? ui_set1(id, mn) :
+    r === 3 ? ui_set1(id, mx);
+  );
+  ui_ignore = 1;                                // swallow the mouse-up that closed the menu
+);
+
+// ---- value text
+function ui_valstr(id, v, s)
+(
+  UL[id] > 0 ? ui_lbl(UL[id], v - UMIN[id], s) :
+  id === 12 ? sprintf(s, "%+d bins", v - 4096) :
+  (id === 15 || id === 16) ? sprintf(s, "%d Hz", floor(v / 32768 * RATES[ctl_srate] / 2 + 0.5)) :
+  id === 19 ? ( v === 0 ? strcpy(s, "from clock") : sprintf(s, "%d", v) ) :
+  sprintf(s, "%d", v);
+);
+
+// ---- one editable cell. bar = 1: tinted fill proportional to the value.
+//   drag (up / right = more; Shift or Ctrl = fine /10; both = /100), wheel (Shift/Ctrl = 1 unit),
+//   double-click = default, right-click = menu; enum cells: click = next (Shift: previous), wheel steps.
+function ui_cell(id, x, y, w, h, bar) local(hov, v, mn, mx, rng, isenum, fw, nv, act, d)
+(
+  v = floor(UV[id] + 0.5); mn = UMIN[id]; mx = UMAX[id]; rng = mx - mn; isenum = UL[id] > 0;
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && (ui_act === 0 || ui_act === id) && !ui_ignore;
+  hov ? ( ui_hot = id );
+  hov && ui_lpress ? (
+    (ui_lastid === id && ui_now - ui_lastt < 0.35) ? (
+      ui_lastid = 0;
+      ui_set1(id, UDEF[id]);                    // double-click: default
+    ) : (
+      ui_lastid = id; ui_lastt = ui_now;
+      isenum ? (
+        nv = v + (ui_shift ? -1 : 1);
+        nv > mx ? ( nv = mn ) : nv < mn ? ( nv = mx );
+        ui_set1(id, nv);
+      ) : (
+        ui_act = id; ui_v0 = v; ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; ui_edit_begin();
+      );
+    );
+  );
+  hov && ui_rpress ? ui_menu(id, v);
+  ui_act === id && ui_l ? (
+    ui_fine !== ui_m0 ? ( ui_v0 = floor(UV[id] + 0.5); ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; );
+    fw = (ui_shift && ui_ctrl) ? 0.01 : ui_fine ? 0.1 : 1;
+    ui_edit_set(id, ui_v0 + ((ui_mx - ui_x0) - (ui_my - ui_y0)) * min(rng, 1000000) / 250 * fw);
+  );
+  hov && mouse_wheel !== 0 && ui_act === 0 ? (
+    ui_edit_begin();
+    d = mouse_wheel > 0 ? 1 : -1;
+    ui_edit_set(id, floor(UV[id] + 0.5) + d * ((isenum || ui_fine) ? 1 : UST[id]));
+    ui_hold = ui_now + 0.4;                     // end of wheel gesture
+    mouse_wheel = 0;
+  );
+  act = ui_act === id;
+  v = floor(UV[id] + 0.5);
+  act ? ui_col(78, 98, 124) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  (bar && rng > 0) ? (
+    gfx_set(0.20, 0.50, 0.85, 0.50);
+    ui_fill(x, y, w * (v - mn) / rng, h);
+  );
+  ui_valstr(id, v, #ui_s);
+  ui_col(228, 234, 240);
+  ui_text(#ui_s, x, y, w, h, 5);
+);
+
+// ---- spectrum display (log frequency axis 20 Hz .. Nyquist of the module rate, dB scale)
+function ui_fx(f, x, w) ( f <= 20 ? x : x + w * log(f / 20) / log(RATES[ctl_srate] / 2 / 20); );
+function ui_spectrum(x, y, w, h) local(b, e, db, nrm, dec, x1, x2, yt, f, fx, hid, xh, hit, nyq, v, k, xl, lo, hi, fl)
+(
+  nyq = RATES[ctl_srate] / 2;
+  ui_col(18, 23, 31); ui_fill(x, y, w, h);
+  // smoothed levels: instant attack, 45 dB/s release
+  nrm = 20 * log(buf_size / 2) / 2.302585;
+  dec = 45 * min(0.1, ui_dt);
+  b = 0;
+  loop(ND,
+    e = DSP_IN[b]; db = e > 0 ? 10 * log(e) / 2.302585 - nrm : -120; SMI[b] = max(db, SMI[b] - dec);
+    e = DSP_OUT[b]; db = e > 0 ? 10 * log(e) / 2.302585 - nrm : -120; SMO[b] = max(db, SMO[b] - dec);
+    b += 1;
+  );
+  // bars: input (dim), output (accent)
+  b = 0;
+  loop(ND,
+    x1 = x + w * b / ND; x2 = x + w * (b + 1) / ND;
+    yt = h * min(1, max(0, (SMI[b] + 96) / 96));
+    yt > 0.5 ? ( ui_col(66, 88, 116); ui_fill(x1, y + h - yt, x2 - x1 + 0.4, yt); );
+    yt = h * min(1, max(0, (SMO[b] + 96) / 96));
+    yt > 0.5 ? ( gfx_set(1, 0.65, 0.19, 0.85); ui_fill(x1, y + h - yt, x2 - x1 + 0.4, yt); );
+    b += 1;
+  );
+  // grid and axis labels (over the bars)
+  k = 1;
+  loop(3, gfx_set(1, 1, 1, 0.08); ui_fill(x, y + h * k / 4, w, 1); gfx_set(0.62, 0.68, 0.74, 1); sprintf(#ui_t, "-%d dB", k * 24); ui_text(#ui_t, x + 3, y + h * k / 4 - 12, 40, 12, 0); k += 1; );
+  k = 0;
+  while (k < 9) (
+    f = k === 0 ? 50 : k === 1 ? 100 : k === 2 ? 200 : k === 3 ? 500 : k === 4 ? 1000 : k === 5 ? 2000 : k === 6 ? 5000 : k === 7 ? 10000 : 20000;
+    f < nyq ? ( fx = ui_fx(f, x, w); gfx_set(1, 1, 1, 0.08); ui_fill(fx, y, 1, h);
+      f >= 1000 ? sprintf(#ui_t, "%dk", f / 1000) : sprintf(#ui_t, "%d Hz", f);
+      gfx_set(0, 0, 0, 0.5); ui_fill(min(fx + 2, x + w - 34), y + h - 13, 31, 12);
+      gfx_set(0.78, 0.84, 0.9, 1); ui_text(#ui_t, min(fx + 4, x + w - 32), y + h - 13, 34, 12, 0); );
+    k += 1;
+  );
+  // high-pass / low-pass cut-offs: shaded rejected range + draggable lines
+  lo = UV[15]; hi = UV[16];
+  xl = ui_fx(lo / 32768 * nyq, x, w); xh = ui_fx(hi / 32768 * nyq, x, w);
+  gfx_set(0, 0, 0, 0.45);
+  hi < lo ? ( ui_fill(xh, y, max(1, xl - xh), h); ) : (
+    lo > 0 ? ui_fill(x, y, max(1, xl - x), h);
+    hi < 32768 ? ui_fill(xh, y, max(1, x + w - xh), h);
+  );
+  hid = 15;
+  loop(2,
+    xh = ui_fx(UV[hid] / 32768 * nyq, x, w);
+    hit = ui_mx >= xh - 6 && ui_mx <= xh + 6 && ui_my >= y && ui_my < y + h && (ui_act === 0 || ui_act === 100 + hid) && !ui_ignore;
+    hit ? ui_hot = hid;
+    hit && ui_lpress ? (
+      (ui_lastid === 100 + hid && ui_now - ui_lastt < 0.35) ? (
+        ui_lastid = 0; ui_set1(hid, UDEF[hid]);
+      ) : ( ui_lastid = 100 + hid; ui_lastt = ui_now; ui_act = 100 + hid; ui_edit_begin(); );
+    );
+    hit && ui_rpress ? ui_menu(hid, floor(UV[hid] + 0.5));
+    ui_act === 100 + hid && ui_l ? (
+      fx = max(0, min(1, (ui_mx - x) / w));
+      f = fx < 0.004 ? 0 : fx > 0.996 ? nyq : 20 * exp(fx * log(nyq / 20));
+      ui_edit_set(hid, f / nyq * 32768);
+    );
+    ui_act === 100 + hid || hit ? gfx_set(1, 0.9, 0.5, 1) : hid === 15 ? gfx_set(0.95, 0.4, 0.4, 0.9) : gfx_set(0.4, 0.8, 0.95, 0.9);
+    xh = ui_fx(UV[hid] / 32768 * nyq, x, w);
+    ui_fill(xh - 1, y, 2, h);
+    ui_fill(xh - 4, y, 8, 5);
+    hid += 1;
+  );
+  // legend
+  gfx_setfont(2);
+  ui_col(66, 88, 116); ui_fill(x + w - 128, y + 5, 10, 8); ui_col(170, 182, 196); ui_text("input", x + w - 114, y + 2, 40, 14, 0);
+  gfx_set(1, 0.65, 0.19, 1); ui_fill(x + w - 70, y + 5, 10, 8); ui_col(170, 182, 196); ui_text("output", x + w - 56, y + 2, 50, 14, 0);
+  ui_col(125, 137, 150); ui_text("drag the red / blue lines to set HP / LP cut-off", x + 6, y + 2, w * 0.6, 14, 0);
+);
+
+// ---- the panel
+function ui_frame() local(ncols, nrows, gap, cw, k, hid, cx, cy, ch_h, sy, sh, fy, ncl, idm)
+(
+  gfx_getchar();                                // flush keys; makes mouse_cap carry Shift / Ctrl without a click
+  ui_now = time_precise();
+  ui_dt = ui_now - ui_tprev; ui_tprev = ui_now;
+  ui_sc = max(0.5, min(gfx_w / 640, gfx_h / 520));
+  ui_lw = gfx_w / ui_sc; ui_lh = gfx_h / ui_sc;
+  ui_mx = mouse_x / ui_sc; ui_my = mouse_y / ui_sc;
+  ui_l = (mouse_cap & 1) !== 0; ui_r = (mouse_cap & 2) !== 0;
+  ui_shift = (mouse_cap & 8) !== 0; ui_ctrl = (mouse_cap & 4) !== 0;
+  ui_fine = (ui_shift || ui_ctrl) ? 1 : 0;
+  (!ui_l && !ui_r) ? ( ui_ignore = 0 );
+  ui_lpress = ui_l && !ui_pl && !ui_ignore;
+  ui_rpress = ui_r && !ui_pr && !ui_ignore;
+  ui_hot = 0;
+  ui_read();
+
+  gfx_clear = 22 + 28 * 256 + 36 * 65536;
+  ncl = ui_px(12);
+  ncl !== ui_fs_last ? (
+    gfx_setfont(1, "Arial", ncl);
+    gfx_setfont(2, "Arial", ui_px(10.5));
+    gfx_setfont(3, "Arial", ui_px(14), 'b');
+    ui_fs_last = ncl;
+  );
+
+  // title bar
+  ui_col(30, 38, 50); ui_fill(0, 0, ui_lw, 24);
+  ui_col(255, 166, 48); ui_fill(0, 24, ui_lw, 1);
+  gfx_setfont(3); ui_col(236, 240, 244); ui_text("SunVox FFT (port)", 10, 0, 320, 24, 4);
+  gfx_setfont(2); ui_col(125, 137, 150);
+  sprintf(#ui_s, "frame %d samples at %d Hz  |  latency %d samples (%.1f ms)", 64 * (2 ^ ctl_buf), RATES[ctl_srate], lat_new, lat_new * 1000 / sr_i);
+  ui_text(#ui_s, ui_lw - 370, 0, 360, 24, 6);
+
+  // controls: 5 columns x 4 rows (10 x 2 when the window is very wide), bottom-aligned
+  ncols = ui_lw >= 1000 ? 10 : 5; nrows = 20 / ncols;
+  gap = 8; cw = (ui_lw - 20 - (ncols - 1) * gap) / ncols;
+  ch_h = nrows * 42;
+  fy = ui_lh - 22;
+  sy = fy - 4 - ch_h;
+  sh = max(60, sy - 4 - 30);
+  gfx_setfont(2);
+  ui_spectrum(10, 30, ui_lw - 20, sh);
+  k = 0;
+  loop(20,
+    // layout order: rate, channels, buffer, overlap, volume / feedback ... (see ui_order)
+    hid = k === 0 ? 1 : k === 1 ? 2 : k === 2 ? 3 : k === 3 ? 4 : k === 4 ? 17 :
+          k === 5 ? 5 : k === 6 ? 6 : k === 7 ? 7 : k === 8 ? 8 : k === 9 ? 12 :
+          k === 10 ? 9 : k === 11 ? 10 : k === 12 ? 11 : k === 13 ? 13 : k === 14 ? 14 :
+          k === 15 ? 15 : k === 16 ? 16 : k === 17 ? 18 : k === 18 ? 19 : 20;
+    cx = 10 + (k % ncols) * (cw + gap); cy = sy + floor(k / ncols) * 42;
+    gfx_setfont(2); ui_col(125, 137, 150); ui_hlabel(hid, #ui_t); ui_text(#ui_t, cx, cy, cw, 12, 4);
+    gfx_setfont(1);
+    ui_cell(hid, cx, cy + 13, cw, 24, UL[hid] === 0 && hid !== 19);
+    k += 1;
+  );
+
+  // status line
+  ui_col(30, 38, 50); ui_fill(0, fy, ui_lw, 22);
+  gfx_setfont(2);
+  ui_hot ? ui_desc(ui_hot, #ui_s) : strcpy(#ui_s, "Hover a control for help");
+  ui_col(190, 200, 210); ui_text(#ui_s, 10, fy, ui_lw * 0.5, 22, 4);
+  ui_col(125, 137, 150);
+  ui_text("drag / wheel | Shift or Ctrl: fine | double-click: default | right-click: menu", ui_lw * 0.42, fy, ui_lw * 0.58 - 10, 22, 6);
+
+  // end of gestures
+  ui_act !== 0 && !ui_l ? ( ui_act = 0; ui_edit_end(); );
+  (ui_act === 0 && ui_hold > 0 && ui_now >= ui_hold) ? ui_edit_end();
+  ui_pl = ui_l; ui_pr = ui_r;
+  mouse_wheel = 0;
+);
+
+
+// ---- control mapping (SunVox ctl values) + deferred-change flags
+function sv_apply() local(nbuf, nsr, nst)
+(
+  sv_exact = sv_prec < 0.5 || sv_prec >= 1.5;
+  ffm = sv_prec >= 1.5;
+  nsr = max(0, min(9, floor(sv_srate + 0.5)));
+  nst = sv_stereo >= 0.5;
+  nbuf = max(0, min(7, floor(sv_bufsz + 0.5)));
+  !setup_done ? ( ctl_srate = nsr; ctl_stereo = nst; ctl_buf = nbuf; changed = 7; );
+  nsr != ctl_srate ? ( ctl_srate = nsr; changed |= 2; );
+  nst != ctl_stereo ? ( ctl_stereo = nst; changed |= 1; );
+  nbuf != ctl_buf ? ( ctl_buf = nbuf; changed |= 4; );
+  ctl_overlap = max(0, min(2, floor(sv_overlap + 0.5)));
+  ctl_fb = max(0, min(32768, floor(sv_fb + 0.5)));
+  ctl_nr = max(0, min(32768, floor(sv_nr + 0.5)));
+  ctl_pg = max(0, min(32768, floor(sv_pg + 0.5)));
+  ctl_ap = max(0, min(32768, floor(sv_ap + 0.5)));
+  ctl_rf = max(0, min(32768, floor(sv_rf + 0.5)));
+  ctl_rp = max(0, min(32768, floor(sv_rp + 0.5)));
+  ctl_rpl = max(0, min(32768, floor(sv_rpl + 0.5)));
+  ctl_shift = max(0, min(8192, floor(sv_shift + 0.5)));
+  ctl_d1 = max(0, min(32768, floor(sv_d1 + 0.5)));
+  ctl_d2 = max(0, min(32768, floor(sv_d2 + 0.5)));
+  ctl_hp = max(0, min(32768, floor(sv_hp + 0.5)));
+  ctl_lp = max(0, min(32768, floor(sv_lp + 0.5)));
+  ctl_vol = max(0, min(32768, floor(sv_vol + 0.5)));
+  // the Hann window of the new frame size is built here (never in @sample) and copied in when the change is applied
+  (win_size != ctl_buf || win_exact != sv_exact + 2 * ffm) ? ( win_size = ctl_buf; win_exact = sv_exact + 2 * ffm; fft_make_window(WINN, 64 * (2 ^ ctl_buf)); changed |= 8; );
+  !setup_done ? ( sr_i = floor(srate + 0.5); fft_handle_changes(); setup_done = 1; );
+  // total delay in host frames: the module's frame (host-rate equivalent) + the internal block
+  lat_new = CHUNK + (RATES[ctl_srate] != sr_i ? floor(64 * (2 ^ ctl_buf) * sr_i / RATES[ctl_srate]) : 64 * (2 ^ ctl_buf));
+  sv_pdc >= 0.5 ? ( pdc_delay = lat_new; pdc_bot_ch = 0; pdc_top_ch = 2; ) : ( pdc_delay = 0; );
+);
+
+@slider
+sv_apply();
+
+@block
+ui_commit ? ( ui_commit = 0; sv_apply(); );
+
+@sample
+x0 = spl0; x1 = spl1;
+spl0 = COUT0[chunk_i]; spl1 = COUT1[chunk_i];
+CIN0[chunk_i] = sv_ftz(sv_f32(x0)); CIN1[chunk_i] = sv_ftz(sv_f32(x1));
+chunk_i += 1;
+chunk_i >= CHUNK ? ( fft_render(CHUNK); chunk_i = 0; );
+
+@gfx 640 520
+ui_frame();
+// ---------------------------------------------------------------------------------------
+// SunVox library: Copyright (c) 2007-2025 Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+// and associated documentation files (the "Software"), to deal in the Software without
+// restriction, including without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions: The above copyright
+// notice and this permission notice shall be included in all copies or substantial portions of
+// the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+// PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+// LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.

@@ -1,0 +1,30 @@
+# Tests
+- `eel/`: offline EEL2 tools. `compile_check.c` and
+  `prep.py` are the original compile checker. `jsfx_prep.py` + `jsfx_run.c` are new: they split a .jsfx into its
+  sections and run it (srate, tempo, sliders, midirecv/midisend queue, spl0/1, and `curve t file.f32` for WaveShaper) on a spec, writing float32 stereo.
+- `eel/gfx_run.c` (built by `eel/build.sh`): runs a JSFX's real @init/@slider/@block/@gfx with a scripted mouse and records gfx_* calls (see the header of the file). `ui_test.py`: 56 checks of the SpectraVoice panel; `render_gfx.py`: PIL renderer of the recorded draw list (mockup PNGs); `ref_sliders_before_ui.txt`: the 74 slider lines of the pre-UI build.
+- `compile_check.sh`: compiles every section of all nine plugins in REAPER order. Output: `compile_check.txt`.
+- `run_tests.py`: builds the inputs (noise, two-saw, 3 Hz FM; for the new modules a 20 Hz–20 kHz sweep at 0.9 and 2.0,
+  ±1.5 noise, impulses, a 0.25 s noise burst + silence, float32-subnormal noise; MIDI drum sequences) and 479 cases (Generator 31, Filter 151, Distortion 65, Reverb 38, DrumSynth 24, SpectraVoice 48, FM 29, Pitch shifter 33, WaveShaper 60)
+  (Generator 31, Filter 151, Distortion 65, Reverb 38, DrumSynth 24, SpectraVoice 48, FM 29, Pitch shifter 33).
+  SpectraVoice cases can carry `harm` (harmonic, freq, vol, width, type: ctl 8 + 9..12 in SunVox, one slider each in
+  the JSFX), `hchanges` (the same at t ≥ 0) and `correct` (hidden ctl 126). `--only=Distortion,Reverb` runs a subset and
+  writes `results_<modules>.md/.csv`. `jsfx_run` prints `memtop=` (the plugin's `sv_memtop`) for the memory report. Each case is rendered with svref_strict,
+  svref_fast, the official sunvox.so, and the JSFX in each precision mode. The comparison goes to `results.md` /
+  `results.csv` (max abs error, RMS, number of differing frames) and the console log to `run.log`. Renders are deleted
+  unless `--keep` is given.
+- `dbg/sv_table.py` was a numpy float32 model of SpectraVoice's table build, used while debugging. It is not in this tree.
+
+FMX: `run_tests_fmx.py` (92 cases -> `results_FMX.md/.csv`, renders in `work_fmx/`), `ui_test_fmx.py` (55 @gfx checks),
+`render_gfx_fmx.py` (offline mockup of the FMX panel). Inputs for the JSFX are fed one host block early (`in_*_js.f32`),
+because the JSFX uses its input one block late.
+
+Generator (drawn waveform / pitch bend / panel update): `run_tests.py --only=Generator` (52 cases, 21 of them with a drawn wave -> `results_Generator.md/.csv`),
+`test_features_generator.py` (65 checks: bit-identity to `baseline_generator_v1/`, bend, @serialize, file loading), `ui_test_generator.py` (147 @gfx checks),
+`render_gfx_generator.py` (offline mockup of the panel). `ref/official/svofficial.c` accepts a 32-point curve for the Generator.
+
+Analog Generator (`psynths_generator2.cpp`): `run_tests_analoggen.py` (135 cases -> `results_AnalogGenerator.md/.csv`, renders in
+`work_analoggen/`, `--only=<substring>`, `--keep`; references `ref/svref_gen2_strict`, `ref/svref_gen2_fast`, `ref/official/svofficial_gen2`;
+tables go to the references as `curve` (32 values) and to the JSFX as `eval DRAWN[...]`), `test_features_analoggen.py` (73 checks: pitch
+bend incl. bit-identity at centre in all precisions, @serialize, file loading, re-init; renders in `work_analoggen_feat/`),
+`ui_test_analoggen.py` (122 @gfx checks), `render_gfx_analoggen.py` (offline mockup of the panel), `compile_check_AnalogGenerator.txt`.

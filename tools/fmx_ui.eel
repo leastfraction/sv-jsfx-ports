@@ -1,0 +1,679 @@
+// ======================================================================================================
+// Custom UI (@gfx). Sliders 1..144 are hidden in REAPER's default panel (145 = the visible 'Custom wave file' slider); this panel edits them instead.
+// Slider access is by SLIDER NUMBER through the generated functions ui_read / ui_write / ui_notify / ui_chg /
+// ui_lbl / ui_desc and the generated metadata arrays (UMIN/UMAX/UDEF range + default, UST wheel step, UL label
+// set, UFM value format, UOP operator 1..6 (0 = global), UPAR SunVox operator parameter index).
+// Editing protocol (as SpectraVoice): every change writes the slider, calls slider_automate() (automation /
+// touch recording) and asks @block to apply it (ui_commit: the sound follows the drag live); at the end of the
+// gesture (mouse release, or 0.4 s after the last wheel step) the touch ends, the host gets sliderchange() and
+// one undo point (sliderchange(-1)).
+// Layout (logical units, scaled by ui_sc to the window; nothing ever leaves the window): title bar, header
+// (12 global controls + routing diagram with the DX algorithm picker), Envelope table (6 operator rows), Oscillator table (6 rows), status.
+// ======================================================================================================
+function ui_px(v) ( max(0, floor(v * ui_sc + 0.5)); );
+function ui_fill(x, y, w, h) local(x0, y0)
+(
+  x0 = ui_px(x); y0 = ui_px(y);
+  gfx_rect(x0, y0, max(1, ui_px(x + w) - x0), max(1, ui_px(y + h) - y0));
+);
+function ui_col(r, g, b) ( gfx_set(r / 255, g / 255, b / 255, 1); );
+function ui_text(s, x, y, w, h, fl) ( gfx_x = ui_px(x); gfx_y = ui_px(y); gfx_drawstr(s, fl, ui_px(x + w), ui_px(y + h)); );
+// operator colour (SunVox draws FMX operators from color2 to color3; here cyan -> violet)
+function ui_opcol(o, a) local(t)
+(
+  t = (o - 1) / 5;
+  gfx_set((40 + t * 150) / 255, (190 - t * 90) / 255, (255 - t * 30) / 255, a);
+);
+function ui_hl(x, y, w) ( ui_fill(x, y, w, max(1 / ui_sc, 1.4)); );
+function ui_vl(x, y, h) ( ui_fill(x, y, max(1 / ui_sc, 1.4), h); );
+
+// ---- edit lifecycle
+function ui_edit_begin() ( ui_drag = 1; ui_hold = 0; );
+function ui_edit_set(id, nv)
+(
+  nv = floor(nv + 0.5);
+  nv < UMIN[id] ? ( nv = UMIN[id] );
+  nv > UMAX[id] ? ( nv = UMAX[id] );
+  nv !== floor(UV[id] + 0.5) ? (
+    ui_write(id, nv); UV[id] = nv;
+    ui_notify(id, 0);                           // slider_automate(): records automation / touch
+    UT[id] === 0 ? ( UT[id] = 1; ui_touch_n += 1; );
+    ui_commit = 1;                              // @block applies it (live)
+  );
+);
+function ui_edit_end() local(i)
+(
+  ui_drag = 0; ui_hold = 0;
+  ui_touch_n > 0 ? (
+    i = 1;
+    loop(144,
+      UT[i] ? ( ui_notify(i, 1); ui_chg(i); UT[i] = 0; );   // end touch, then sliderchange()
+      i += 1;
+    );
+    ui_touch_n = 0;
+    ui_commit = 1;
+    sliderchange(-1);                           // new undo point
+  );
+);
+function ui_set1(id, nv) ( ui_edit_begin(); ui_edit_set(id, nv); ui_edit_end(); );
+function ui_sid(o, p) ( p === 21 && o === 6 ? 0 : 10 + p * 6 + o - 1; );   // slider number of operator o (1..6), parameter p
+
+// ---- value text
+function ui_note(v, s) local(n, r, oc, nm)
+(
+  n = floor(v / 64); r = v - n * 64; oc = floor(n / 12); nm = n - oc * 12;
+  nm === 0 ? strcpy(#ui_n, "C") : nm === 1 ? strcpy(#ui_n, "C#") : nm === 2 ? strcpy(#ui_n, "D") : nm === 3 ? strcpy(#ui_n, "D#") :
+  nm === 4 ? strcpy(#ui_n, "E") : nm === 5 ? strcpy(#ui_n, "F") : nm === 6 ? strcpy(#ui_n, "F#") : nm === 7 ? strcpy(#ui_n, "G") :
+  nm === 8 ? strcpy(#ui_n, "G#") : nm === 9 ? strcpy(#ui_n, "A") : nm === 10 ? strcpy(#ui_n, "A#") : strcpy(#ui_n, "B");
+  r === 0 ? sprintf(s, "%s%d", #ui_n, oc) : sprintf(s, "%s%d+%d", #ui_n, oc, r);
+);
+function ui_valstr(id, v, s)
+(
+  UL[id] > 0 ? ui_lbl(UL[id], v - UMIN[id], s) :
+  UFM[id] === 1 ? ( v === 0 ? strcpy(s, "0") : sprintf(s, "%+d", v) ) :
+  UFM[id] === 2 ? sprintf(s, "x%.3f", v / 1000) :
+  UFM[id] === 3 ? ( v === 0 ? strcpy(s, "off") : ui_note(v, s) ) :
+  UFM[id] === 5 ? sprintf(s, "%.3f", v / 1000) :
+  UFM[id] === 6 ? ( v >= 32768 ? strcpy(s, "off") : sprintf(s, "%d", v) ) :
+  UFM[id] === 7 ? ( v === 0 ? strcpy(s, "off") : sprintf(s, "%d st", v) ) :
+  sprintf(s, "%d", v);
+);
+
+// ---- right-click menus (enum: pick a value; numeric: reset / min / max / x2 / half)
+function ui_menu(id, v) local(mn, mx, i, r)
+(
+  mn = UMIN[id]; mx = UMAX[id];
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  UL[id] > 0 ? (
+    strcpy(#ui_m, "");
+    i = mn;
+    while (i <= mx) (
+      i === v ? strcat(#ui_m, "!");
+      ui_lbl(UL[id], i - mn, #ui_t);
+      strcat(#ui_m, #ui_t);
+      i < mx ? strcat(#ui_m, "|");
+      i += 1;
+    );
+    r = gfx_showmenu(#ui_m);
+    r > 0 ? ui_set1(id, mn + r - 1);
+  ) : (
+    strcpy(#ui_m, "Reset to default|Minimum|Maximum|Double (x2)|Half (/2)");
+    r = gfx_showmenu(#ui_m);
+    r === 1 ? ui_set1(id, UDEF[id]) :
+    r === 2 ? ui_set1(id, mn) :
+    r === 3 ? ui_set1(id, mx) :
+    r === 4 ? ui_set1(id, v * 2) :
+    r === 5 ? ui_set1(id, v / 2);
+  );
+  ui_ignore = 1;                                // swallow the mouse-up that closed the menu
+);
+// operator menu (right-click on the operator number): reset / copy / paste the whole operator (one undo point)
+function ui_opmenu(o) local(r, p, id)
+(
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  sprintf(#ui_m, "#Operator %d||Reset operator to defaults|Copy operator|%sPaste operator", o, ui_clip ? "" : "#");
+  r = gfx_showmenu(#ui_m);
+  r === 2 ? (
+    ui_edit_begin(); p = 0; loop(22, id = ui_sid(o, p); id ? ui_edit_set(id, UDEF[id]); p += 1; ); ui_edit_end();
+  ) : r === 3 ? (
+    p = 0; loop(22, id = ui_sid(o, p); UCLIP[p] = id ? floor(UV[id] + 0.5) : 0; p += 1; ); ui_clip = 1;
+  ) : r === 4 && ui_clip ? (
+    ui_edit_begin(); p = 0; loop(21, id = ui_sid(o, p); id ? ui_edit_set(id, UCLIP[p]); p += 1; ); ui_edit_end();   // output routing (p 21) is not pasted
+  );
+  ui_ignore = 1;
+);
+
+// ---- one editable cell. bar = 1: tinted fill proportional to the value.
+//   drag (up / right = more; Shift or Ctrl = fine /10; both = /100), wheel (Shift/Ctrl = 1 unit),
+//   double-click = default, right-click = menu; enum cells: click = next (Shift: previous), wheel steps.
+function ui_hover(x, y, w, h) ( ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && !ui_ignore && !ui_modal && !ui_cwdrag; );
+function ui_cell(id, x, y, w, h, bar) local(hov, v, mn, mx, rng, isenum, fw, nv, act, d)
+(
+  v = floor(UV[id] + 0.5); mn = UMIN[id]; mx = UMAX[id]; rng = mx - mn; isenum = UL[id] > 0;
+  hov = ui_hover(x, y, w, h) && (ui_act === 0 || ui_act === id);
+  hov ? ( ui_hot = id );
+  hov && ui_lpress ? (
+    (ui_lastid === id && ui_now - ui_lastt < 0.35) ? (
+      ui_lastid = 0;
+      ui_set1(id, UDEF[id]);                    // double-click: default
+    ) : (
+      ui_lastid = id; ui_lastt = ui_now;
+      isenum ? (
+        nv = v + (ui_shift ? -1 : 1);
+        nv > mx ? ( nv = mn ) : nv < mn ? ( nv = mx );
+        ui_set1(id, nv);
+      ) : (
+        ui_act = id; ui_v0 = v; ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; ui_edit_begin();
+      );
+    );
+  );
+  hov && ui_rpress ? ui_menu(id, v);
+  ui_act === id && ui_l ? (
+    ui_fine !== ui_m0 ? ( ui_v0 = floor(UV[id] + 0.5); ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; );
+    fw = (ui_shift && ui_ctrl) ? 0.01 : ui_fine ? 0.1 : 1;
+    ui_edit_set(id, ui_v0 + ((ui_mx - ui_x0) - (ui_my - ui_y0)) * rng / 250 * fw);
+  );
+  hov && mouse_wheel !== 0 && ui_act === 0 ? (
+    ui_edit_begin();
+    d = mouse_wheel > 0 ? 1 : -1;
+    ui_edit_set(id, floor(UV[id] + 0.5) + d * ((isenum || ui_fine) ? 1 : UST[id]));
+    ui_hold = ui_now + 0.4;                     // end of wheel gesture
+    mouse_wheel = 0;
+  );
+  act = ui_act === id;
+  v = floor(UV[id] + 0.5);
+  act ? ui_col(78, 98, 124) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  (bar && rng > 0) ? (
+    gfx_set(0.20, 0.50, 0.85, 0.50);
+    UFM[id] === 1 ? (                            // signed: bar from the centre
+      ui_fill(x + w * min(-mn, v - mn) / rng, y, w * abs(v) / rng, h);
+    ) : ui_fill(x, y, w * (v - mn) / rng, h);
+  );
+  ui_valstr(id, v, #ui_s);
+  ui_dim ? ui_col(125, 137, 150) : ui_col(228, 234, 240);
+  ui_text(#ui_s, x, y, w, h, 5);
+);
+
+// ---- routing toggles of operator o: targets 2..6 (higher operators only) and Out. Bit of target t: 7 - t; Out: bit 0.
+function ui_route(o, x, y, w, h) local(id, v, k, bx, bw, bit, ok, on, hov, t)
+(
+  id = ui_sid(o, 21);
+  v = id ? floor(UV[id] + 0.5) : 1;
+  bw = (w - 5 * 2) / 6;
+  k = 0;
+  loop(6,
+    bx = x + k * (bw + 2);
+    t = k + 2;                                  // k 0..4 -> ops 2..6, k 5 -> Out
+    bit = k === 5 ? 1 : 2 ^ (7 - t);
+    ok = k === 5 ? 1 : t > o;
+    on = (v & bit) !== 0;
+    hov = ok && id && ui_hover(bx, y, bw, h) && ui_act === 0;
+    hov ? ( ui_hot = id );
+    hov && ui_lpress ? ( ui_set1(id, v ~ bit); v = floor(UV[id] + 0.5); on = (v & bit) !== 0; );
+    hov && ui_rpress ? ui_menu(id, v);
+    !ok ? ( ui_col(30, 37, 47); ui_fill(bx, y, bw, h); ) : (
+      on ? ( k === 5 ? ui_col(255, 166, 48) : ui_opcol(t, 1); ) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+      ui_fill(bx, y, bw, h);
+      on ? ui_col(16, 20, 26) : ui_col(150, 162, 175);
+      k === 5 ? strcpy(#ui_s, "Out") : sprintf(#ui_s, "%d", t);
+      ui_text(#ui_s, bx, y, bw, h, 5);
+    );
+    k += 1;
+  );
+);
+
+// ---- envelope picture of operator o (A, D, sustain plateau, R; time axis ~ sqrt(ms)); height ~ volume
+function ui_envpic(o, x, y, w, h) local(a, d, s, r, ac, dc, rc, sus, vol, wa, wd, ws, wr, tot, px0, px1, npx, k, t, lv, rl, x0, yb, hh)
+(
+  a = UV[ui_sid(o, 1)]; d = UV[ui_sid(o, 2)]; s = UV[ui_sid(o, 3)]; r = UV[ui_sid(o, 4)];
+  ac = UV[ui_sid(o, 5)]; dc = UV[ui_sid(o, 6)]; rc = UV[ui_sid(o, 7)]; sus = UV[ui_sid(o, 8)]; vol = UV[ui_sid(o, 0)];
+  ui_col(31, 39, 50); ui_fill(x, y, w, h);
+  wa = sqrt(a) + 1; wd = sqrt(d) + 1; wr = sqrt(r) + 1; ws = sus === 1 ? (wa + wd + wr) * 0.35 + 8 : 0;
+  tot = wa + wd + ws + wr;
+  px0 = ui_px(x + 2); px1 = ui_px(x + w - 2); npx = px1 - px0;
+  yb = ui_px(y + h - 2); hh = ui_px(y + h - 2) - ui_px(y + 3);
+  ui_dim ? gfx_set(0.45, 0.5, 0.56, 0.6) : ui_opcol(o, 0.85);
+  rl = s / 32768;                               // level when the release starts (sustain off: the decay ends at S, then releases)
+  k = 0;
+  loop(npx,
+    t = (k + 0.5) / npx * tot;
+    t < wa ? ( lv = crv(floor(32768 * t / wa), ac) / 32768; ) :
+    t < wa + wd ? ( lv = (floor(crv(floor(32768 * (1 - (t - wa) / wd)), dc) * (32768 - s) / 32768) + s) / 32768; ) :
+    t < wa + wd + ws ? ( lv = rl; ) :
+    ( lv = rl * crv(floor(32768 * (1 - (t - wa - wd - ws) / wr)), rc) / 32768; );
+    lv *= min(1, vol / 32768);
+    lv > 0.004 ? gfx_rect(px0 + k, yb - floor(lv * hh + 0.5), 1, max(1, floor(lv * hh + 0.5)));
+    k += 1;
+  );
+  sus === 2 ? ( ui_col(150, 162, 175); gfx_setfont(2); ui_text("rpt", x, y, w - 3, 12, 2); gfx_setfont(1); );
+);
+// ---- waveform picture of operator o (one cycle of its wavetable)
+function ui_wavepic(o, x, y, w, h) local(wv, tb, px0, px1, npx, k, v, ym, hh, nz)
+(
+  wv = floor(UV[ui_sid(o, 13)] + 0.5); nz = UV[ui_sid(o, 14)];
+  tb = wv > 0 ? WT + (wv - 1) * 257 : CW;
+  (wv === 0 && ui_hover(x, y, w, h) && ui_act === 0) ? ( ui_hint = 3; ui_lpress ? ( ui_cwopen = 1; ui_cwjust = 1; ); );
+  ui_col(31, 39, 50); ui_fill(x, y, w, h);
+  ui_col(48, 60, 76); ui_hl(x, y + h / 2, w);
+  px0 = ui_px(x + 2); px1 = ui_px(x + w - 2); npx = px1 - px0;
+  ym = ui_px(y + h / 2); hh = (ui_px(y + h - 3) - ui_px(y + 3)) / 2;
+  ui_dim ? gfx_set(0.45, 0.5, 0.56, 0.6) : ui_opcol(o, 0.85);
+  k = 0;
+  loop(npx,
+    v = max(-1, min(1, tb[floor(k * 256 / npx)]));
+    v >= 0 ? gfx_rect(px0 + k, ym - floor(v * hh + 0.5), 1, max(1, floor(v * hh + 0.5))) : gfx_rect(px0 + k, ym, 1, max(1, floor(-v * hh + 0.5)));
+    k += 1;
+  );
+  nz > 0 ? ( gfx_set(1, 1, 1, 0.08 + 0.25 * nz / 32768); ui_fill(x, y + 2, w, h - 4); );
+  wv === 0 ? ( ui_col(150, 162, 175); gfx_setfont(2); ui_text("custom (click: edit)", x, y, w - 3, 12, 2); gfx_setfont(1); );
+);
+
+// ---- DX-style algorithm picker. Current algorithm = the one whose 5 output masks match and whose feedback operator is the only
+// one with feedback (several algorithms share a routing and differ only in the feedback operator: with no feedback anywhere the
+// last picked one wins, else the lowest number). 0 = custom routing.
+function ui_alg_cur() local(a, i, ok, found)
+(
+  found = 0;
+  a = 0;
+  loop(32,
+    ok = 1; i = 0;
+    loop(5, floor(UV[ui_sid(i + 1, 21)] + 0.5) !== ALGM[a * 8 + i] ? ok = 0; i += 1; );
+    i = 0;
+    loop(6, (i + 1 !== ALGF[a] && UV[ui_sid(i + 1, 19)] > 0) ? ok = 0; i += 1; );
+    ok ? ( (found === 0 || a + 1 === ui_alg_last) ? found = a + 1; );
+    a += 1;
+  );
+  found;
+);
+// pick algorithm a (1..32): output masks of ops 1..5 + the feedback amount (the largest one now set) moved to the algorithm's
+// feedback operator; one undo point
+function ui_alg_set(a) local(i, fbmax)
+(
+  a = max(1, min(32, a));
+  fbmax = 0; i = 0; loop(6, fbmax = max(fbmax, floor(UV[ui_sid(i + 1, 19)] + 0.5)); i += 1; );
+  ui_edit_begin();
+  i = 0; loop(5, ui_edit_set(ui_sid(i + 1, 21), ALGM[(a - 1) * 8 + i]); i += 1; );
+  i = 0; loop(6, ui_edit_set(ui_sid(i + 1, 19), i + 1 === ALGF[a - 1] ? fbmax : 0); i += 1; );
+  ui_edit_end();
+  ui_alg_last = a;
+);
+function ui_algpick(x, y, w, h) local(cur, hov, aw, r, a, nx)
+(
+  cur = ui_alg_cur();
+  aw = 14;
+  hov = ui_hover(x, y, w, h) && ui_act === 0;
+  hov ? ui_hint = 4;
+  nx = cur ? cur : ui_alg_last;
+  hov && ui_lpress ? (
+    ui_mx < x + aw ? ui_alg_set(nx > 1 ? nx - 1 : 32) :
+    ui_mx >= x + w - aw ? ui_alg_set(nx >= 1 && nx < 32 ? nx + 1 : 1) : ui_rpress = 1;
+  );
+  hov && mouse_wheel !== 0 ? ( ui_alg_set(mouse_wheel > 0 ? (nx >= 1 && nx < 32 ? nx + 1 : 1) : (nx > 1 ? nx - 1 : 32)); mouse_wheel = 0; );
+  hov && ui_rpress ? (
+    gfx_x = mouse_x; gfx_y = mouse_y;
+    strcpy(#ui_m, "#DX algorithm (sets the routing + feedback operator)|"); a = 1;
+    loop(32, sprintf(#ui_t, "%sDX algorithm %d%s", a === cur ? "!" : "", a, a < 32 ? "|" : ""); strcat(#ui_m, #ui_t); a += 1; );
+    r = gfx_showmenu(#ui_m);
+    r > 1 ? ui_alg_set(r - 1);
+    ui_ignore = 1;
+  );
+  cur = ui_alg_cur();
+  hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69); ui_fill(x, y, w, h);
+  ui_col(150, 162, 175); gfx_setfont(2);
+  ui_text("<", x, y, aw, h, 5); ui_text(">", x + w - aw, y, aw, h, 5);
+  cur ? ( ui_col(255, 166, 48); sprintf(#ui_s, "DX algorithm %d", cur); ) : ( ui_col(150, 162, 175); strcpy(#ui_s, "DX algorithm: custom"); );
+  ui_text(#ui_s, x + aw, y, w - 2 * aw, h, 5);
+  gfx_setfont(1);
+  cur;
+);
+
+// ---- routing diagram (as SunVox's FMX panel): boxes 1..6 + OUT, links drawn under the boxes, feedback loops above
+function ui_diagram(x, y, w, h) local(bs, sp, o, bx, by, v, id, k, t, tx, y3, act, fb, mt, alg, afb)
+(
+  ui_col(26, 33, 43); ui_fill(x, y, w, h);
+  gfx_setfont(2); ui_col(125, 137, 150); ui_text("Routing (live activity)", x + 6, y + 2, w, 12, 0);
+  alg = ui_algpick(x + w - 136, y + 3, 130, 15);
+  afb = alg > 0 ? ALGF[alg - 1] : 0;            // the algorithm's feedback operator (drawn dim while its feedback is 0)
+  bs = 20; sp = (w - 16 - bs) / 6; by = y + 28;
+  act = ui_opact; ui_opact = 0;
+  o = 1;
+  loop(6,
+    bx = x + 8 + (o - 1) * sp;
+    id = ui_sid(o, 21); v = id ? floor(UV[id] + 0.5) : 1;
+    v === 0 ? ( gfx_set(0.4, 0.45, 0.5, 0.6); ) : ui_opcol(o, 1);
+    k = 0;
+    loop(6,
+      t = 6 - k;                                // bit k -> operator t+1 (k = 0: output)
+      (v & (2 ^ k)) ? (
+        tx = x + 8 + t * sp;
+        tx === bx + sp ? ( ui_hl(bx + bs, by + bs / 2, sp - bs) ) : (
+          y3 = by + bs + 4 + (o - 1) * 4;
+          ui_vl(bx + bs / 2 + 3, by + bs, y3 - by - bs); ui_hl(bx + bs / 2 + 3, y3, tx + bs / 2 - 3 - bx - bs / 2 - 3);
+          ui_vl(tx + bs / 2 - 3, by + bs, y3 - by - bs + 1.4);
+        );
+      );
+      k += 1;
+    );
+    fb = UV[ui_sid(o, 19)]; mt = floor(UV[ui_sid(o, 20)] + 0.5);
+    (fb > 0 || o === afb) ? (
+      (fb > 0 && (mt === 0 || mt === 1 || mt === 9)) ? ui_opcol(o, 1) : gfx_set(0.4, 0.45, 0.5, 0.6);
+      ui_vl(bx + bs / 2, by - 6, 6); ui_hl(bx + bs / 2, by - 6, bs / 2 + 4); ui_vl(bx + bs + 4, by - 6, bs / 2 + 6); ui_hl(bx + bs, by + bs / 2, 4);
+    );
+    (act & (2 ^ (o - 1))) ? ( ui_opcol(o, 0.45); ui_fill(bx, by, bs, bs); );
+    v === 0 ? gfx_set(0.4, 0.45, 0.5, 0.6) : ui_opcol(o, 1);
+    ui_fill(bx, by, bs, 1.4); ui_fill(bx, by + bs - 1.4, bs, 1.4); ui_fill(bx, by, 1.4, bs); ui_fill(bx + bs - 1.4, by, 1.4, bs);
+    gfx_setfont(1); sprintf(#ui_s, "%d", o); ui_text(#ui_s, bx, by, bs, bs, 5);
+    o += 1;
+  );
+  bx = x + 8 + 6 * sp;
+  (act & 64) ? ( gfx_set(1, 0.65, 0.19, 0.35); ui_fill(bx - 6, by, bs + 12, bs); );
+  ui_col(255, 166, 48); gfx_setfont(2); ui_text("OUT", bx - 6, by, bs + 12, bs, 5);
+);
+
+// title-bar toggle for the voice-steal de-click (slider 146, not in SunVox): one undo point per click
+function ui_dcbtn(x, y, w, h) local(hov, on)
+(
+  hov = ui_hover(x, y, w, h) && ui_act === 0;
+  hov ? ui_hint = 5;
+  hov && ui_lpress ? ( sv_declick = sv_declick >= 0.5 ? 0 : 1; slider_automate(sv_declick); slider_automate(sv_declick, 1); sliderchange(sv_declick); sliderchange(-1); );
+  on = sv_declick >= 0.5;
+  on ? ui_col(0, 112, 190) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69); ui_fill(x, y, w, h);
+  gfx_setfont(2); on ? ui_col(236, 240, 244) : ui_col(150, 162, 175);
+  ui_text(on ? "De-click: on" : "De-click: off", x, y, w, h, 5); gfx_setfont(1);
+);
+
+// operator number cell (row label); right-click = operator menu
+function ui_opnum(o, x, y, w, h) local(hov)
+(
+  hov = ui_hover(x, y, w, h) && ui_act === 0;
+  hov ? ui_hotop = o;
+  hov && ui_rpress ? ui_opmenu(o);
+  hov ? ui_col(52, 64, 80) : ui_col(34, 42, 54); ui_fill(x, y, w, h);
+  ui_dim ? gfx_set(0.43, 0.48, 0.53, 1) : ui_opcol(o, 1);
+  gfx_setfont(3); sprintf(#ui_s, "%d", o); ui_text(#ui_s, x, y, w, h, 5); gfx_setfont(1);
+);
+
+// ======================================================================================================
+// Custom waveform editor (modal panel over the main window; opened by the title-bar button or a click on a custom
+// operator's waveform picture). 256 points, -1..+1. Drawing / buttons write CW (read by the oscillators; the audio thread
+// only reads it), bump the hidden revision slider (slider_automate: marks the project dirty) and end the gesture with one
+// undo point. The data itself is saved by @serialize.
+// ======================================================================================================
+function ui_btn(lab, x, y, w, h) local(hov)
+(
+  hov = ui_hover(x, y, w, h) && ui_act === 0;
+  hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  ui_col(228, 234, 240); ui_text(lab, x, y, w, h, 5);
+  hov && ui_lpress;
+);
+function ui_cw_touch() ( ui_edit_begin(); ui_edit_set(144, UV[144] >= UMAX[144] ? 0 : UV[144] + 1); );
+function ui_cw_round() local(a) ( a = 0; loop(256, CW[a] = floor(max(-1, min(1, CW[a])) * 32768 + 0.5) / 32768; a += 1; ); CW[256] = CW[0]; );
+function ui_cw_op(k) local(a, pk, m, pass)
+(
+  ui_cw_touch();
+  k === 1 ? memcpy(CW, WT + 5 * 257, 257) :                        // Reset: the base sine
+  k === 2 ? memset(CW, 0, 257) :                                   // Clear
+  k === 3 ? (                                                      // Smooth: two [1 2 1]/4 passes, circular
+    pass = 0;
+    loop(2,
+      a = 0; loop(256, CWT[a] = (CW[(a + 255) & 255] + 2 * CW[a] + CW[(a + 1) & 255]) / 4; a += 1; );
+      memcpy(CW, CWT, 256); pass += 1;
+    );
+  ) :
+  k === 4 ? (                                                      // Normalize to peak 1
+    pk = 0; a = 0; loop(256, pk = max(pk, abs(CW[a])); a += 1; );
+    pk > 0 ? ( a = 0; loop(256, CW[a] = CW[a] / pk; a += 1; ); );
+  ) :
+  k === 5 ? (                                                      // Remove DC offset
+    m = 0; a = 0; loop(256, m += CW[a]; a += 1; ); m /= 256;
+    a = 0; loop(256, CW[a] = CW[a] - m; a += 1; );
+  ) :
+  k === 6 ? ( a = 0; loop(256, CW[a] = -CW[a]; a += 1; ); ) :     // Invert
+  k === 7 ? ( a = 0; loop(256, CWT[a] = CW[255 - a]; a += 1; ); memcpy(CW, CWT, 256); ) :   // Reverse
+  (k >= 8 && k <= 16) ? memcpy(CW, WT + (k - 8) * 257, 257);       // copy of base waveform 1..9
+  ui_cw_round();
+  ui_edit_end();
+);
+function ui_cw_menu() local(r)
+(
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  r = gfx_showmenu("Reset (sine)|Clear|Smooth|Normalize|Remove DC offset|Invert|Reverse|Copy: triangle|Copy: triangle^3|Copy: saw|Copy: saw^3|Copy: square|Copy: sin|Copy: hsin|Copy: asin|Copy: sin^3");
+  r > 0 ? ui_cw_op(r);
+  ui_ignore = 1;
+);
+// draw / interpolate at logical point (cx, cy) of the drawing area
+function ui_cw_at(cx, cy) local(i, v, i0, k)
+(
+  i = max(0, min(255, floor((cx - ui_cax) * 256 / ui_caw)));
+  v = max(-1, min(1, 1 - 2 * (cy - ui_cay) / ui_cah));
+  v = floor(v * 32768 + 0.5) / 32768;
+  (ui_cwprev >= 0 && ui_cwprev !== i) ? (
+    i0 = ui_cwprev; k = i0 < i ? 1 : -1;
+    while (i0 !== i) (
+      i0 += k;
+      CW[i0] = floor((ui_cwprevv + (v - ui_cwprevv) * (i0 - ui_cwprev) / (i - ui_cwprev)) * 32768 + 0.5) / 32768;
+    );
+  ) : CW[i] = v;
+  CW[256] = CW[0];
+  ui_cwprev = i; ui_cwprevv = v;
+);
+function ui_cwthumb(x, y, w, h) local(px0, npx, k, ym, hh, v)
+(
+  ui_col(31, 39, 50); ui_fill(x, y, w, h);
+  ui_col(48, 60, 76); ui_hl(x, y + h / 2, w);
+  px0 = ui_px(x + 1); npx = ui_px(x + w - 1) - px0; ym = ui_px(y + h / 2); hh = (ui_px(y + h - 1) - ui_px(y + 1)) / 2;
+  gfx_set(0.31, 0.78, 1, 1);
+  k = 0;
+  loop(npx, v = max(-1, min(1, CW[floor(k * 256 / npx)])); gfx_rect(px0 + k, ym - floor(v * hh + 0.5), 1, max(1, ui_px(1))); k += 1; );
+);
+function ui_cwbtn(x, y, w, h) local(hov)
+(
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && !ui_ignore && ui_act === 0 && !ui_cwdrag;
+  hov ? ui_hint = 1;
+  hov && ui_lpress ? ( ui_cwopen = !ui_cwopen; ui_cwopen ? ui_cwjust = 1; );
+  ui_cwopen ? ui_col(0, 112, 190) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  gfx_setfont(2); ui_col(228, 234, 240); ui_text("Custom wave", x + 6, y, w - 50, h, 4);
+  ui_cwthumb(x + w - 44, y + 2, 40, h - 4);
+);
+function ui_cwpanel() local(px, py, pw, ph, x, y, i, v, x0, x1, ym, hov, o, id, inarea, ix)
+(
+  gfx_set(0.03, 0.05, 0.08, 0.68); ui_fill(0, 25, ui_lw, ui_lh - 25);
+  pw = 640; ph = 400; px = (ui_lw - pw) / 2; py = 34;
+  ui_col(26, 33, 43); ui_fill(px, py, pw, ph);
+  ui_col(0, 155, 255); ui_fill(px, py, pw, 2);
+  gfx_setfont(3); ui_col(236, 240, 244); ui_text("Custom waveform", px + 12, py + 5, 180, 22, 4);
+  gfx_setfont(2); ui_col(125, 137, 150);
+  strcpy(#ui_t, "256 points. Used by operators:");
+  o = 1; ix = 0;
+  loop(6,
+    id = ui_sid(o, 21);
+    (floor(UV[ui_sid(o, 13)] + 0.5) === 0 && (id ? floor(UV[id] + 0.5) : 1) !== 0) ? ( sprintf(#ui_s, " %d", o); strcat(#ui_t, #ui_s); ix = 1; );
+    o += 1;
+  );
+  !ix ? strcat(#ui_t, " none (set an operator's waveform to custom)");
+  ui_text(#ui_t, px + 190, py + 5, pw - 230, 22, 4);
+  gfx_setfont(1);
+  ui_btn("X", px + pw - 30, py + 5, 22, 20) ? ui_cwopen = 0;
+  // buttons
+  x = px + 12; y = py + 32;
+  ui_btn("Reset", x, y, 54, 22) ? ui_cw_op(1); x += 60;
+  ui_btn("Clear", x, y, 50, 22) ? ui_cw_op(2); x += 56;
+  ui_btn("Smooth", x, y, 58, 22) ? ui_cw_op(3); x += 64;
+  ui_btn("Normalize", x, y, 72, 22) ? ui_cw_op(4); x += 78;
+  ui_btn("Invert", x, y, 52, 22) ? ui_cw_op(6); x += 58;
+  ui_btn("Reverse", x, y, 60, 22) ? ui_cw_op(7); x += 66;
+  gfx_setfont(2); ui_col(150, 162, 175); ui_text("Capture input:", x + 8, y, 80, 22, 4); gfx_setfont(1);
+  ui_cell(7, x + 92, y, px + pw - 12 - (x + 92), 22, 0);
+  // drawing area
+  ui_cax = px + 12; ui_cay = py + 62; ui_caw = pw - 24; ui_cah = 280;
+  ui_col(18, 24, 32); ui_fill(ui_cax, ui_cay, ui_caw, ui_cah);
+  ui_col(36, 46, 60);
+  ui_fill(ui_cax, ui_cay + ui_cah * 0.25, ui_caw, 1); ui_fill(ui_cax, ui_cay + ui_cah * 0.75, ui_caw, 1);
+  ui_fill(ui_cax + ui_caw * 0.25, ui_cay, 1, ui_cah); ui_fill(ui_cax + ui_caw * 0.5, ui_cay, 1, ui_cah); ui_fill(ui_cax + ui_caw * 0.75, ui_cay, 1, ui_cah);
+  ui_col(70, 86, 106); ui_fill(ui_cax, ui_cay + ui_cah * 0.5, ui_caw, 1);
+  ym = ui_cay + ui_cah * 0.5;
+  i = 0;
+  loop(256,
+    v = max(-1, min(1, CW[i]));
+    x0 = ui_cax + ui_caw * i / 256; x1 = ui_cax + ui_caw * (i + 1) / 256;
+    gfx_set(0.0, 0.42, 0.85, 0.55);
+    v >= 0 ? ui_fill(x0, ym - v * ui_cah / 2, x1 - x0, v * ui_cah / 2) : ui_fill(x0, ym, x1 - x0, -v * ui_cah / 2);
+    gfx_set(0.45, 0.82, 1, 1);
+    ui_fill(x0, ym - v * ui_cah / 2 - 0.7, x1 - x0, 1.4);
+    i += 1;
+  );
+  gfx_setfont(2); ui_col(125, 137, 150);
+  ui_text("+1", ui_cax + 3, ui_cay + 1, 30, 12, 4); ui_text("0", ui_cax + 3, ym + 1, 30, 12, 4); ui_text("-1", ui_cax + 3, ui_cay + ui_cah - 13, 30, 12, 4);
+  // editing
+  inarea = ui_hover(ui_cax, ui_cay, ui_caw, ui_cah) && ui_act === 0;
+  inarea ? ( ui_hint = 2; ui_cwpt = max(0, min(255, floor((ui_mx - ui_cax) * 256 / ui_caw))); );
+  inarea && ui_lpress ? (
+    (ui_lastid === -2 && ui_now - ui_lastt < 0.35) ? ( ui_lastid = 0; ui_cw_op(1); ) : (
+      ui_lastid = -2; ui_lastt = ui_now;
+      ui_cwdrag = 1; ui_cwprev = -1; ui_cw_touch();
+      ui_cw_at(ui_mx, ui_my);
+    );
+  );
+  ui_cwdrag && ui_l ? ui_cw_at(ui_mx, ui_my);
+  inarea && ui_rpress ? ui_cw_menu();
+  // help
+  ui_col(150, 162, 175);
+  ui_text("Drag with the left mouse button to draw. Double-click: reset to a sine. Right-click: menu (more shapes).", px + 12, ui_cay + ui_cah + 6, pw - 24, 13, 4);
+  ui_text("Files: pick a .wav / .txt / .raw in the 'Custom wave file' slider above the panel (REAPER Data/FMXWaves).", px + 12, ui_cay + ui_cah + 19, pw - 24, 13, 4);
+  ui_text("Whole file = one cycle. Saved with the project, presets and undo. Esc, X or a click outside closes.", px + 12, ui_cay + ui_cah + 32, pw - 24, 13, 4);
+  // click outside the panel closes it (not on the click that opened it)
+  ui_cwjust ? ui_cwjust = 0 : ( ui_lpress && !(ui_mx >= px && ui_mx < px + pw && ui_my >= py && ui_my < py + ph) && !ui_cwdrag ) ? ui_cwopen = 0;
+);
+
+// ---- the panel
+function ui_frame() local(gap, cellw, k, hid, bmax, c, cx, cy, ncol, hdw, dgw, ty, rowh, avail, x, o, ry, fy, ncl, xs, ws, tw, nc, wsum, unit, id, ty2)
+(
+  ui_key = gfx_getchar();                       // flush keys; makes mouse_cap carry Shift / Ctrl without a click
+  ui_now = time_precise();
+  ui_key === 27 && ui_cwopen ? ui_cwopen = 0;
+  ui_modal = ui_cwopen;                         // while the custom wave editor is open the main window is inert
+  ui_hint = 0;
+  ui_sc = max(0.4, min(gfx_w / 780, gfx_h / 620));
+  ui_lw = gfx_w / ui_sc; ui_lh = gfx_h / ui_sc;
+  ui_mx = mouse_x / ui_sc; ui_my = mouse_y / ui_sc;
+  ui_l = (mouse_cap & 1) !== 0; ui_r = (mouse_cap & 2) !== 0;
+  ui_shift = (mouse_cap & 8) !== 0; ui_ctrl = (mouse_cap & 4) !== 0;
+  ui_fine = (ui_shift || ui_ctrl) ? 1 : 0;
+  (!ui_l && !ui_r) ? ( ui_ignore = 0 );
+  ui_lpress = ui_l && !ui_pl && !ui_ignore;
+  ui_rpress = ui_r && !ui_pr && !ui_ignore;
+  ui_hot = 0; ui_dim = 0; ui_hotop = 0;
+  ui_read();
+
+  gfx_clear = 22 + 28 * 256 + 36 * 65536;
+  ncl = ui_px(12);
+  ncl !== ui_fs_last ? (
+    gfx_setfont(1, "Arial", ncl);
+    gfx_setfont(2, "Arial", ui_px(10.5));
+    gfx_setfont(3, "Arial", ui_px(14), 'b');
+    ui_fs_last = ncl;
+  );
+
+  // title bar
+  ui_col(30, 38, 50); ui_fill(0, 0, ui_lw, 24);
+  ui_col(0, 155, 255); ui_fill(0, 24, ui_lw, 1);
+  gfx_setfont(3); ui_col(236, 240, 244); ui_text("SunVox FMX (port)", 10, 0, 300, 24, 4);
+  gfx_setfont(2); ui_col(125, 137, 150);
+  bmax = 0; c = 0; loop(16, bmax = max(bmax, abs(PBC[c])); c += 1; );
+  bmax > 0.005 ? sprintf(#ui_s, "6-operator FM  |  %d Hz%s  |  bend %.2f st  |  voices: %d", srate_m, use_rs ? " (resampled)" : "", bmax, ui_nvoices) :
+  sprintf(#ui_s, "6-operator FM  |  %d Hz%s  |  voices: %d", srate_m, use_rs ? " (resampled)" : "", ui_nvoices);
+  ui_text(#ui_s, ui_lw - 370, 0, 360, 24, 6);
+  ui_cwbtn(176, 3, 132, 18);
+  ui_dcbtn(314, 3, 86, 18);
+
+  // header: 12 global controls (6 + 6) and the routing diagram
+  dgw = 290; hdw = ui_lw - 20 - dgw - 10;
+  ncol = 6; gap = 6; cellw = (hdw - (ncol - 1) * gap) / ncol;
+  k = 0;
+  loop(12,
+    hid = k < 9 ? k + 1 : k === 9 ? 141 : k === 10 ? 142 : 143;
+    cx = 10 + (k % ncol) * (cellw + gap); cy = 30 + floor(k / ncol) * 38;
+    gfx_setfont(2); ui_col(125, 137, 150); ui_hlabel(k, #ui_t); ui_text(#ui_t, cx, cy, cellw, 12, 4);
+    gfx_setfont(1);
+    ui_cell(hid, cx, cy + 13, cellw, 22, hid === 1 || hid === 2 || hid === 9 || hid === 141);
+    k += 1;
+  );
+  ui_diagram(ui_lw - 10 - dgw, 30, dgw, 76);
+
+  // tables
+  fy = ui_lh - 22;
+  ty = 112;
+  rowh = max(16, min(34, floor((fy - 6 - ty - 2 * 32 - 8) / 12)));
+  avail = ui_lw - 20;
+  tw = 96;                                      // picture column
+  // ---- Envelope table: # | 13 parameter columns | picture
+  nc = 13; unit = (avail - 24 - tw - (nc + 1) * 3) / nc;
+  gfx_setfont(2);
+  ui_col(0, 155, 255); ui_text("ENVELOPE", 10, ty, 80, 14, 4);
+  ui_col(48, 60, 76); ui_hl(76, ty + 7, avail - 66);
+  ty += 14;
+  ui_col(150, 162, 175);
+  x = 10 + 24 + 3;
+  k = 0;
+  loop(nc,
+    ui_colhdr(0, k, #ui_t); ui_text(#ui_t, x, ty, unit, 16, 5);
+    x += unit + 3; k += 1;
+  );
+  ui_text("Shape", x, ty, tw, 16, 5);
+  o = 1;
+  loop(6,
+    ry = ty + 18 + (o - 1) * rowh;
+    id = ui_sid(o, 21);
+    ui_dim = (id ? floor(UV[id] + 0.5) : 1) === 0;          // operator not routed anywhere = not rendered
+    (o % 2) === 0 ? ( ui_col(26, 33, 43); ui_fill(10, ry, avail, rowh); );
+    ui_opnum(o, 10, ry + 1, 24, rowh - 2);
+    x = 10 + 24 + 3;
+    k = 0;
+    loop(nc,
+      ui_cell(ui_sid(o, k), x, ry + 1, unit, rowh - 2, k === 0 || k === 3);
+      x += unit + 3; k += 1;
+    );
+    ui_envpic(o, x, ry + 1, tw, rowh - 2);
+    o += 1;
+  );
+  // ---- Oscillator table: # | wave | noise | phase | freq mul | const pitch | self-mod | feedback | mod type | routing | picture
+  ty2 = ty + 18 + 6 * rowh + 6;
+  wsum = 7 + 1.15 + 1.4 + 2.6;                    // 7 plain columns, wave 1.15, mod type 1.4, routing 2.6
+  unit = (avail - 24 - tw - 11 * 3) / wsum;
+  gfx_setfont(2);
+  ui_col(0, 155, 255); ui_text("OSCILLATOR", 10, ty2, 90, 14, 4);
+  ui_col(48, 60, 76); ui_hl(86, ty2 + 7, avail - 76);
+  ty2 += 14;
+  ui_col(150, 162, 175);
+  x = 10 + 24 + 3;
+  k = 0;
+  loop(10,
+    ws = k === 0 ? unit * 1.15 : k === 7 ? unit * 1.4 : k === 8 ? unit * 2.6 : unit;
+    k < 9 ? ( ui_colhdr(1, k, #ui_t); ui_text(#ui_t, x, ty2, ws, 16, 5); x += ws + 3; );
+    k += 1;
+  );
+  ui_text("One cycle", x, ty2, tw, 16, 5);
+  o = 1;
+  loop(6,
+    ry = ty2 + 18 + (o - 1) * rowh;
+    id = ui_sid(o, 21);
+    ui_dim = (id ? floor(UV[id] + 0.5) : 1) === 0;
+    (o % 2) === 0 ? ( ui_col(26, 33, 43); ui_fill(10, ry, avail, rowh); );
+    ui_opnum(o, 10, ry + 1, 24, rowh - 2);
+    x = 10 + 24 + 3;
+    k = 0;
+    loop(9,
+      ws = k === 0 ? unit * 1.15 : k === 7 ? unit * 1.4 : k === 8 ? unit * 2.6 : unit;
+      k < 8 ? ui_cell(ui_sid(o, 13 + k), x, ry + 1, ws, rowh - 2, k === 1 || k === 2 || k === 5 || k === 6) : ui_route(o, x, ry + 1, ws, rowh - 2);
+      x += ws + 3; k += 1;
+    );
+    ui_wavepic(o, x, ry + 1, tw, rowh - 2);
+    o += 1;
+  );
+  ui_dim = 0;
+  ui_cwopen ? ( ui_modal = 0; ui_cwpanel(); );
+
+  // status line
+  ui_col(30, 38, 50); ui_fill(0, fy, ui_lw, 22);
+  gfx_setfont(2);
+  ui_hint === 1 ? strcpy(#ui_s, "Custom waveform: draw it, reset / smooth it, capture the input (saved with the project)") :
+  ui_hint === 2 ? sprintf(#ui_s, "Custom waveform: point %d = %+.3f   (drag to draw, double-click = sine)", ui_cwpt, CW[ui_cwpt]) :
+  ui_hint === 3 ? strcpy(#ui_s, "Custom waveform (click to edit it)") :
+  ui_hint === 5 ? strcpy(#ui_s, "Voice-steal de-click (not SunVox): a stolen voice fades out over 5 ms instead of popping. Off = SunVox") :
+  ui_hint === 4 ? strcpy(#ui_s, "DX algorithms 1-32 (DX op k = op 7-k): < > / wheel = step, click = list; sets routing + feedback op") :
+  ui_hotop ? sprintf(#ui_s, "Operator %d: right-click = reset / copy / paste", ui_hotop) :
+  ui_hot ? ui_desc(ui_hot, #ui_s) : strcpy(#ui_s, "Hover a control for help");
+  ui_col(190, 200, 210); ui_text(#ui_s, 10, fy, ui_lw * 0.55, 22, 4);
+  ui_col(125, 137, 150);
+  ui_text("drag / wheel | Shift or Ctrl: fine | double-click: default | right-click: menu", ui_lw * 0.45, fy, ui_lw * 0.55 - 10, 22, 6);
+
+  // end of gestures
+  ui_act !== 0 && !ui_l ? ( ui_act = 0; ui_edit_end(); );
+  ui_cwdrag && !ui_l ? ( ui_cwdrag = 0; ui_edit_end(); );
+  (ui_act === 0 && ui_hold > 0 && ui_now >= ui_hold) ? ui_edit_end();
+  ui_pl = ui_l; ui_pr = ui_r;
+  mouse_wheel = 0;
+);

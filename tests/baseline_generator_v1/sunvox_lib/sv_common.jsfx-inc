@@ -1,0 +1,114 @@
+desc:SunVox port - shared helpers (integer / float32 emulation)
+// Part of the SunVox -> JSFX port. SunVox library (c) Alexander Zolotov / WarmPlace.ru, MIT license.
+//
+// Rules used throughout the port (important for REAPER x64 JIT vs. other EEL2 targets):
+//  * No << or >> anywhere. In REAPER's x64 JIT, shifts truncate to 32 bits and return a SIGNED
+//    32-bit result, while EEL2's portable target uses C int shifts; values >= 2^31 differ.
+//    All shifts are written as floor(x / 2^n) or x * 2^n on non-negative integers held exactly in doubles.
+//  * & is only applied to non-negative integers < 2^53 (64-bit in every EEL2 target).
+//  * C integer division (truncates toward zero) = sv_idiv(); C uint32 wrap = sv_u32().
+//  * SunVox's desktop/library build uses 32-bit float samples (PS_STYPE_FLOAT32). Every float32
+//    operation is reproduced as "exact double op, then round to float32" (sv_f32), which is exactly
+//    what a float32 FPU does for +,-,*,/ (53 >= 2*24+2, so double rounding is harmless).
+//    Divisions by powers of two are exact and only need the flush-to-zero check (sv_ftz).
+
+@init
+
+sv_fltmin = 2 ^ -126;  // FLT_MIN (smallest normal float32)
+sv_exact = 1;  // 1 = emulate float32 rounding (bit-exact mode), 0 = plain double (faster, ~1e-7 rel. difference)
+
+// Round a double to the nearest float32 (ties to even), flushing float32-subnormals to 0
+// (SunVox x86_64 builds use -ffast-math, which enables FTZ/DAZ).
+// Veltkamp split with 2^29+1 rounds to 24 significant bits; ties are then fixed to even.
+function sv_f32(x) local(c, r, lo, alt, a2, c2)
+(
+  sv_exact ? (
+    c = x * 536870913; r = c - (c - x);
+    lo = x - r;
+    lo !== 0 ? (
+      alt = r + 2 * lo;                        // the other neighbour if x was exactly halfway
+      a2 = alt * 536870913; a2 = a2 - (a2 - alt);
+      a2 === alt ? (                            // tie -> pick the candidate with an even mantissa
+        c2 = r * 1073741825; c2 = c2 - (c2 - r);   // representable in 23 bits <=> LSB is 0
+        c2 !== r ? ( r = alt; );
+      );
+    );
+    abs(r) < sv_fltmin ? 0 : r;
+  ) : x;
+);
+
+function sv_ftz(x) ( sv_exact && abs(x) < sv_fltmin ? 0 : x; );
+
+// C-style signed integer division (truncate toward zero); a, b exact integers.
+function sv_idiv(a, b) ( (a / b) | 0; );
+
+// wrap a (possibly negative) integer into uint32 range
+function sv_u32(x) ( x - floor(x / 4294967296) * 4294967296; );
+
+// lib_sundog pseudo_random(): g = g*1103515245 + 12345 (mod 2^32); return (g/65536) % 32768
+function sv_lcg_next(g) local(hi, lo)
+(
+  hi = floor(g / 65536); lo = g - hi * 65536;
+  g = ((hi * 1103515245) & 65535) * 65536 + lo * 1103515245 + 12345;
+  g - floor(g / 4294967296) * 4294967296;
+);
+function sv_pseudo_random() ( sv_rand_state = sv_lcg_next(sv_rand_state); floor(sv_rand_state / 65536) & 32767; );
+
+// psynth_get_noise_table(): 32768 x int8, own LCG seeded with 12345
+function sv_fill_noise_tab(dst) local(i, r, v)
+(
+  r = 12345; i = 0;
+  loop(32768,
+    r = sv_lcg_next(r);
+    v = floor(r / 65536) & 32767;                 // pseudo_random(&r)
+    dst[i] = ((v - 16384 + 16512) & 255) - 128;   // (int8_t)(v - 16384)
+    i += 1;
+  );
+);
+
+// PSYNTH_GET_FREQ( g_linear_freq_tab, FREQ, PITCH64 )  (psynth.h)
+function sv_get_freq(tab, p64) local(q)
+(
+  p64 >= 0 ? (
+    floor(tab[p64 % 768] / (2 ^ floor(p64 / 768)));
+  ) : p64 < -7680 ? (
+    tab[0] * 1024;
+  ) : (
+    q = 30720 + p64;
+    tab[q % 768] * (2 ^ (40 - floor(q / 768)));
+  );
+);
+// PSYNTH_GET_DELTA64( SMPRATE, FREQ, D ): ((uint64)FREQ << 16) / SMPRATE, lowest 2 bits cleared
+function sv_get_delta64(sr, freq) local(d)
+(
+  d = floor(freq * 65536 / sr);
+  d - (d & 3);
+);
+
+// ---- added for Distortion / Reverb / DrumSynth ----
+// exact floor(a / b) for non-negative integers a, b < 2^53 (a plain double division can round up to the next integer)
+function sv_udiv(a, b) local(q)
+(
+  q = floor(a / b);
+  q * b > a ? ( q -= 1; ) : ( (q + 1) * b <= a ? ( q += 1; ); );
+  q;
+);
+// one step of the C LCG  s = s * 1103515245 + inc  (mod 2^32), s held as 0..2^32-1
+// (lib_sundog pseudo_random and psynth_rand/rand2 use inc = 12345; DrumSynth's 2nd noise type uses 12)
+function sv_lcg(g, inc) local(hi, lo)
+(
+  hi = floor(g / 65536); lo = g - hi * 65536;
+  g = ((hi * 1103515245) & 65535) * 65536 + lo * 1103515245 + inc;
+  g - floor(g / 4294967296) * 4294967296;
+);
+// psynth_rand2() result for an (already advanced) state: (int)s >> 16, -32768..32767
+function sv_rand2_of(g) ( floor(g / 65536) - (g >= 2147483648 ? 65536 : 0); );
+// C float -> int conversion (truncation), x86 semantics for out-of-range values (0x80000000)
+function sv_f2i(x) ( (x >= 2147483648 || x < -2147483648) ? -2147483648 : (x | 0); );
+// C uint32 multiply  (a * b) mod 2^32, a, b in 0..2^32-1
+function sv_umul32(a, b) local(ah, al, p)
+(
+  ah = floor(a / 65536); al = a - ah * 65536;
+  p = ((ah * b) & 65535) * 65536 + al * b;  // (ah*b mod 2^16) * 2^16 + al*b ; al*b < 2^48
+  p - floor(p / 4294967296) * 4294967296;
+);

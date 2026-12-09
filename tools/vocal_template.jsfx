@@ -1,0 +1,279 @@
+desc:SunVox Vocal Filter (port)
+tags:filter formant vocal vowel sunvox
+//author: JSFX port for J. D., from SunVox library source psynths_vocal_filter.cpp
+//
+// Port of the SunVox "Vocal filter" module (SunVox library (c) 2007-2025 Alexander Zolotov, WarmPlace.ru,
+// MIT license - see notice at the end of this file).
+//
+// A formant filter: up to 5 parallel band-pass filters (RBJ constant-0-dB-peak biquads) whose centre frequency,
+// bandwidth and gain follow the formants of a sung vowel. 4 voice types (soprano, alto, tenor, bass) have a
+// table of 5 vowels (a e i o u) x 5 formants (frequency Hz, bandwidth Hz, level 0..256). "Vowel" (0..256)
+// slides along the sequence Vowel1 .. Vowel5 (each slot picks one of the five vowels of the table, default
+// a e i o u) and interpolates frequency, bandwidth and level of every formant linearly between neighbours.
+//   Volume           0..512 (256 = 1x), scales every formant level
+//   Formant width    0..256: bandwidth = table bandwidth * width / 128 (128 = the table's)
+//   Intensity        0..256: added to every formant's table level (clipped at 256) before Volume
+//   Formants         1..5 formants in use (the higher ones are dropped)
+//   Vowel            0..256 position along Vowel1..Vowel5
+//   Voice type       soprano, alto, tenor, bass
+//   Channels         stereo, or mono (processes the LEFT input only and sends it to both outputs)
+//   Random frequency / Random seed   moves every formant's frequency by up to +-(1024/random * 4096)/1024 Hz,
+//                    reproducibly per (seed, voice type, vowel, formant); mirrored at 100 Hz and 8000 Hz
+// Like SunVox, a formant whose level rounds to 0 is skipped, and the module goes silent after 4 seconds of
+// silent input (the ringing of the filters has long decayed by then).
+//
+// USER INTERFACE: all sliders are hidden ('-' name prefix: still real sliders, saved in the project and
+// automatable) and edited in the custom @gfx panel (@gfx 640 400, scales to fit the window, HiDPI via
+// gfx_ext_retina): the live frequency response of the formant bank (every formant's peak, labelled in Hz), a
+// vowel strip with the five vowel slots, and a F1/F2 vowel map. Drag = change (Shift/Ctrl = fine, both =
+// finest), wheel, double-click = default, click / Shift-click = next / previous for enum cells, right-click =
+// menu. Every edit calls slider_automate() and is heard at once; at the end of the gesture sliderchange() makes
+// one undo point. Slider n = SunVox controller n-1 (1..14), 15 = Precision.
+//
+// Precision: the two bit-exact modes emulate every float32 operation of SunVox's 32-bit float build; mode 0 follows
+// the C source literally (= a strict IEEE compile), mode 2 (default) follows the official x86_64 library. "Fast"
+// uses plain doubles. See NOTES.md for the accuracy tests and for what "official" can and cannot match.
+
+//@@SLIDERS@@
+
+in_pin:left
+in_pin:right
+out_pin:left
+out_pin:right
+
+import sunvox_lib/sv_common.jsfx-inc
+import sunvox_lib/sv_synth.jsfx-inc
+
+@init
+// ---- memory layout
+VOW = 0;                                       // 4 voice types x 5 vowels x (5 freq, 5 bandwidth, 5 level)
+FX1 = 300; FX2 = 310; FY1 = 320; FY2 = 330;    // filter state [MODULE_OUTPUTS * a + ch]
+CB0 = 340; CB2 = 350; CA1 = 360; CA2 = 370;    // b0/a0, b2/a0, a1/a0, a2/a0
+ACT = 380; CAMF = 390;                         // running formants (list), level / 256 (float32)
+PF = 400;                                      // current formant table (5 x f, bw, amp): PF + a, PF + 5 + a, PF + 10 + a
+PVM = 420;                                     // vowel map (v1..v5)
+UI = 440;
+UV = UI; UMIN = UI + 24; UMAX = UI + 48; UDEF = UI + 72; UST = UI + 96; UT = UI + 120; UL = UI + 144;
+UX = UI + 168;                                 // display cache: UX + 0.. = response curves
+UCUR = UX; USLOT = UX + 16; UFC = UX + 100; UCACHE = UX + 130; UCURVE = UX + 160; UROW = UX + 360;   // UI display model
+sv_memtop = UX + 8 * 512;
+freembuf(sv_memtop);
+//@@VOWELS@@
+
+sr_i = floor(srate + 0.5);
+empty_max = sr_i * 4;                          // SunVox: empty_frames_counter_max = sampling_freq * 4 (float build)
+zero_run = empty_max;                          // SunVox starts "empty": silent until input arrives
+i = 0; loop(10, FX1[i] = 0; FX2[i] = 0; FY1[i] = 0; FY2[i] = 0; CB0[i] = 0; CB2[i] = 0; CA1[i] = 0; CA2[i] = 0; ACT[i] = 0; CAMF[i] = 0; i += 1; );
+coef_dirty = 1; ui_commit = 0; nact = 0;
+// UI metadata (re-applied every @init: sliders keep their values)
+//@@UIMETA@@
+ui_sc = 1; ui_srate_c = 0; ui_lastid = 0; ui_act = 0; ui_drag = 0; ui_hold = 0; ui_touch_n = 0; ui_dirty = 1;
+gfx_ext_retina = 1;
+
+// C-style integer helpers: sv_idiv (truncating division) comes from sv_common
+
+// ---- SunVox's table interpolation INTERP(v1, v2, p) = (v1*(256-p) + v2*p) / 256 (C int division)
+function vf_interp(v1, v2, p) ( sv_idiv(v1 * (256 - p) + v2 * p, 256); );
+
+// ---- the formant set of the current controllers (the integer part of PS_CMD_RENDER_REPLACE's CHANGED_PARS block).
+// Writes PF[]: f, bandwidth (before the Width control) and level (after Intensity and Volume) of formant a.
+function vf_formants() local(vn, pos, pos2, pos3, a, f1, f2, base, rs, r1, r2, p8, i2, i3)
+(
+  vn = ctl_vowel; vn >= 256 ? vn = 255;
+  pos = 4 * vn;                                 // ((256 * (VOWELS_NUM-1)) * vn) / 256
+  pos2 = floor(pos / 256); pos3 = pos2 + 1;
+  p8 = pos & 255;
+  base = ctl_voice * 75;
+  pos2 = PVM[pos2]; pos3 = PVM[pos3];           // vmap[]
+  a = 0;
+  loop(ctl_nform,
+    f1 = VOW[base + pos2 * 15 + a];
+    f2 = VOW[base + pos3 * 15 + a];
+    ctl_rnd ? (
+      rs = (ctl_seed + ctl_voice) * 32768 + pos2 * 15 + a;
+      r1 = floor(sv_lcg(rs, 12345) / 65536) & 32767;
+      rs = (ctl_seed + ctl_voice) * 32768 + pos3 * 15 + a;
+      r2 = floor(sv_lcg(rs, 12345) / 65536) & 32767;
+      r1 = sv_idiv((r1 - 16384) * ctl_rnd, 1024);
+      r2 = sv_idiv((r2 - 16384) * ctl_rnd, 1024);
+      f1 += sv_idiv(r1, 4);
+      f2 += sv_idiv(r2, 4);
+      f1 < 100 ? f1 = 200 - f1;
+      f2 < 100 ? f2 = 200 - f2;
+      f1 > 8000 ? f1 = 16000 - f1;
+      f2 > 8000 ? f2 = 16000 - f2;
+    );
+    PF[a] = vf_interp(f1, f2, p8);
+    PF[5 + a] = vf_interp(VOW[base + pos2 * 15 + 5 + a], VOW[base + pos3 * 15 + 5 + a], p8);
+    r1 = vf_interp(VOW[base + pos2 * 15 + 10 + a], VOW[base + pos3 * 15 + 10 + a], p8);
+    r1 += ctl_int;
+    r1 > 256 ? r1 = 256;
+    PF[10 + a] = sv_idiv(r1 * ctl_vol, 256);
+    a += 1;
+  );
+);
+
+// glibc 2.41 sincosf() (s_sincosf.c, sincosf_poly) as an exact port, for the official x86_64 library: it computes
+// sin and cos of the float32 angle y with double-precision polynomials and rounds both to float32.
+// The constants are the ones of svs_sinf (sv_synth.jsfx-inc); c0 = 1. Results: vf_sn, vf_cs.
+function vf_sincosf(y) local(ay, r, n, x, x2, x3, x4, x5, x6, s, c, c1, c2, s1, sg, sinq, cosq)
+(
+  ay = abs(y);
+  ay < 0.75 ? (
+    ay < 0.000244140625 ? ( vf_sn = y; vf_cs = 1; ) : (       // |y| < 2^-12
+      x = y; x2 = x * x; x3 = x2 * x; x4 = x2 * x2; x5 = x3 * x2; x6 = x4 * x2;
+      s1 = SVS_S2 + x2 * SVS_S3;
+      c2 = SVS_C3 + x2 * SVS_C4;
+      c1 = 1 + x2 * SVS_C1;
+      s = x + x3 * SVS_S1;
+      c = c1 + x4 * SVS_C2;
+      vf_sn = sv_f32(s + x5 * s1);
+      vf_cs = sv_f32(c + x6 * c2);
+    );
+  ) : ay < 120 ? (
+    r = y * SVS_HPIINV;
+    n = floor(((r < 0 ? ceil(r) : floor(r)) + 8388608) / 16777216);   // ((int32_t)r + 0x800000) >> 24
+    x = y - n * SVS_HPI;
+    n = n - floor(n / 4) * 4;                                         // n & 3
+    sg = (n == 1 || n == 2) ? -1 : 1;                                 // sign[n & 3] = {1, -1, -1, 1}
+    x = x * sg; x2 = x * x;                                           // sincosf_poly(x * s, x * x, ...)
+    x3 = x2 * x; x4 = x2 * x2; x5 = x3 * x2; x6 = x4 * x2;
+    cosq = n >= 2 ? -1 : 1;                                           // the 2nd table (n & 2) has negated cosine coefficients
+    s1 = SVS_S2 + x2 * SVS_S3;
+    c2 = cosq * SVS_C3 + x2 * (cosq * SVS_C4);
+    c1 = cosq + x2 * (cosq * SVS_C1);
+    s = x + x3 * SVS_S1;
+    c = c1 + x4 * (cosq * SVS_C2);
+    sinq = sv_f32(s + x5 * s1);
+    c = sv_f32(c + x6 * c2);
+    (n & 1) ? ( vf_sn = c; vf_cs = sinq; ) : ( vf_sn = sinq; vf_cs = c; );   // odd quadrant: sin and cos swap
+  ) : (
+    vf_sn = sv_f32(sin(y)); vf_cs = sv_f32(cos(y));
+  );
+);
+
+// ---- ff_set(): RBJ band-pass (constant 0 dB peak) coefficients of formant a for both channels
+//   prec 0: the C source literally (the float overloads of sin / cos = glibc sinf / cosf, divisions as written)
+//   prec 2: the official x86_64 library (gcc -ffast-math): glibc sincosf(), alpha = (bw * sin) * (0.5 / f0),
+//           one reciprocal r = 1 / (1 + alpha) shared by the four coefficients
+function vf_coefs(a) local(f0, fs, bw, w0, cs, sn, q, alpha, a0, a1, a2, c0, c1, c2, c3, ch, k, r)
+(
+  f0 = PF[a]; fs = sr_i;
+  // the one deliberate deviation: SunVox lets a formant go to or past Nyquist (only possible below 16.4 kHz sample rates), where the
+  // filter turns unstable and blows up to inf / NaN. Keep it just under Nyquist instead.
+  f0 * 2 > fs * 0.98 ? f0 = floor(fs * 0.49);
+  bw = sv_idiv(PF[5 + a] * ctl_bw, 128);
+  w0 = sv_f32(2 * $pi * sv_f32(f0 / fs));
+  bw >= sv_idiv(fs, 2) ? bw = sv_idiv(fs, 2);
+  bw <= 0 ? bw = 1;
+  ffm ? (
+    vf_sincosf(w0); sn = vf_sn; cs = vf_cs;
+    alpha = sv_f32(sv_f32(bw * sn) * sv_f32(0.5 / f0));
+    r = sv_f32(1 / sv_f32(alpha + 1));
+    c0 = sv_f32(r * alpha);
+    c2 = sv_f32(sv_f32(-2 * cs) * r);
+    c3 = sv_f32(sv_f32(1 - alpha) * r);
+  ) : (
+    prec == 0 ? ( vf_sincosf(w0); sn = vf_sn; cs = vf_cs; ) : ( cs = cos(w0); sn = sin(w0); );
+    q = sv_f32(f0 / bw);
+    alpha = sv_f32(sn / (2 * q));
+    a0 = sv_f32(1 + alpha);
+    a1 = sv_f32(-2 * cs);
+    a2 = sv_f32(1 - alpha);
+    c0 = sv_f32(alpha / a0);
+    c2 = sv_f32(a1 / a0);
+    c3 = sv_f32(a2 / a0);
+  );
+  c1 = -c0;
+  ch = 0;
+  loop(2,
+    k = 2 * a + ch;
+    CB0[k] = c0; CB2[k] = c1; CA1[k] = c2; CA2[k] = c3;
+    ch += 1;
+  );
+);
+
+// ---- the CHANGED_PARS block: all formants -> filter coefficients and levels. ACT[] lists the formants that run
+// (SunVox skips a formant whose level is 0 and leaves its state untouched).
+function vf_set_all() local(a, amp)
+(
+  vf_formants();
+  a = 0; nact = 0;
+  loop(ctl_nform,
+    vf_coefs(a);
+    amp = PF[10 + a];
+    CAMF[2 * a] = amp / 256; CAMF[2 * a + 1] = amp / 256;     // exact in float32
+    amp != 0 ? ( ACT[nact] = a; nact += 1; );
+    a += 1;
+  );
+);
+
+// one formant filter (ff_do for one sample); returns the filter output scaled by its level
+function vf_ff(k, inp) local(x1, x2, y1, y2, v)
+(
+  x2 = FX2[k]; y1 = FY1[k]; y2 = FY2[k];
+  ffm ? (
+    // official x86_64 build (-ffast-math): (b2*x2 - a2*y2) + (b0*x - a1*y1)
+    v = sv_f32(sv_f32(sv_f32(CB2[k] * x2) - sv_f32(CA2[k] * y2)) + sv_f32(sv_f32(CB0[k] * inp) - sv_f32(CA1[k] * y1)));
+  ) : (
+    v = sv_f32(sv_f32(sv_f32(sv_f32(CB0[k] * inp) + sv_f32(CB2[k] * x2)) - sv_f32(CA1[k] * y1)) - sv_f32(CA2[k] * y2));
+  );
+  FX2[k] = FX1[k]; FX1[k] = inp;
+  FY2[k] = y1; FY1[k] = v;
+  sv_f32(v * CAMF[k]);
+);
+
+// parse the sliders (also called from @block after a UI edit)
+function sv_apply()
+(
+  prec = floor(sv_prec + 0.5);
+  sv_exact = prec != 1;
+  ffm = prec == 2;
+  ctl_vol = floor(sv_vol + 0.5);
+  ctl_bw = floor(sv_bw + 0.5);
+  ctl_int = floor(sv_int + 0.5);
+  ctl_nform = max(1, min(5, floor(sv_nform + 0.5)));
+  ctl_vowel = floor(sv_vowel + 0.5);
+  ctl_voice = max(0, min(3, floor(sv_voice + 0.5)));
+  ctl_mono = sv_chan >= 0.5;
+  ctl_rnd = floor(sv_rnd + 0.5);
+  ctl_seed = floor(sv_seed + 0.5);
+  PVM[0] = floor(sv_v1 + 0.5); PVM[1] = floor(sv_v2 + 0.5); PVM[2] = floor(sv_v3 + 0.5);
+  PVM[3] = floor(sv_v4 + 0.5); PVM[4] = floor(sv_v5 + 0.5);
+  coef_dirty = 1; ui_dirty = 1;
+);
+
+//@@UIFUNCS@@
+//@@UICODE@@
+
+@slider
+sv_apply();
+
+@block
+ui_commit ? ( ui_commit = 0; sv_apply(); );
+coef_dirty ? ( coef_dirty = 0; vf_set_all(); );
+
+@sample
+in0 = sv_ftz(sv_f32(spl0));
+in1 = ctl_mono ? in0 : sv_ftz(sv_f32(spl1));
+(in0 !== 0 || in1 !== 0) ? ( zero_run = 0; ) : zero_run < empty_max ? ( zero_run += 1; );
+zero_run < empty_max ? (
+  ch = 0;
+  loop(ctl_mono ? 1 : 2,
+    x = ch == 0 ? in0 : in1;
+    acc = 0; j = 0;
+    loop(nact,
+      y = vf_ff(2 * ACT[j] + ch, x);
+      j == 0 ? ( acc = y; ) : ( acc = sv_f32(acc + y); );
+      j += 1;
+    );
+    ch == 0 ? out0 = acc : out1 = acc;
+    ch += 1;
+  );
+  spl0 = out0; spl1 = ctl_mono ? out0 : out1;
+) : (
+  spl0 = 0; spl1 = 0;
+);
+
+@gfx 640 400
+ui_frame();

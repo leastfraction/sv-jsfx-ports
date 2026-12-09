@@ -1,0 +1,2786 @@
+desc:SunVox FMX (port)
+tags:instrument synthesizer fm fmx sunvox
+//author: JSFX port for J. D., from SunVox library source psynths_fm2.cpp (+ psynths_adsr.cpp, psynth_dsp.cpp,
+//        psynth_net.cpp base wavetables / resampler)
+//
+// Port of the SunVox "FMX" module (internal name fm2; SunVox library (c) 2007-2025 Alexander Zolotov, WarmPlace.ru,
+// MIT license - see notice at the end of this file).
+//
+// FMX is a 5-operator FM synthesizer. Every operator has: a wavetable oscillator (custom, triangle, triangle^3,
+// saw, saw^3, square, sin, hsin, asin, sin^3; 256-point tables, linear interpolation, 24-bit phase), noise,
+// start phase, frequency multiplier (x0.000 .. x32.000) or a constant pitch, self-modulation, feedback, its own
+// ADSR envelope (12 curve types, sustain off / on / repeat, sustain pedal, key scaling of time and volume,
+// velocity sensitivity), and a modulation type that says how the signal ARRIVING from lower operators acts on
+// it: phase, frequency, amplitude (mul), add, sub, min, max, bitwise AND, bitwise XOR, phase+ (phase, with the
+// feedback taken after the envelope), min abs, max abs. "Output mode" is a bit mask of where an operator sends
+// its signal: to the main output and / or to any HIGHER-numbered operator (op 5 always goes to the output).
+// SunVox default: op 4 -> op 5 -> output (ops 1..3 off).
+// The module runs at its own "Sample rate" (default 44100 Hz; or the host rate = "native") and goes through
+// SunVox's resampler (4-point spline, also ported) when that differs from the host rate.
+// Audio input (left channel): "Input -> Operator #" feeds it into an operator as a modulator; "Input -> Custom
+// waveform" captures it into the custom wavetable (once / continuously). REAPER gives a JSFX the block's input
+// only after the block has been rendered, so the input reaches the synth ONE HOST BLOCK LATE (no PDC).
+// MIDI: note on/off (any channel; MIDI note N = SunVox note N, so MIDI 60 = C5 = 523 Hz), velocity (SunVox
+// 0..256 = floor(v*128/127)*2), CC123 = all notes off (release), CC120 = all sound off. Polyphony 1..32,
+// SunVox's voice allocation (a new note takes the next free voice, else the next voice that is not held).
+// Pitch bend (not in SunVox): per MIDI channel, 14 bit, range = the "Bend range" slider (0..24 semitones, default 2);
+// it moves every sounding voice of that channel (also released ones) and the notes started later, sample-accurately
+// (events split the render like all other MIDI) and without zipper noise: the bend follows its target through a
+// one-pole smoother (about 4 ms) that is evaluated every 64 frames (the FMX block size) and the oscillator deltas are
+// recomputed from the exact bend (finer than SunVox's 1/64 semitone table); constant-pitch operators ignore it. CC121
+// (reset all controllers) glides the channel back to centre. With the bend at centre nothing of this runs and the
+// output is bit-identical to the version without pitch bend.
+// Custom waveform: 256 points, edited with the mouse in the panel (button "Custom wave" in the title bar, or click a
+// custom operator's waveform picture), captured from the input (Input -> Custom waveform), or loaded from a file
+// chosen with the "Custom wave file" slider (REAPER\Data\FMXWaves: .wav / .txt / .raw, the whole file = one cycle).
+// It is saved with the project, presets and undo states through @serialize (versioned; projects saved before this
+// feature simply have no data and keep the silent default). Edits mark the project dirty and make one undo point.
+//
+// USER INTERFACE: sliders 1..122 are hidden ('-' name prefix: still real sliders - same numbers, saved in the
+// project, automatable - but not in REAPER's slider panel) and edited in the custom @gfx panel (@gfx 780 560,
+// scales to fit the window, HiDPI via gfx_ext_retina): global controls + operator routing diagram on top, then
+// an Envelope table and an Oscillator table with one row per operator (+ an envelope / waveform picture per row).
+// Controls: drag (Shift/Ctrl = fine), mouse wheel, double-click = default, right-click = menu; enum cells: click =
+// next (Shift+click = previous); routing boxes: click toggles the connection; right-click an operator number =
+// reset / copy / paste that operator. Every edit calls slider_automate() and is heard at once; at the end of the
+// gesture sliderchange() + one undo point.
+// Slider n = SunVox controller n-1 (1..119), 120 = Precision. Needs REAPER 6.74+ (more than 64 JSFX sliders;
+// 6.79+ recommended, it fixed saving the state of plugins with more than 64 sliders).
+//
+// Precision: the bit-exact modes emulate every float32 operation of SunVox's 32-bit float build (and glibc's
+// sinf() for the "sin" envelope curve); mode 2 (default) follows the official x86_64 library where its
+// -ffast-math operation order differs (taken from its disassembly: frequency modulation (fb*fbv + 1) + in,
+// add mode (w0*(1-l) + buf) + w1*l, phase+ self-modulation in the empty-input loop, resampler spline). Render-call emulation: like SunVox, the plugin renders
+// in segments split at MIDI events / host blocks (max (int)(srate*0.02) frames = SunVox's buffer size), so
+// smoothing, anticlick and resampling match SunVox. See NOTES.md for the accuracy tests.
+
+slider1:sv_vol=16384<0,32768,1>-Volume
+slider2:sv_pan_ui=0<-128,128,1>-Panning
+slider3:sv_srate=5<0,6,1{8000 Hz,11025 Hz,16000 Hz,22050 Hz,32000 Hz,44100 Hz,native (host rate)}>-Sample rate
+slider4:sv_poly=4<1,32,1>-Polyphony (voices)
+slider5:sv_stereo=0<0,1,1{mono,stereo}>-Channels
+slider6:sv_in2op=0<0,5,1{off,operator 1,operator 2,operator 3,operator 4,operator 5}>-Input -> Operator
+slider7:sv_capture=0<0,2,1{off,single cycle,continuous}>-Input -> Custom waveform
+slider8:sv_smooth=2<0,3,1{off,restart & volume change,restart (smoother) & volume change,volume change}>-ADSR smooth transitions
+slider9:sv_nfilter=32768<0,32768,1>-Noise filter (32768 = off)
+slider10:o1_vol=32768<0,32768,1>-Op1 volume
+slider11:o2_vol=32768<0,32768,1>-Op2 volume
+slider12:o3_vol=32768<0,32768,1>-Op3 volume
+slider13:o4_vol=32768<0,32768,1>-Op4 volume
+slider14:o5_vol=32768<0,32768,1>-Op5 volume
+slider15:o1_a=100<0,10000,1>-Op1 attack (ms)
+slider16:o2_a=100<0,10000,1>-Op2 attack (ms)
+slider17:o3_a=100<0,10000,1>-Op3 attack (ms)
+slider18:o4_a=100<0,10000,1>-Op4 attack (ms)
+slider19:o5_a=100<0,10000,1>-Op5 attack (ms)
+slider20:o1_d=100<0,10000,1>-Op1 decay (ms)
+slider21:o2_d=100<0,10000,1>-Op2 decay (ms)
+slider22:o3_d=100<0,10000,1>-Op3 decay (ms)
+slider23:o4_d=100<0,10000,1>-Op4 decay (ms)
+slider24:o5_d=100<0,10000,1>-Op5 decay (ms)
+slider25:o1_s=16384<0,32768,1>-Op1 sustain level
+slider26:o2_s=16384<0,32768,1>-Op2 sustain level
+slider27:o3_s=16384<0,32768,1>-Op3 sustain level
+slider28:o4_s=16384<0,32768,1>-Op4 sustain level
+slider29:o5_s=16384<0,32768,1>-Op5 sustain level
+slider30:o1_r=100<0,10000,1>-Op1 release (ms)
+slider31:o2_r=100<0,10000,1>-Op2 release (ms)
+slider32:o3_r=100<0,10000,1>-Op3 release (ms)
+slider33:o4_r=100<0,10000,1>-Op4 release (ms)
+slider34:o5_r=100<0,10000,1>-Op5 release (ms)
+slider35:o1_ac=0<0,11,1{linear,exp1,exp2,-exp1,-exp2,sin,rect,smooth rect,bit2,bit3,bit4,bit5}>-Op1 attack curve
+slider36:o2_ac=0<0,11,1{linear,exp1,exp2,-exp1,-exp2,sin,rect,smooth rect,bit2,bit3,bit4,bit5}>-Op2 attack curve
+slider37:o3_ac=0<0,11,1{linear,exp1,exp2,-exp1,-exp2,sin,rect,smooth rect,bit2,bit3,bit4,bit5}>-Op3 attack curve
+slider38:o4_ac=0<0,11,1{linear,exp1,exp2,-exp1,-exp2,sin,rect,smooth rect,bit2,bit3,bit4,bit5}>-Op4 attack curve
+slider39:o5_ac=0<0,11,1{linear,exp1,exp2,-exp1,-exp2,sin,rect,smooth rect,bit2,bit3,bit4,bit5}>-Op5 attack curve
+slider40:o1_dc=0<0,11,1{linear,exp1,exp2,-exp1,-exp2,sin,rect,smooth rect,bit2,bit3,bit4,bit5}>-Op1 decay curve
+slider41:o2_dc=0<0,11,1{linear,exp1,exp2,-exp1,-exp2,sin,rect,smooth rect,bit2,bit3,bit4,bit5}>-Op2 decay curve
+slider42:o3_dc=0<0,11,1{linear,exp1,exp2,-exp1,-exp2,sin,rect,smooth rect,bit2,bit3,bit4,bit5}>-Op3 decay curve
+slider43:o4_dc=0<0,11,1{linear,exp1,exp2,-exp1,-exp2,sin,rect,smooth rect,bit2,bit3,bit4,bit5}>-Op4 decay curve
+slider44:o5_dc=0<0,11,1{linear,exp1,exp2,-exp1,-exp2,sin,rect,smooth rect,bit2,bit3,bit4,bit5}>-Op5 decay curve
+slider45:o1_rc=0<0,11,1{linear,exp1,exp2,-exp1,-exp2,sin,rect,smooth rect,bit2,bit3,bit4,bit5}>-Op1 release curve
+slider46:o2_rc=0<0,11,1{linear,exp1,exp2,-exp1,-exp2,sin,rect,smooth rect,bit2,bit3,bit4,bit5}>-Op2 release curve
+slider47:o3_rc=0<0,11,1{linear,exp1,exp2,-exp1,-exp2,sin,rect,smooth rect,bit2,bit3,bit4,bit5}>-Op3 release curve
+slider48:o4_rc=0<0,11,1{linear,exp1,exp2,-exp1,-exp2,sin,rect,smooth rect,bit2,bit3,bit4,bit5}>-Op4 release curve
+slider49:o5_rc=0<0,11,1{linear,exp1,exp2,-exp1,-exp2,sin,rect,smooth rect,bit2,bit3,bit4,bit5}>-Op5 release curve
+slider50:o1_sus=0<0,2,1{off,on,repeat}>-Op1 sustain
+slider51:o2_sus=0<0,2,1{off,on,repeat}>-Op2 sustain
+slider52:o3_sus=0<0,2,1{off,on,repeat}>-Op3 sustain
+slider53:o4_sus=0<0,2,1{off,on,repeat}>-Op4 sustain
+slider54:o5_sus=1<0,2,1{off,on,repeat}>-Op5 sustain
+slider55:o1_ped=0<0,1,1{off,on}>-Op1 sustain pedal
+slider56:o2_ped=0<0,1,1{off,on}>-Op2 sustain pedal
+slider57:o3_ped=0<0,1,1{off,on}>-Op3 sustain pedal
+slider58:o4_ped=0<0,1,1{off,on}>-Op4 sustain pedal
+slider59:o5_ped=0<0,1,1{off,on}>-Op5 sustain pedal
+slider60:o1_escl=0<-128,128,1>-Op1 envelope scaling (per key)
+slider61:o2_escl=0<-128,128,1>-Op2 envelope scaling (per key)
+slider62:o3_escl=0<-128,128,1>-Op3 envelope scaling (per key)
+slider63:o4_escl=0<-128,128,1>-Op4 envelope scaling (per key)
+slider64:o5_escl=0<-128,128,1>-Op5 envelope scaling (per key)
+slider65:o1_vscl=0<-128,128,1>-Op1 volume scaling (per key)
+slider66:o2_vscl=0<-128,128,1>-Op2 volume scaling (per key)
+slider67:o3_vscl=0<-128,128,1>-Op3 volume scaling (per key)
+slider68:o4_vscl=0<-128,128,1>-Op4 volume scaling (per key)
+slider69:o5_vscl=0<-128,128,1>-Op5 volume scaling (per key)
+slider70:o1_vel=64<-128,128,1>-Op1 velocity sensitivity
+slider71:o2_vel=64<-128,128,1>-Op2 velocity sensitivity
+slider72:o3_vel=64<-128,128,1>-Op3 velocity sensitivity
+slider73:o4_vel=64<-128,128,1>-Op4 velocity sensitivity
+slider74:o5_vel=64<-128,128,1>-Op5 velocity sensitivity
+slider75:o1_wave=6<0,9,1{custom,triangle,triangle^3,saw,saw^3,square,sin,hsin,asin,sin^3}>-Op1 waveform
+slider76:o2_wave=6<0,9,1{custom,triangle,triangle^3,saw,saw^3,square,sin,hsin,asin,sin^3}>-Op2 waveform
+slider77:o3_wave=6<0,9,1{custom,triangle,triangle^3,saw,saw^3,square,sin,hsin,asin,sin^3}>-Op3 waveform
+slider78:o4_wave=6<0,9,1{custom,triangle,triangle^3,saw,saw^3,square,sin,hsin,asin,sin^3}>-Op4 waveform
+slider79:o5_wave=6<0,9,1{custom,triangle,triangle^3,saw,saw^3,square,sin,hsin,asin,sin^3}>-Op5 waveform
+slider80:o1_noise=0<0,32768,1>-Op1 noise
+slider81:o2_noise=0<0,32768,1>-Op2 noise
+slider82:o3_noise=0<0,32768,1>-Op3 noise
+slider83:o4_noise=0<0,32768,1>-Op4 noise
+slider84:o5_noise=0<0,32768,1>-Op5 noise
+slider85:o1_phase=0<0,32768,1>-Op1 phase
+slider86:o2_phase=0<0,32768,1>-Op2 phase
+slider87:o3_phase=0<0,32768,1>-Op3 phase
+slider88:o4_phase=0<0,32768,1>-Op4 phase
+slider89:o5_phase=0<0,32768,1>-Op5 phase
+slider90:o1_fmul=1000<0,32000,1>-Op1 frequency multiplier (1/1000)
+slider91:o2_fmul=1000<0,32000,1>-Op2 frequency multiplier (1/1000)
+slider92:o3_fmul=1000<0,32000,1>-Op3 frequency multiplier (1/1000)
+slider93:o4_fmul=1000<0,32000,1>-Op4 frequency multiplier (1/1000)
+slider94:o5_fmul=1000<0,32000,1>-Op5 frequency multiplier (1/1000)
+slider95:o1_cpitch=0<-8192,8192,1>-Op1 constant pitch (0 = off; 64 = semitone)
+slider96:o2_cpitch=0<-8192,8192,1>-Op2 constant pitch (0 = off; 64 = semitone)
+slider97:o3_cpitch=0<-8192,8192,1>-Op3 constant pitch (0 = off; 64 = semitone)
+slider98:o4_cpitch=0<-8192,8192,1>-Op4 constant pitch (0 = off; 64 = semitone)
+slider99:o5_cpitch=0<-8192,8192,1>-Op5 constant pitch (0 = off; 64 = semitone)
+slider100:o1_self=0<0,32768,1>-Op1 self-modulation
+slider101:o2_self=0<0,32768,1>-Op2 self-modulation
+slider102:o3_self=0<0,32768,1>-Op3 self-modulation
+slider103:o4_self=0<0,32768,1>-Op4 self-modulation
+slider104:o5_self=0<0,32768,1>-Op5 self-modulation
+slider105:o1_fb=0<0,32768,1>-Op1 feedback
+slider106:o2_fb=0<0,32768,1>-Op2 feedback
+slider107:o3_fb=0<0,32768,1>-Op3 feedback
+slider108:o4_fb=0<0,32768,1>-Op4 feedback
+slider109:o5_fb=0<0,32768,1>-Op5 feedback
+slider110:o1_mod=0<0,11,1{phase,frequency,amplitude (mul),add,sub,min,max,bitwise AND,bitwise XOR,phase+,min abs,max abs}>-Op1 modulation type
+slider111:o2_mod=0<0,11,1{phase,frequency,amplitude (mul),add,sub,min,max,bitwise AND,bitwise XOR,phase+,min abs,max abs}>-Op2 modulation type
+slider112:o3_mod=0<0,11,1{phase,frequency,amplitude (mul),add,sub,min,max,bitwise AND,bitwise XOR,phase+,min abs,max abs}>-Op3 modulation type
+slider113:o4_mod=0<0,11,1{phase,frequency,amplitude (mul),add,sub,min,max,bitwise AND,bitwise XOR,phase+,min abs,max abs}>-Op4 modulation type
+slider114:o5_mod=0<0,11,1{phase,frequency,amplitude (mul),add,sub,min,max,bitwise AND,bitwise XOR,phase+,min abs,max abs}>-Op5 modulation type
+slider115:o1_out=0<0,31,1>-Op1 output mode (bit0 = out, bits 1..4 = op 5..2)
+slider116:o2_out=0<0,15,1>-Op2 output mode (bit0 = out, bits 1..4 = op 5..2)
+slider117:o3_out=0<0,7,1>-Op3 output mode (bit0 = out, bits 1..4 = op 5..2)
+slider118:o4_out=2<0,3,1>-Op4 output mode (bit0 = out, bits 1..4 = op 5..2)
+slider119:sv_envgain=1000<0,8000,1>-Envelope gain (1/1000)
+slider120:sv_prec=2<0,2,1{bit-exact: source order (strict IEEE build),fast (double),bit-exact: official SunVox x86_64 build (-ffast-math order)}>-Precision
+slider121:sv_bendrange=2<0,24,1>-Bend range (semitones)
+slider122:sv_cwrev=0<0,16777215,1>-Custom wave revision (marks the project dirty)
+slider123:/FMXWaves:none:Custom wave file (REAPER Data/FMXWaves, .wav .txt .raw, one file = one cycle)
+
+in_pin:left
+in_pin:right
+out_pin:left
+out_pin:right
+
+import sunvox_lib/sv_common.jsfx-inc
+import sunvox_lib/sv_tables.jsfx-inc
+import sunvox_lib/sv_synth.jsfx-inc
+
+@init
+// ---- memory layout
+FT = 0;                                       // g_linear_freq_tab[768]
+WT = 1024;                                    // 9 base wavetables x 257 (index 256 = copy of 0, for interpolation)
+CW = 3456;                                    // custom wavetable (257)
+OPB = 3840;                                   // op_buf[5][64]
+TMPB = 4224; ENVB = 4352;                     // tmp_buf[64], env_buf[64]
+SMF = 4480; SMS = 4496; TMPF = 4512; TMPS = 4528;   // feedback / selfmod smoothers (v, v2) per op + saved copies
+CTL = 4608; CTLN = 4736;                      // raw SunVox controller values 0..118 (current / new)
+PW2 = 4864;                                    // powers of two
+CRV5 = 8192;                                  // "sin" ADSR curve, x = 0..32768 (32769)
+MAXV = 32; VSTRIDE = 320; VOX = 41984;        // voices (32 x 320); RB_* (48..58) = renderbuf pars; ops at 64 + 40*opn
+F_active = 0; F_on = 1; F_id = 2; F_vel = 3; F_pitch = 4; F_seed = 5; F_lpan = 6; F_pbapp = 7; F_mch = 8;   // F_pbapp: bend (semitones) in the voice's deltas
+OPOFS = 64; OPSTRIDE = 40;
+E_vol = 0; E_a = 1; E_d = 2; E_s = 3; E_r = 4; E_ac = 5; E_dc = 6; E_rc = 7; E_sus = 8; E_ped = 9; E_smooth = 10;
+E_recalc = 11; E_ad = 13; E_dd = 14; E_rd = 15; E_v = 16; E_v2 = 17; E_v4 = 18; E_v5 = 19; E_volv = 20; E_volv2 = 21;
+E_flags = 22; E_pressed = 23; E_playing = 24;
+O_fbv = 25; O_ptr = 26; O_delta = 27; O_d32 = 28; O_nv = 29; O_nptr = 33;     // O_nv .. O_nv+3 = noise_v[4]
+SVS_TMP = 52300; SVS_TAIL = 52400;
+RSMAX = 32768; BLKMAX = 65536; QMAX = 4096; CAPMAX = 16384;
+RBUF = 53248;                                 // one voice at the module rate
+RS_L = RBUF + RSMAX; RS_R = RS_L + RSMAX + 16;
+INB = RS_R + RSMAX + 16;                      // input at the module rate (Input -> Operator)
+CAPB = INB + RSMAX + 64;                      // capture buffer (max_buf_size)
+INH = CAPB + CAPMAX;                          // host-rate input used by this block (= previous block's input)
+INW = INH + BLKMAX + 16;                      // host-rate input being recorded in @sample
+OUT_L = INW + BLKMAX + 16; OUT_R = OUT_L + BLKMAX;
+Q_OFS = OUT_R + BLKMAX; Q_M1 = Q_OFS + QMAX; Q_M2 = Q_M1 + QMAX; Q_M3 = Q_M2 + QMAX;
+UI = Q_M3 + QMAX;                             // UI arrays, indexed by slider number (1..122)
+PBC = UI + 2048; PBT = PBC + 16; PBM = PBT + 16; PBX = PBM + 16; PBN = 512; PBS = PBX + 16;   // pitch bend per MIDI channel: current, target, moving flag, raw -1..1; PBS = per-chunk values
+CWT = PBS + 16 * PBN; LDB = CWT + 512; sv_memtop = LDB + 32768;   // custom-wave edit scratch, file load buffer
+UV = UI; UMIN = UI + 128; UMAX = UI + 256; UDEF = UI + 384; UST = UI + 512; UT = UI + 640; UL = UI + 768; UFM = UI + 896;
+UOP = UI + 1024; UPAR = UI + 1152; UW = UI + 1280;
+freembuf(sv_memtop);
+memset(0, 0, CW); memset(CW + 257, 0, sv_memtop - CW - 257);   // the custom wavetable (CW) survives a re-init: @init can run after @serialize
+sv_fill_freq_tab(FT);
+k = 0; loop(32, PW2[k] = 2 ^ k; k += 1; );
+WT[0]=0; WT[1]=1*(2^(-6)); WT[2]=1*(2^(-5)); WT[3]=3*(2^(-6)); WT[4]=1*(2^(-4)); WT[5]=5*(2^(-6)); WT[6]=3*(2^(-5)); WT[7]=7*(2^(-6));
+WT[8]=1*(2^(-3)); WT[9]=9*(2^(-6)); WT[10]=5*(2^(-5)); WT[11]=11*(2^(-6)); WT[12]=3*(2^(-4)); WT[13]=13*(2^(-6)); WT[14]=7*(2^(-5)); WT[15]=15*(2^(-6));
+WT[16]=1*(2^(-2)); WT[17]=17*(2^(-6)); WT[18]=9*(2^(-5)); WT[19]=19*(2^(-6)); WT[20]=5*(2^(-4)); WT[21]=21*(2^(-6)); WT[22]=11*(2^(-5)); WT[23]=23*(2^(-6));
+WT[24]=3*(2^(-3)); WT[25]=25*(2^(-6)); WT[26]=13*(2^(-5)); WT[27]=27*(2^(-6)); WT[28]=7*(2^(-4)); WT[29]=29*(2^(-6)); WT[30]=15*(2^(-5)); WT[31]=31*(2^(-6));
+WT[32]=1*(2^(-1)); WT[33]=33*(2^(-6)); WT[34]=17*(2^(-5)); WT[35]=35*(2^(-6)); WT[36]=9*(2^(-4)); WT[37]=37*(2^(-6)); WT[38]=19*(2^(-5)); WT[39]=39*(2^(-6));
+WT[40]=5*(2^(-3)); WT[41]=41*(2^(-6)); WT[42]=21*(2^(-5)); WT[43]=43*(2^(-6)); WT[44]=11*(2^(-4)); WT[45]=45*(2^(-6)); WT[46]=23*(2^(-5)); WT[47]=47*(2^(-6));
+WT[48]=3*(2^(-2)); WT[49]=49*(2^(-6)); WT[50]=25*(2^(-5)); WT[51]=51*(2^(-6)); WT[52]=13*(2^(-4)); WT[53]=53*(2^(-6)); WT[54]=27*(2^(-5)); WT[55]=55*(2^(-6));
+WT[56]=7*(2^(-3)); WT[57]=57*(2^(-6)); WT[58]=29*(2^(-5)); WT[59]=59*(2^(-6)); WT[60]=15*(2^(-4)); WT[61]=61*(2^(-6)); WT[62]=31*(2^(-5)); WT[63]=63*(2^(-6));
+WT[64]=1; WT[65]=63*(2^(-6)); WT[66]=31*(2^(-5)); WT[67]=61*(2^(-6)); WT[68]=15*(2^(-4)); WT[69]=59*(2^(-6)); WT[70]=29*(2^(-5)); WT[71]=57*(2^(-6));
+WT[72]=7*(2^(-3)); WT[73]=55*(2^(-6)); WT[74]=27*(2^(-5)); WT[75]=53*(2^(-6)); WT[76]=13*(2^(-4)); WT[77]=51*(2^(-6)); WT[78]=25*(2^(-5)); WT[79]=49*(2^(-6));
+WT[80]=3*(2^(-2)); WT[81]=47*(2^(-6)); WT[82]=23*(2^(-5)); WT[83]=45*(2^(-6)); WT[84]=11*(2^(-4)); WT[85]=43*(2^(-6)); WT[86]=21*(2^(-5)); WT[87]=41*(2^(-6));
+WT[88]=5*(2^(-3)); WT[89]=39*(2^(-6)); WT[90]=19*(2^(-5)); WT[91]=37*(2^(-6)); WT[92]=9*(2^(-4)); WT[93]=35*(2^(-6)); WT[94]=17*(2^(-5)); WT[95]=33*(2^(-6));
+WT[96]=1*(2^(-1)); WT[97]=31*(2^(-6)); WT[98]=15*(2^(-5)); WT[99]=29*(2^(-6)); WT[100]=7*(2^(-4)); WT[101]=27*(2^(-6)); WT[102]=13*(2^(-5)); WT[103]=25*(2^(-6));
+WT[104]=3*(2^(-3)); WT[105]=23*(2^(-6)); WT[106]=11*(2^(-5)); WT[107]=21*(2^(-6)); WT[108]=5*(2^(-4)); WT[109]=19*(2^(-6)); WT[110]=9*(2^(-5)); WT[111]=17*(2^(-6));
+WT[112]=1*(2^(-2)); WT[113]=15*(2^(-6)); WT[114]=7*(2^(-5)); WT[115]=13*(2^(-6)); WT[116]=3*(2^(-4)); WT[117]=11*(2^(-6)); WT[118]=5*(2^(-5)); WT[119]=9*(2^(-6));
+WT[120]=1*(2^(-3)); WT[121]=7*(2^(-6)); WT[122]=3*(2^(-5)); WT[123]=5*(2^(-6)); WT[124]=1*(2^(-4)); WT[125]=3*(2^(-6)); WT[126]=1*(2^(-5)); WT[127]=1*(2^(-6));
+WT[128]=0; WT[129]=-1*(2^(-6)); WT[130]=-1*(2^(-5)); WT[131]=-3*(2^(-6)); WT[132]=-1*(2^(-4)); WT[133]=-5*(2^(-6)); WT[134]=-3*(2^(-5)); WT[135]=-7*(2^(-6));
+WT[136]=-1*(2^(-3)); WT[137]=-9*(2^(-6)); WT[138]=-5*(2^(-5)); WT[139]=-11*(2^(-6)); WT[140]=-3*(2^(-4)); WT[141]=-13*(2^(-6)); WT[142]=-7*(2^(-5)); WT[143]=-15*(2^(-6));
+WT[144]=-1*(2^(-2)); WT[145]=-17*(2^(-6)); WT[146]=-9*(2^(-5)); WT[147]=-19*(2^(-6)); WT[148]=-5*(2^(-4)); WT[149]=-21*(2^(-6)); WT[150]=-11*(2^(-5)); WT[151]=-23*(2^(-6));
+WT[152]=-3*(2^(-3)); WT[153]=-25*(2^(-6)); WT[154]=-13*(2^(-5)); WT[155]=-27*(2^(-6)); WT[156]=-7*(2^(-4)); WT[157]=-29*(2^(-6)); WT[158]=-15*(2^(-5)); WT[159]=-31*(2^(-6));
+WT[160]=-1*(2^(-1)); WT[161]=-33*(2^(-6)); WT[162]=-17*(2^(-5)); WT[163]=-35*(2^(-6)); WT[164]=-9*(2^(-4)); WT[165]=-37*(2^(-6)); WT[166]=-19*(2^(-5)); WT[167]=-39*(2^(-6));
+WT[168]=-5*(2^(-3)); WT[169]=-41*(2^(-6)); WT[170]=-21*(2^(-5)); WT[171]=-43*(2^(-6)); WT[172]=-11*(2^(-4)); WT[173]=-45*(2^(-6)); WT[174]=-23*(2^(-5)); WT[175]=-47*(2^(-6));
+WT[176]=-3*(2^(-2)); WT[177]=-49*(2^(-6)); WT[178]=-25*(2^(-5)); WT[179]=-51*(2^(-6)); WT[180]=-13*(2^(-4)); WT[181]=-53*(2^(-6)); WT[182]=-27*(2^(-5)); WT[183]=-55*(2^(-6));
+WT[184]=-7*(2^(-3)); WT[185]=-57*(2^(-6)); WT[186]=-29*(2^(-5)); WT[187]=-59*(2^(-6)); WT[188]=-15*(2^(-4)); WT[189]=-61*(2^(-6)); WT[190]=-31*(2^(-5)); WT[191]=-63*(2^(-6));
+WT[192]=-1; WT[193]=-63*(2^(-6)); WT[194]=-31*(2^(-5)); WT[195]=-61*(2^(-6)); WT[196]=-15*(2^(-4)); WT[197]=-59*(2^(-6)); WT[198]=-29*(2^(-5)); WT[199]=-57*(2^(-6));
+WT[200]=-7*(2^(-3)); WT[201]=-55*(2^(-6)); WT[202]=-27*(2^(-5)); WT[203]=-53*(2^(-6)); WT[204]=-13*(2^(-4)); WT[205]=-51*(2^(-6)); WT[206]=-25*(2^(-5)); WT[207]=-49*(2^(-6));
+WT[208]=-3*(2^(-2)); WT[209]=-47*(2^(-6)); WT[210]=-23*(2^(-5)); WT[211]=-45*(2^(-6)); WT[212]=-11*(2^(-4)); WT[213]=-43*(2^(-6)); WT[214]=-21*(2^(-5)); WT[215]=-41*(2^(-6));
+WT[216]=-5*(2^(-3)); WT[217]=-39*(2^(-6)); WT[218]=-19*(2^(-5)); WT[219]=-37*(2^(-6)); WT[220]=-9*(2^(-4)); WT[221]=-35*(2^(-6)); WT[222]=-17*(2^(-5)); WT[223]=-33*(2^(-6));
+WT[224]=-1*(2^(-1)); WT[225]=-31*(2^(-6)); WT[226]=-15*(2^(-5)); WT[227]=-29*(2^(-6)); WT[228]=-7*(2^(-4)); WT[229]=-27*(2^(-6)); WT[230]=-13*(2^(-5)); WT[231]=-25*(2^(-6));
+WT[232]=-3*(2^(-3)); WT[233]=-23*(2^(-6)); WT[234]=-11*(2^(-5)); WT[235]=-21*(2^(-6)); WT[236]=-5*(2^(-4)); WT[237]=-19*(2^(-6)); WT[238]=-9*(2^(-5)); WT[239]=-17*(2^(-6));
+WT[240]=-1*(2^(-2)); WT[241]=-15*(2^(-6)); WT[242]=-7*(2^(-5)); WT[243]=-13*(2^(-6)); WT[244]=-3*(2^(-4)); WT[245]=-11*(2^(-6)); WT[246]=-5*(2^(-5)); WT[247]=-9*(2^(-6));
+WT[248]=-1*(2^(-3)); WT[249]=-7*(2^(-6)); WT[250]=-3*(2^(-5)); WT[251]=-5*(2^(-6)); WT[252]=-1*(2^(-4)); WT[253]=-3*(2^(-6)); WT[254]=-1*(2^(-5)); WT[255]=-1*(2^(-6));
+WT[257]=0; WT[258]=1*(2^(-18)); WT[259]=1*(2^(-15)); WT[260]=27*(2^(-18)); WT[261]=1*(2^(-12)); WT[262]=125*(2^(-18)); WT[263]=27*(2^(-15)); WT[264]=343*(2^(-18));
+WT[265]=1*(2^(-9)); WT[266]=729*(2^(-18)); WT[267]=125*(2^(-15)); WT[268]=1331*(2^(-18)); WT[269]=27*(2^(-12)); WT[270]=2197*(2^(-18)); WT[271]=343*(2^(-15)); WT[272]=3375*(2^(-18));
+WT[273]=1*(2^(-6)); WT[274]=4913*(2^(-18)); WT[275]=729*(2^(-15)); WT[276]=6859*(2^(-18)); WT[277]=125*(2^(-12)); WT[278]=9261*(2^(-18)); WT[279]=1331*(2^(-15)); WT[280]=12167*(2^(-18));
+WT[281]=27*(2^(-9)); WT[282]=15625*(2^(-18)); WT[283]=2197*(2^(-15)); WT[284]=19683*(2^(-18)); WT[285]=343*(2^(-12)); WT[286]=24389*(2^(-18)); WT[287]=3375*(2^(-15)); WT[288]=29791*(2^(-18));
+WT[289]=1*(2^(-3)); WT[290]=35937*(2^(-18)); WT[291]=4913*(2^(-15)); WT[292]=42875*(2^(-18)); WT[293]=729*(2^(-12)); WT[294]=50653*(2^(-18)); WT[295]=6859*(2^(-15)); WT[296]=59319*(2^(-18));
+WT[297]=125*(2^(-9)); WT[298]=68921*(2^(-18)); WT[299]=9261*(2^(-15)); WT[300]=79507*(2^(-18)); WT[301]=1331*(2^(-12)); WT[302]=91125*(2^(-18)); WT[303]=12167*(2^(-15)); WT[304]=103823*(2^(-18));
+WT[305]=27*(2^(-6)); WT[306]=117649*(2^(-18)); WT[307]=15625*(2^(-15)); WT[308]=132651*(2^(-18)); WT[309]=2197*(2^(-12)); WT[310]=148877*(2^(-18)); WT[311]=19683*(2^(-15)); WT[312]=166375*(2^(-18));
+WT[313]=343*(2^(-9)); WT[314]=185193*(2^(-18)); WT[315]=24389*(2^(-15)); WT[316]=205379*(2^(-18)); WT[317]=3375*(2^(-12)); WT[318]=226981*(2^(-18)); WT[319]=29791*(2^(-15)); WT[320]=250047*(2^(-18));
+WT[321]=1; WT[322]=250047*(2^(-18)); WT[323]=29791*(2^(-15)); WT[324]=226981*(2^(-18)); WT[325]=3375*(2^(-12)); WT[326]=205379*(2^(-18)); WT[327]=24389*(2^(-15)); WT[328]=185193*(2^(-18));
+WT[329]=343*(2^(-9)); WT[330]=166375*(2^(-18)); WT[331]=19683*(2^(-15)); WT[332]=148877*(2^(-18)); WT[333]=2197*(2^(-12)); WT[334]=132651*(2^(-18)); WT[335]=15625*(2^(-15)); WT[336]=117649*(2^(-18));
+WT[337]=27*(2^(-6)); WT[338]=103823*(2^(-18)); WT[339]=12167*(2^(-15)); WT[340]=91125*(2^(-18)); WT[341]=1331*(2^(-12)); WT[342]=79507*(2^(-18)); WT[343]=9261*(2^(-15)); WT[344]=68921*(2^(-18));
+WT[345]=125*(2^(-9)); WT[346]=59319*(2^(-18)); WT[347]=6859*(2^(-15)); WT[348]=50653*(2^(-18)); WT[349]=729*(2^(-12)); WT[350]=42875*(2^(-18)); WT[351]=4913*(2^(-15)); WT[352]=35937*(2^(-18));
+WT[353]=1*(2^(-3)); WT[354]=29791*(2^(-18)); WT[355]=3375*(2^(-15)); WT[356]=24389*(2^(-18)); WT[357]=343*(2^(-12)); WT[358]=19683*(2^(-18)); WT[359]=2197*(2^(-15)); WT[360]=15625*(2^(-18));
+WT[361]=27*(2^(-9)); WT[362]=12167*(2^(-18)); WT[363]=1331*(2^(-15)); WT[364]=9261*(2^(-18)); WT[365]=125*(2^(-12)); WT[366]=6859*(2^(-18)); WT[367]=729*(2^(-15)); WT[368]=4913*(2^(-18));
+WT[369]=1*(2^(-6)); WT[370]=3375*(2^(-18)); WT[371]=343*(2^(-15)); WT[372]=2197*(2^(-18)); WT[373]=27*(2^(-12)); WT[374]=1331*(2^(-18)); WT[375]=125*(2^(-15)); WT[376]=729*(2^(-18));
+WT[377]=1*(2^(-9)); WT[378]=343*(2^(-18)); WT[379]=27*(2^(-15)); WT[380]=125*(2^(-18)); WT[381]=1*(2^(-12)); WT[382]=27*(2^(-18)); WT[383]=1*(2^(-15)); WT[384]=1*(2^(-18));
+WT[385]=0; WT[386]=-1*(2^(-18)); WT[387]=-1*(2^(-15)); WT[388]=-27*(2^(-18)); WT[389]=-1*(2^(-12)); WT[390]=-125*(2^(-18)); WT[391]=-27*(2^(-15)); WT[392]=-343*(2^(-18));
+WT[393]=-1*(2^(-9)); WT[394]=-729*(2^(-18)); WT[395]=-125*(2^(-15)); WT[396]=-1331*(2^(-18)); WT[397]=-27*(2^(-12)); WT[398]=-2197*(2^(-18)); WT[399]=-343*(2^(-15)); WT[400]=-3375*(2^(-18));
+WT[401]=-1*(2^(-6)); WT[402]=-4913*(2^(-18)); WT[403]=-729*(2^(-15)); WT[404]=-6859*(2^(-18)); WT[405]=-125*(2^(-12)); WT[406]=-9261*(2^(-18)); WT[407]=-1331*(2^(-15)); WT[408]=-12167*(2^(-18));
+WT[409]=-27*(2^(-9)); WT[410]=-15625*(2^(-18)); WT[411]=-2197*(2^(-15)); WT[412]=-19683*(2^(-18)); WT[413]=-343*(2^(-12)); WT[414]=-24389*(2^(-18)); WT[415]=-3375*(2^(-15)); WT[416]=-29791*(2^(-18));
+WT[417]=-1*(2^(-3)); WT[418]=-35937*(2^(-18)); WT[419]=-4913*(2^(-15)); WT[420]=-42875*(2^(-18)); WT[421]=-729*(2^(-12)); WT[422]=-50653*(2^(-18)); WT[423]=-6859*(2^(-15)); WT[424]=-59319*(2^(-18));
+WT[425]=-125*(2^(-9)); WT[426]=-68921*(2^(-18)); WT[427]=-9261*(2^(-15)); WT[428]=-79507*(2^(-18)); WT[429]=-1331*(2^(-12)); WT[430]=-91125*(2^(-18)); WT[431]=-12167*(2^(-15)); WT[432]=-103823*(2^(-18));
+WT[433]=-27*(2^(-6)); WT[434]=-117649*(2^(-18)); WT[435]=-15625*(2^(-15)); WT[436]=-132651*(2^(-18)); WT[437]=-2197*(2^(-12)); WT[438]=-148877*(2^(-18)); WT[439]=-19683*(2^(-15)); WT[440]=-166375*(2^(-18));
+WT[441]=-343*(2^(-9)); WT[442]=-185193*(2^(-18)); WT[443]=-24389*(2^(-15)); WT[444]=-205379*(2^(-18)); WT[445]=-3375*(2^(-12)); WT[446]=-226981*(2^(-18)); WT[447]=-29791*(2^(-15)); WT[448]=-250047*(2^(-18));
+WT[449]=-1; WT[450]=-250047*(2^(-18)); WT[451]=-29791*(2^(-15)); WT[452]=-226981*(2^(-18)); WT[453]=-3375*(2^(-12)); WT[454]=-205379*(2^(-18)); WT[455]=-24389*(2^(-15)); WT[456]=-185193*(2^(-18));
+WT[457]=-343*(2^(-9)); WT[458]=-166375*(2^(-18)); WT[459]=-19683*(2^(-15)); WT[460]=-148877*(2^(-18)); WT[461]=-2197*(2^(-12)); WT[462]=-132651*(2^(-18)); WT[463]=-15625*(2^(-15)); WT[464]=-117649*(2^(-18));
+WT[465]=-27*(2^(-6)); WT[466]=-103823*(2^(-18)); WT[467]=-12167*(2^(-15)); WT[468]=-91125*(2^(-18)); WT[469]=-1331*(2^(-12)); WT[470]=-79507*(2^(-18)); WT[471]=-9261*(2^(-15)); WT[472]=-68921*(2^(-18));
+WT[473]=-125*(2^(-9)); WT[474]=-59319*(2^(-18)); WT[475]=-6859*(2^(-15)); WT[476]=-50653*(2^(-18)); WT[477]=-729*(2^(-12)); WT[478]=-42875*(2^(-18)); WT[479]=-4913*(2^(-15)); WT[480]=-35937*(2^(-18));
+WT[481]=-1*(2^(-3)); WT[482]=-29791*(2^(-18)); WT[483]=-3375*(2^(-15)); WT[484]=-24389*(2^(-18)); WT[485]=-343*(2^(-12)); WT[486]=-19683*(2^(-18)); WT[487]=-2197*(2^(-15)); WT[488]=-15625*(2^(-18));
+WT[489]=-27*(2^(-9)); WT[490]=-12167*(2^(-18)); WT[491]=-1331*(2^(-15)); WT[492]=-9261*(2^(-18)); WT[493]=-125*(2^(-12)); WT[494]=-6859*(2^(-18)); WT[495]=-729*(2^(-15)); WT[496]=-4913*(2^(-18));
+WT[497]=-1*(2^(-6)); WT[498]=-3375*(2^(-18)); WT[499]=-343*(2^(-15)); WT[500]=-2197*(2^(-18)); WT[501]=-27*(2^(-12)); WT[502]=-1331*(2^(-18)); WT[503]=-125*(2^(-15)); WT[504]=-729*(2^(-18));
+WT[505]=-1*(2^(-9)); WT[506]=-343*(2^(-18)); WT[507]=-27*(2^(-15)); WT[508]=-125*(2^(-18)); WT[509]=-1*(2^(-12)); WT[510]=-27*(2^(-18)); WT[511]=-1*(2^(-15)); WT[512]=-1*(2^(-18));
+WT[514]=0; WT[515]=1*(2^(-7)); WT[516]=1*(2^(-6)); WT[517]=3*(2^(-7)); WT[518]=1*(2^(-5)); WT[519]=5*(2^(-7)); WT[520]=3*(2^(-6)); WT[521]=7*(2^(-7));
+WT[522]=1*(2^(-4)); WT[523]=9*(2^(-7)); WT[524]=5*(2^(-6)); WT[525]=11*(2^(-7)); WT[526]=3*(2^(-5)); WT[527]=13*(2^(-7)); WT[528]=7*(2^(-6)); WT[529]=15*(2^(-7));
+WT[530]=1*(2^(-3)); WT[531]=17*(2^(-7)); WT[532]=9*(2^(-6)); WT[533]=19*(2^(-7)); WT[534]=5*(2^(-5)); WT[535]=21*(2^(-7)); WT[536]=11*(2^(-6)); WT[537]=23*(2^(-7));
+WT[538]=3*(2^(-4)); WT[539]=25*(2^(-7)); WT[540]=13*(2^(-6)); WT[541]=27*(2^(-7)); WT[542]=7*(2^(-5)); WT[543]=29*(2^(-7)); WT[544]=15*(2^(-6)); WT[545]=31*(2^(-7));
+WT[546]=1*(2^(-2)); WT[547]=33*(2^(-7)); WT[548]=17*(2^(-6)); WT[549]=35*(2^(-7)); WT[550]=9*(2^(-5)); WT[551]=37*(2^(-7)); WT[552]=19*(2^(-6)); WT[553]=39*(2^(-7));
+WT[554]=5*(2^(-4)); WT[555]=41*(2^(-7)); WT[556]=21*(2^(-6)); WT[557]=43*(2^(-7)); WT[558]=11*(2^(-5)); WT[559]=45*(2^(-7)); WT[560]=23*(2^(-6)); WT[561]=47*(2^(-7));
+WT[562]=3*(2^(-3)); WT[563]=49*(2^(-7)); WT[564]=25*(2^(-6)); WT[565]=51*(2^(-7)); WT[566]=13*(2^(-5)); WT[567]=53*(2^(-7)); WT[568]=27*(2^(-6)); WT[569]=55*(2^(-7));
+WT[570]=7*(2^(-4)); WT[571]=57*(2^(-7)); WT[572]=29*(2^(-6)); WT[573]=59*(2^(-7)); WT[574]=15*(2^(-5)); WT[575]=61*(2^(-7)); WT[576]=31*(2^(-6)); WT[577]=63*(2^(-7));
+WT[578]=1*(2^(-1)); WT[579]=65*(2^(-7)); WT[580]=33*(2^(-6)); WT[581]=67*(2^(-7)); WT[582]=17*(2^(-5)); WT[583]=69*(2^(-7)); WT[584]=35*(2^(-6)); WT[585]=71*(2^(-7));
+WT[586]=9*(2^(-4)); WT[587]=73*(2^(-7)); WT[588]=37*(2^(-6)); WT[589]=75*(2^(-7)); WT[590]=19*(2^(-5)); WT[591]=77*(2^(-7)); WT[592]=39*(2^(-6)); WT[593]=79*(2^(-7));
+WT[594]=5*(2^(-3)); WT[595]=81*(2^(-7)); WT[596]=41*(2^(-6)); WT[597]=83*(2^(-7)); WT[598]=21*(2^(-5)); WT[599]=85*(2^(-7)); WT[600]=43*(2^(-6)); WT[601]=87*(2^(-7));
+WT[602]=11*(2^(-4)); WT[603]=89*(2^(-7)); WT[604]=45*(2^(-6)); WT[605]=91*(2^(-7)); WT[606]=23*(2^(-5)); WT[607]=93*(2^(-7)); WT[608]=47*(2^(-6)); WT[609]=95*(2^(-7));
+WT[610]=3*(2^(-2)); WT[611]=97*(2^(-7)); WT[612]=49*(2^(-6)); WT[613]=99*(2^(-7)); WT[614]=25*(2^(-5)); WT[615]=101*(2^(-7)); WT[616]=51*(2^(-6)); WT[617]=103*(2^(-7));
+WT[618]=13*(2^(-4)); WT[619]=105*(2^(-7)); WT[620]=53*(2^(-6)); WT[621]=107*(2^(-7)); WT[622]=27*(2^(-5)); WT[623]=109*(2^(-7)); WT[624]=55*(2^(-6)); WT[625]=111*(2^(-7));
+WT[626]=7*(2^(-3)); WT[627]=113*(2^(-7)); WT[628]=57*(2^(-6)); WT[629]=115*(2^(-7)); WT[630]=29*(2^(-5)); WT[631]=117*(2^(-7)); WT[632]=59*(2^(-6)); WT[633]=119*(2^(-7));
+WT[634]=15*(2^(-4)); WT[635]=121*(2^(-7)); WT[636]=61*(2^(-6)); WT[637]=123*(2^(-7)); WT[638]=31*(2^(-5)); WT[639]=125*(2^(-7)); WT[640]=63*(2^(-6)); WT[641]=127*(2^(-7));
+WT[642]=-1; WT[643]=-127*(2^(-7)); WT[644]=-63*(2^(-6)); WT[645]=-125*(2^(-7)); WT[646]=-31*(2^(-5)); WT[647]=-123*(2^(-7)); WT[648]=-61*(2^(-6)); WT[649]=-121*(2^(-7));
+WT[650]=-15*(2^(-4)); WT[651]=-119*(2^(-7)); WT[652]=-59*(2^(-6)); WT[653]=-117*(2^(-7)); WT[654]=-29*(2^(-5)); WT[655]=-115*(2^(-7)); WT[656]=-57*(2^(-6)); WT[657]=-113*(2^(-7));
+WT[658]=-7*(2^(-3)); WT[659]=-111*(2^(-7)); WT[660]=-55*(2^(-6)); WT[661]=-109*(2^(-7)); WT[662]=-27*(2^(-5)); WT[663]=-107*(2^(-7)); WT[664]=-53*(2^(-6)); WT[665]=-105*(2^(-7));
+WT[666]=-13*(2^(-4)); WT[667]=-103*(2^(-7)); WT[668]=-51*(2^(-6)); WT[669]=-101*(2^(-7)); WT[670]=-25*(2^(-5)); WT[671]=-99*(2^(-7)); WT[672]=-49*(2^(-6)); WT[673]=-97*(2^(-7));
+WT[674]=-3*(2^(-2)); WT[675]=-95*(2^(-7)); WT[676]=-47*(2^(-6)); WT[677]=-93*(2^(-7)); WT[678]=-23*(2^(-5)); WT[679]=-91*(2^(-7)); WT[680]=-45*(2^(-6)); WT[681]=-89*(2^(-7));
+WT[682]=-11*(2^(-4)); WT[683]=-87*(2^(-7)); WT[684]=-43*(2^(-6)); WT[685]=-85*(2^(-7)); WT[686]=-21*(2^(-5)); WT[687]=-83*(2^(-7)); WT[688]=-41*(2^(-6)); WT[689]=-81*(2^(-7));
+WT[690]=-5*(2^(-3)); WT[691]=-79*(2^(-7)); WT[692]=-39*(2^(-6)); WT[693]=-77*(2^(-7)); WT[694]=-19*(2^(-5)); WT[695]=-75*(2^(-7)); WT[696]=-37*(2^(-6)); WT[697]=-73*(2^(-7));
+WT[698]=-9*(2^(-4)); WT[699]=-71*(2^(-7)); WT[700]=-35*(2^(-6)); WT[701]=-69*(2^(-7)); WT[702]=-17*(2^(-5)); WT[703]=-67*(2^(-7)); WT[704]=-33*(2^(-6)); WT[705]=-65*(2^(-7));
+WT[706]=-1*(2^(-1)); WT[707]=-63*(2^(-7)); WT[708]=-31*(2^(-6)); WT[709]=-61*(2^(-7)); WT[710]=-15*(2^(-5)); WT[711]=-59*(2^(-7)); WT[712]=-29*(2^(-6)); WT[713]=-57*(2^(-7));
+WT[714]=-7*(2^(-4)); WT[715]=-55*(2^(-7)); WT[716]=-27*(2^(-6)); WT[717]=-53*(2^(-7)); WT[718]=-13*(2^(-5)); WT[719]=-51*(2^(-7)); WT[720]=-25*(2^(-6)); WT[721]=-49*(2^(-7));
+WT[722]=-3*(2^(-3)); WT[723]=-47*(2^(-7)); WT[724]=-23*(2^(-6)); WT[725]=-45*(2^(-7)); WT[726]=-11*(2^(-5)); WT[727]=-43*(2^(-7)); WT[728]=-21*(2^(-6)); WT[729]=-41*(2^(-7));
+WT[730]=-5*(2^(-4)); WT[731]=-39*(2^(-7)); WT[732]=-19*(2^(-6)); WT[733]=-37*(2^(-7)); WT[734]=-9*(2^(-5)); WT[735]=-35*(2^(-7)); WT[736]=-17*(2^(-6)); WT[737]=-33*(2^(-7));
+WT[738]=-1*(2^(-2)); WT[739]=-31*(2^(-7)); WT[740]=-15*(2^(-6)); WT[741]=-29*(2^(-7)); WT[742]=-7*(2^(-5)); WT[743]=-27*(2^(-7)); WT[744]=-13*(2^(-6)); WT[745]=-25*(2^(-7));
+WT[746]=-3*(2^(-4)); WT[747]=-23*(2^(-7)); WT[748]=-11*(2^(-6)); WT[749]=-21*(2^(-7)); WT[750]=-5*(2^(-5)); WT[751]=-19*(2^(-7)); WT[752]=-9*(2^(-6)); WT[753]=-17*(2^(-7));
+WT[754]=-1*(2^(-3)); WT[755]=-15*(2^(-7)); WT[756]=-7*(2^(-6)); WT[757]=-13*(2^(-7)); WT[758]=-3*(2^(-5)); WT[759]=-11*(2^(-7)); WT[760]=-5*(2^(-6)); WT[761]=-9*(2^(-7));
+WT[762]=-1*(2^(-4)); WT[763]=-7*(2^(-7)); WT[764]=-3*(2^(-6)); WT[765]=-5*(2^(-7)); WT[766]=-1*(2^(-5)); WT[767]=-3*(2^(-7)); WT[768]=-1*(2^(-6)); WT[769]=-1*(2^(-7));
+WT[771]=0; WT[772]=1*(2^(-21)); WT[773]=1*(2^(-18)); WT[774]=27*(2^(-21)); WT[775]=1*(2^(-15)); WT[776]=125*(2^(-21)); WT[777]=27*(2^(-18)); WT[778]=343*(2^(-21));
+WT[779]=1*(2^(-12)); WT[780]=729*(2^(-21)); WT[781]=125*(2^(-18)); WT[782]=1331*(2^(-21)); WT[783]=27*(2^(-15)); WT[784]=2197*(2^(-21)); WT[785]=343*(2^(-18)); WT[786]=3375*(2^(-21));
+WT[787]=1*(2^(-9)); WT[788]=4913*(2^(-21)); WT[789]=729*(2^(-18)); WT[790]=6859*(2^(-21)); WT[791]=125*(2^(-15)); WT[792]=9261*(2^(-21)); WT[793]=1331*(2^(-18)); WT[794]=12167*(2^(-21));
+WT[795]=27*(2^(-12)); WT[796]=15625*(2^(-21)); WT[797]=2197*(2^(-18)); WT[798]=19683*(2^(-21)); WT[799]=343*(2^(-15)); WT[800]=24389*(2^(-21)); WT[801]=3375*(2^(-18)); WT[802]=29791*(2^(-21));
+WT[803]=1*(2^(-6)); WT[804]=35937*(2^(-21)); WT[805]=4913*(2^(-18)); WT[806]=42875*(2^(-21)); WT[807]=729*(2^(-15)); WT[808]=50653*(2^(-21)); WT[809]=6859*(2^(-18)); WT[810]=59319*(2^(-21));
+WT[811]=125*(2^(-12)); WT[812]=68921*(2^(-21)); WT[813]=9261*(2^(-18)); WT[814]=79507*(2^(-21)); WT[815]=1331*(2^(-15)); WT[816]=91125*(2^(-21)); WT[817]=12167*(2^(-18)); WT[818]=103823*(2^(-21));
+WT[819]=27*(2^(-9)); WT[820]=117649*(2^(-21)); WT[821]=15625*(2^(-18)); WT[822]=132651*(2^(-21)); WT[823]=2197*(2^(-15)); WT[824]=148877*(2^(-21)); WT[825]=19683*(2^(-18)); WT[826]=166375*(2^(-21));
+WT[827]=343*(2^(-12)); WT[828]=185193*(2^(-21)); WT[829]=24389*(2^(-18)); WT[830]=205379*(2^(-21)); WT[831]=3375*(2^(-15)); WT[832]=226981*(2^(-21)); WT[833]=29791*(2^(-18)); WT[834]=250047*(2^(-21));
+WT[835]=1*(2^(-3)); WT[836]=274625*(2^(-21)); WT[837]=35937*(2^(-18)); WT[838]=300763*(2^(-21)); WT[839]=4913*(2^(-15)); WT[840]=328509*(2^(-21)); WT[841]=42875*(2^(-18)); WT[842]=357911*(2^(-21));
+WT[843]=729*(2^(-12)); WT[844]=389017*(2^(-21)); WT[845]=50653*(2^(-18)); WT[846]=421875*(2^(-21)); WT[847]=6859*(2^(-15)); WT[848]=456533*(2^(-21)); WT[849]=59319*(2^(-18)); WT[850]=493039*(2^(-21));
+WT[851]=125*(2^(-9)); WT[852]=531441*(2^(-21)); WT[853]=68921*(2^(-18)); WT[854]=571787*(2^(-21)); WT[855]=9261*(2^(-15)); WT[856]=614125*(2^(-21)); WT[857]=79507*(2^(-18)); WT[858]=658503*(2^(-21));
+WT[859]=1331*(2^(-12)); WT[860]=704969*(2^(-21)); WT[861]=91125*(2^(-18)); WT[862]=753571*(2^(-21)); WT[863]=12167*(2^(-15)); WT[864]=804357*(2^(-21)); WT[865]=103823*(2^(-18)); WT[866]=857375*(2^(-21));
+WT[867]=27*(2^(-6)); WT[868]=912673*(2^(-21)); WT[869]=117649*(2^(-18)); WT[870]=970299*(2^(-21)); WT[871]=15625*(2^(-15)); WT[872]=1030301*(2^(-21)); WT[873]=132651*(2^(-18)); WT[874]=1092727*(2^(-21));
+WT[875]=2197*(2^(-12)); WT[876]=1157625*(2^(-21)); WT[877]=148877*(2^(-18)); WT[878]=1225043*(2^(-21)); WT[879]=19683*(2^(-15)); WT[880]=1295029*(2^(-21)); WT[881]=166375*(2^(-18)); WT[882]=1367631*(2^(-21));
+WT[883]=343*(2^(-9)); WT[884]=1442897*(2^(-21)); WT[885]=185193*(2^(-18)); WT[886]=1520875*(2^(-21)); WT[887]=24389*(2^(-15)); WT[888]=1601613*(2^(-21)); WT[889]=205379*(2^(-18)); WT[890]=1685159*(2^(-21));
+WT[891]=3375*(2^(-12)); WT[892]=1771561*(2^(-21)); WT[893]=226981*(2^(-18)); WT[894]=1860867*(2^(-21)); WT[895]=29791*(2^(-15)); WT[896]=1953125*(2^(-21)); WT[897]=250047*(2^(-18)); WT[898]=2048383*(2^(-21));
+WT[899]=-1; WT[900]=-2048383*(2^(-21)); WT[901]=-250047*(2^(-18)); WT[902]=-1953125*(2^(-21)); WT[903]=-29791*(2^(-15)); WT[904]=-1860867*(2^(-21)); WT[905]=-226981*(2^(-18)); WT[906]=-1771561*(2^(-21));
+WT[907]=-3375*(2^(-12)); WT[908]=-1685159*(2^(-21)); WT[909]=-205379*(2^(-18)); WT[910]=-1601613*(2^(-21)); WT[911]=-24389*(2^(-15)); WT[912]=-1520875*(2^(-21)); WT[913]=-185193*(2^(-18)); WT[914]=-1442897*(2^(-21));
+WT[915]=-343*(2^(-9)); WT[916]=-1367631*(2^(-21)); WT[917]=-166375*(2^(-18)); WT[918]=-1295029*(2^(-21)); WT[919]=-19683*(2^(-15)); WT[920]=-1225043*(2^(-21)); WT[921]=-148877*(2^(-18)); WT[922]=-1157625*(2^(-21));
+WT[923]=-2197*(2^(-12)); WT[924]=-1092727*(2^(-21)); WT[925]=-132651*(2^(-18)); WT[926]=-1030301*(2^(-21)); WT[927]=-15625*(2^(-15)); WT[928]=-970299*(2^(-21)); WT[929]=-117649*(2^(-18)); WT[930]=-912673*(2^(-21));
+WT[931]=-27*(2^(-6)); WT[932]=-857375*(2^(-21)); WT[933]=-103823*(2^(-18)); WT[934]=-804357*(2^(-21)); WT[935]=-12167*(2^(-15)); WT[936]=-753571*(2^(-21)); WT[937]=-91125*(2^(-18)); WT[938]=-704969*(2^(-21));
+WT[939]=-1331*(2^(-12)); WT[940]=-658503*(2^(-21)); WT[941]=-79507*(2^(-18)); WT[942]=-614125*(2^(-21)); WT[943]=-9261*(2^(-15)); WT[944]=-571787*(2^(-21)); WT[945]=-68921*(2^(-18)); WT[946]=-531441*(2^(-21));
+WT[947]=-125*(2^(-9)); WT[948]=-493039*(2^(-21)); WT[949]=-59319*(2^(-18)); WT[950]=-456533*(2^(-21)); WT[951]=-6859*(2^(-15)); WT[952]=-421875*(2^(-21)); WT[953]=-50653*(2^(-18)); WT[954]=-389017*(2^(-21));
+WT[955]=-729*(2^(-12)); WT[956]=-357911*(2^(-21)); WT[957]=-42875*(2^(-18)); WT[958]=-328509*(2^(-21)); WT[959]=-4913*(2^(-15)); WT[960]=-300763*(2^(-21)); WT[961]=-35937*(2^(-18)); WT[962]=-274625*(2^(-21));
+WT[963]=-1*(2^(-3)); WT[964]=-250047*(2^(-21)); WT[965]=-29791*(2^(-18)); WT[966]=-226981*(2^(-21)); WT[967]=-3375*(2^(-15)); WT[968]=-205379*(2^(-21)); WT[969]=-24389*(2^(-18)); WT[970]=-185193*(2^(-21));
+WT[971]=-343*(2^(-12)); WT[972]=-166375*(2^(-21)); WT[973]=-19683*(2^(-18)); WT[974]=-148877*(2^(-21)); WT[975]=-2197*(2^(-15)); WT[976]=-132651*(2^(-21)); WT[977]=-15625*(2^(-18)); WT[978]=-117649*(2^(-21));
+WT[979]=-27*(2^(-9)); WT[980]=-103823*(2^(-21)); WT[981]=-12167*(2^(-18)); WT[982]=-91125*(2^(-21)); WT[983]=-1331*(2^(-15)); WT[984]=-79507*(2^(-21)); WT[985]=-9261*(2^(-18)); WT[986]=-68921*(2^(-21));
+WT[987]=-125*(2^(-12)); WT[988]=-59319*(2^(-21)); WT[989]=-6859*(2^(-18)); WT[990]=-50653*(2^(-21)); WT[991]=-729*(2^(-15)); WT[992]=-42875*(2^(-21)); WT[993]=-4913*(2^(-18)); WT[994]=-35937*(2^(-21));
+WT[995]=-1*(2^(-6)); WT[996]=-29791*(2^(-21)); WT[997]=-3375*(2^(-18)); WT[998]=-24389*(2^(-21)); WT[999]=-343*(2^(-15)); WT[1000]=-19683*(2^(-21)); WT[1001]=-2197*(2^(-18)); WT[1002]=-15625*(2^(-21));
+WT[1003]=-27*(2^(-12)); WT[1004]=-12167*(2^(-21)); WT[1005]=-1331*(2^(-18)); WT[1006]=-9261*(2^(-21)); WT[1007]=-125*(2^(-15)); WT[1008]=-6859*(2^(-21)); WT[1009]=-729*(2^(-18)); WT[1010]=-4913*(2^(-21));
+WT[1011]=-1*(2^(-9)); WT[1012]=-3375*(2^(-21)); WT[1013]=-343*(2^(-18)); WT[1014]=-2197*(2^(-21)); WT[1015]=-27*(2^(-15)); WT[1016]=-1331*(2^(-21)); WT[1017]=-125*(2^(-18)); WT[1018]=-729*(2^(-21));
+WT[1019]=-1*(2^(-12)); WT[1020]=-343*(2^(-21)); WT[1021]=-27*(2^(-18)); WT[1022]=-125*(2^(-21)); WT[1023]=-1*(2^(-15)); WT[1024]=-27*(2^(-21)); WT[1025]=-1*(2^(-18)); WT[1026]=-1*(2^(-21));
+WT[1028]=1; WT[1029]=1; WT[1030]=1; WT[1031]=1; WT[1032]=1; WT[1033]=1; WT[1034]=1; WT[1035]=1;
+WT[1036]=1; WT[1037]=1; WT[1038]=1; WT[1039]=1; WT[1040]=1; WT[1041]=1; WT[1042]=1; WT[1043]=1;
+WT[1044]=1; WT[1045]=1; WT[1046]=1; WT[1047]=1; WT[1048]=1; WT[1049]=1; WT[1050]=1; WT[1051]=1;
+WT[1052]=1; WT[1053]=1; WT[1054]=1; WT[1055]=1; WT[1056]=1; WT[1057]=1; WT[1058]=1; WT[1059]=1;
+WT[1060]=1; WT[1061]=1; WT[1062]=1; WT[1063]=1; WT[1064]=1; WT[1065]=1; WT[1066]=1; WT[1067]=1;
+WT[1068]=1; WT[1069]=1; WT[1070]=1; WT[1071]=1; WT[1072]=1; WT[1073]=1; WT[1074]=1; WT[1075]=1;
+WT[1076]=1; WT[1077]=1; WT[1078]=1; WT[1079]=1; WT[1080]=1; WT[1081]=1; WT[1082]=1; WT[1083]=1;
+WT[1084]=1; WT[1085]=1; WT[1086]=1; WT[1087]=1; WT[1088]=1; WT[1089]=1; WT[1090]=1; WT[1091]=1;
+WT[1092]=1; WT[1093]=1; WT[1094]=1; WT[1095]=1; WT[1096]=1; WT[1097]=1; WT[1098]=1; WT[1099]=1;
+WT[1100]=1; WT[1101]=1; WT[1102]=1; WT[1103]=1; WT[1104]=1; WT[1105]=1; WT[1106]=1; WT[1107]=1;
+WT[1108]=1; WT[1109]=1; WT[1110]=1; WT[1111]=1; WT[1112]=1; WT[1113]=1; WT[1114]=1; WT[1115]=1;
+WT[1116]=1; WT[1117]=1; WT[1118]=1; WT[1119]=1; WT[1120]=1; WT[1121]=1; WT[1122]=1; WT[1123]=1;
+WT[1124]=1; WT[1125]=1; WT[1126]=1; WT[1127]=1; WT[1128]=1; WT[1129]=1; WT[1130]=1; WT[1131]=1;
+WT[1132]=1; WT[1133]=1; WT[1134]=1; WT[1135]=1; WT[1136]=1; WT[1137]=1; WT[1138]=1; WT[1139]=1;
+WT[1140]=1; WT[1141]=1; WT[1142]=1; WT[1143]=1; WT[1144]=1; WT[1145]=1; WT[1146]=1; WT[1147]=1;
+WT[1148]=1; WT[1149]=1; WT[1150]=1; WT[1151]=1; WT[1152]=1; WT[1153]=1; WT[1154]=1; WT[1155]=1;
+WT[1156]=-1; WT[1157]=-1; WT[1158]=-1; WT[1159]=-1; WT[1160]=-1; WT[1161]=-1; WT[1162]=-1; WT[1163]=-1;
+WT[1164]=-1; WT[1165]=-1; WT[1166]=-1; WT[1167]=-1; WT[1168]=-1; WT[1169]=-1; WT[1170]=-1; WT[1171]=-1;
+WT[1172]=-1; WT[1173]=-1; WT[1174]=-1; WT[1175]=-1; WT[1176]=-1; WT[1177]=-1; WT[1178]=-1; WT[1179]=-1;
+WT[1180]=-1; WT[1181]=-1; WT[1182]=-1; WT[1183]=-1; WT[1184]=-1; WT[1185]=-1; WT[1186]=-1; WT[1187]=-1;
+WT[1188]=-1; WT[1189]=-1; WT[1190]=-1; WT[1191]=-1; WT[1192]=-1; WT[1193]=-1; WT[1194]=-1; WT[1195]=-1;
+WT[1196]=-1; WT[1197]=-1; WT[1198]=-1; WT[1199]=-1; WT[1200]=-1; WT[1201]=-1; WT[1202]=-1; WT[1203]=-1;
+WT[1204]=-1; WT[1205]=-1; WT[1206]=-1; WT[1207]=-1; WT[1208]=-1; WT[1209]=-1; WT[1210]=-1; WT[1211]=-1;
+WT[1212]=-1; WT[1213]=-1; WT[1214]=-1; WT[1215]=-1; WT[1216]=-1; WT[1217]=-1; WT[1218]=-1; WT[1219]=-1;
+WT[1220]=-1; WT[1221]=-1; WT[1222]=-1; WT[1223]=-1; WT[1224]=-1; WT[1225]=-1; WT[1226]=-1; WT[1227]=-1;
+WT[1228]=-1; WT[1229]=-1; WT[1230]=-1; WT[1231]=-1; WT[1232]=-1; WT[1233]=-1; WT[1234]=-1; WT[1235]=-1;
+WT[1236]=-1; WT[1237]=-1; WT[1238]=-1; WT[1239]=-1; WT[1240]=-1; WT[1241]=-1; WT[1242]=-1; WT[1243]=-1;
+WT[1244]=-1; WT[1245]=-1; WT[1246]=-1; WT[1247]=-1; WT[1248]=-1; WT[1249]=-1; WT[1250]=-1; WT[1251]=-1;
+WT[1252]=-1; WT[1253]=-1; WT[1254]=-1; WT[1255]=-1; WT[1256]=-1; WT[1257]=-1; WT[1258]=-1; WT[1259]=-1;
+WT[1260]=-1; WT[1261]=-1; WT[1262]=-1; WT[1263]=-1; WT[1264]=-1; WT[1265]=-1; WT[1266]=-1; WT[1267]=-1;
+WT[1268]=-1; WT[1269]=-1; WT[1270]=-1; WT[1271]=-1; WT[1272]=-1; WT[1273]=-1; WT[1274]=-1; WT[1275]=-1;
+WT[1276]=-1; WT[1277]=-1; WT[1278]=-1; WT[1279]=-1; WT[1280]=-1; WT[1281]=-1; WT[1282]=-1; WT[1283]=-1;
+WT[1285]=0; WT[1286]=823467*(2^(-25)); WT[1287]=823219*(2^(-24)); WT[1288]=9873669*(2^(-27)); WT[1289]=6577819*(2^(-26)); WT[1290]=16429683*(2^(-27)); WT[1291]=9846915*(2^(-26)); WT[1292]=5736529*(2^(-25));
+WT[1293]=6546145*(2^(-25)); WT[1294]=14703635*(2^(-26)); WT[1295]=4076531*(2^(-24)); WT[1296]=8949395*(2^(-25)); WT[1297]=9740337*(2^(-25)); WT[1298]=10525413*(2^(-25)); WT[1299]=2826037*(2^(-23)); WT[1300]=6038037*(2^(-24));
+WT[1301]=12840725*(2^(-25)); WT[1302]=6798821*(2^(-24)); WT[1303]=112081*(2^(-18)); WT[1304]=15086453*(2^(-25)); WT[1305]=7908725*(2^(-24)); WT[1306]=16538919*(2^(-25)); WT[1307]=8625213*(2^(-24)); WT[1308]=8975771*(2^(-24));
+WT[1309]=4660461*(2^(-23)); WT[1310]=4830229*(2^(-23)); WT[1311]=156159*(2^(-18)); WT[1312]=10321873*(2^(-24)); WT[1313]=10643353*(2^(-24)); WT[1314]=5479211*(2^(-23)); WT[1315]=5633445*(2^(-23)); WT[1316]=11568571*(2^(-24));
+WT[1317]=11863283*(2^(-24)); WT[1318]=6075425*(2^(-23)); WT[1319]=12431097*(2^(-24)); WT[1320]=793991*(2^(-20)); WT[1321]=12968963*(2^(-24)); WT[1322]=6613129*(2^(-23)); WT[1323]=6737793*(2^(-23)); WT[1324]=13716797*(2^(-24));
+WT[1325]=13949745*(2^(-24)); WT[1326]=14174291*(2^(-24)); WT[1327]=7195149*(2^(-23)); WT[1328]=14597637*(2^(-24)); WT[1329]=1849523*(2^(-21)); WT[1330]=14985817*(2^(-24)); WT[1331]=1895803*(2^(-21)); WT[1332]=15337895*(2^(-24));
+WT[1333]=7750063*(2^(-23)); WT[1334]=7826511*(2^(-23)); WT[1335]=1974561*(2^(-21)); WT[1336]=15930439*(2^(-24)); WT[1337]=16054795*(2^(-24)); WT[1338]=16169479*(2^(-24)); WT[1339]=2034303*(2^(-21)); WT[1340]=16369565*(2^(-24));
+WT[1341]=8227423*(2^(-23)); WT[1342]=2066277*(2^(-21)); WT[1343]=4148907*(2^(-22)); WT[1344]=4162761*(2^(-22)); WT[1345]=16696429*(2^(-24)); WT[1346]=16731757*(2^(-24)); WT[1347]=16757007*(2^(-24)); WT[1348]=16772163*(2^(-24));
+WT[1349]=1; WT[1350]=16772163*(2^(-24)); WT[1351]=16757007*(2^(-24)); WT[1352]=16731757*(2^(-24)); WT[1353]=16696429*(2^(-24)); WT[1354]=4162761*(2^(-22)); WT[1355]=4148907*(2^(-22)); WT[1356]=2066277*(2^(-21));
+WT[1357]=8227423*(2^(-23)); WT[1358]=16369565*(2^(-24)); WT[1359]=2034303*(2^(-21)); WT[1360]=16169479*(2^(-24)); WT[1361]=16054795*(2^(-24)); WT[1362]=15930439*(2^(-24)); WT[1363]=1974561*(2^(-21)); WT[1364]=7826511*(2^(-23));
+WT[1365]=7750063*(2^(-23)); WT[1366]=15337895*(2^(-24)); WT[1367]=1895803*(2^(-21)); WT[1368]=14985817*(2^(-24)); WT[1369]=1849523*(2^(-21)); WT[1370]=14597637*(2^(-24)); WT[1371]=7195149*(2^(-23)); WT[1372]=14174291*(2^(-24));
+WT[1373]=13949745*(2^(-24)); WT[1374]=13716797*(2^(-24)); WT[1375]=6737793*(2^(-23)); WT[1376]=6613129*(2^(-23)); WT[1377]=12968963*(2^(-24)); WT[1378]=793991*(2^(-20)); WT[1379]=12431097*(2^(-24)); WT[1380]=6075425*(2^(-23));
+WT[1381]=11863283*(2^(-24)); WT[1382]=11568571*(2^(-24)); WT[1383]=5633445*(2^(-23)); WT[1384]=5479211*(2^(-23)); WT[1385]=10643353*(2^(-24)); WT[1386]=10321873*(2^(-24)); WT[1387]=156159*(2^(-18)); WT[1388]=4830229*(2^(-23));
+WT[1389]=4660461*(2^(-23)); WT[1390]=8975771*(2^(-24)); WT[1391]=8625213*(2^(-24)); WT[1392]=16538919*(2^(-25)); WT[1393]=7908725*(2^(-24)); WT[1394]=15086453*(2^(-25)); WT[1395]=112081*(2^(-18)); WT[1396]=6798821*(2^(-24));
+WT[1397]=12840725*(2^(-25)); WT[1398]=6038037*(2^(-24)); WT[1399]=2826037*(2^(-23)); WT[1400]=10525413*(2^(-25)); WT[1401]=9740337*(2^(-25)); WT[1402]=8949395*(2^(-25)); WT[1403]=4076531*(2^(-24)); WT[1404]=14703635*(2^(-26));
+WT[1405]=6546145*(2^(-25)); WT[1406]=5736529*(2^(-25)); WT[1407]=9846915*(2^(-26)); WT[1408]=16429683*(2^(-27)); WT[1409]=6577819*(2^(-26)); WT[1410]=9873669*(2^(-27)); WT[1411]=823219*(2^(-24)); WT[1412]=823467*(2^(-25));
+WT[1413]=0; WT[1414]=-823467*(2^(-25)); WT[1415]=-823219*(2^(-24)); WT[1416]=-9873669*(2^(-27)); WT[1417]=-6577819*(2^(-26)); WT[1418]=-16429683*(2^(-27)); WT[1419]=-9846915*(2^(-26)); WT[1420]=-5736529*(2^(-25));
+WT[1421]=-6546145*(2^(-25)); WT[1422]=-14703635*(2^(-26)); WT[1423]=-4076531*(2^(-24)); WT[1424]=-8949395*(2^(-25)); WT[1425]=-9740337*(2^(-25)); WT[1426]=-10525413*(2^(-25)); WT[1427]=-2826037*(2^(-23)); WT[1428]=-6038037*(2^(-24));
+WT[1429]=-12840725*(2^(-25)); WT[1430]=-6798821*(2^(-24)); WT[1431]=-112081*(2^(-18)); WT[1432]=-15086453*(2^(-25)); WT[1433]=-7908725*(2^(-24)); WT[1434]=-16538919*(2^(-25)); WT[1435]=-8625213*(2^(-24)); WT[1436]=-8975771*(2^(-24));
+WT[1437]=-4660461*(2^(-23)); WT[1438]=-4830229*(2^(-23)); WT[1439]=-156159*(2^(-18)); WT[1440]=-10321873*(2^(-24)); WT[1441]=-10643353*(2^(-24)); WT[1442]=-5479211*(2^(-23)); WT[1443]=-5633445*(2^(-23)); WT[1444]=-11568571*(2^(-24));
+WT[1445]=-11863283*(2^(-24)); WT[1446]=-6075425*(2^(-23)); WT[1447]=-12431097*(2^(-24)); WT[1448]=-793991*(2^(-20)); WT[1449]=-12968963*(2^(-24)); WT[1450]=-6613129*(2^(-23)); WT[1451]=-6737793*(2^(-23)); WT[1452]=-13716797*(2^(-24));
+WT[1453]=-13949745*(2^(-24)); WT[1454]=-14174291*(2^(-24)); WT[1455]=-7195149*(2^(-23)); WT[1456]=-14597637*(2^(-24)); WT[1457]=-1849523*(2^(-21)); WT[1458]=-14985817*(2^(-24)); WT[1459]=-1895803*(2^(-21)); WT[1460]=-15337895*(2^(-24));
+WT[1461]=-7750063*(2^(-23)); WT[1462]=-7826511*(2^(-23)); WT[1463]=-1974561*(2^(-21)); WT[1464]=-15930439*(2^(-24)); WT[1465]=-16054795*(2^(-24)); WT[1466]=-16169479*(2^(-24)); WT[1467]=-2034303*(2^(-21)); WT[1468]=-16369565*(2^(-24));
+WT[1469]=-8227423*(2^(-23)); WT[1470]=-2066277*(2^(-21)); WT[1471]=-4148907*(2^(-22)); WT[1472]=-4162761*(2^(-22)); WT[1473]=-16696429*(2^(-24)); WT[1474]=-16731757*(2^(-24)); WT[1475]=-16757007*(2^(-24)); WT[1476]=-16772163*(2^(-24));
+WT[1477]=-1; WT[1478]=-16772163*(2^(-24)); WT[1479]=-16757007*(2^(-24)); WT[1480]=-16731757*(2^(-24)); WT[1481]=-16696429*(2^(-24)); WT[1482]=-4162761*(2^(-22)); WT[1483]=-4148907*(2^(-22)); WT[1484]=-2066277*(2^(-21));
+WT[1485]=-8227423*(2^(-23)); WT[1486]=-16369565*(2^(-24)); WT[1487]=-2034303*(2^(-21)); WT[1488]=-16169479*(2^(-24)); WT[1489]=-16054795*(2^(-24)); WT[1490]=-15930439*(2^(-24)); WT[1491]=-1974561*(2^(-21)); WT[1492]=-7826511*(2^(-23));
+WT[1493]=-7750063*(2^(-23)); WT[1494]=-15337895*(2^(-24)); WT[1495]=-1895803*(2^(-21)); WT[1496]=-14985817*(2^(-24)); WT[1497]=-1849523*(2^(-21)); WT[1498]=-14597637*(2^(-24)); WT[1499]=-7195149*(2^(-23)); WT[1500]=-14174291*(2^(-24));
+WT[1501]=-13949745*(2^(-24)); WT[1502]=-13716797*(2^(-24)); WT[1503]=-6737793*(2^(-23)); WT[1504]=-6613129*(2^(-23)); WT[1505]=-12968963*(2^(-24)); WT[1506]=-793991*(2^(-20)); WT[1507]=-12431097*(2^(-24)); WT[1508]=-6075425*(2^(-23));
+WT[1509]=-11863283*(2^(-24)); WT[1510]=-11568571*(2^(-24)); WT[1511]=-5633445*(2^(-23)); WT[1512]=-5479211*(2^(-23)); WT[1513]=-10643353*(2^(-24)); WT[1514]=-10321873*(2^(-24)); WT[1515]=-156159*(2^(-18)); WT[1516]=-4830229*(2^(-23));
+WT[1517]=-4660461*(2^(-23)); WT[1518]=-8975771*(2^(-24)); WT[1519]=-8625213*(2^(-24)); WT[1520]=-16538919*(2^(-25)); WT[1521]=-7908725*(2^(-24)); WT[1522]=-15086453*(2^(-25)); WT[1523]=-112081*(2^(-18)); WT[1524]=-6798821*(2^(-24));
+WT[1525]=-12840725*(2^(-25)); WT[1526]=-6038037*(2^(-24)); WT[1527]=-2826037*(2^(-23)); WT[1528]=-10525413*(2^(-25)); WT[1529]=-9740337*(2^(-25)); WT[1530]=-8949395*(2^(-25)); WT[1531]=-4076531*(2^(-24)); WT[1532]=-14703635*(2^(-26));
+WT[1533]=-6546145*(2^(-25)); WT[1534]=-5736529*(2^(-25)); WT[1535]=-9846915*(2^(-26)); WT[1536]=-16429683*(2^(-27)); WT[1537]=-6577819*(2^(-26)); WT[1538]=-9873669*(2^(-27)); WT[1539]=-823219*(2^(-24)); WT[1540]=-823467*(2^(-25));
+WT[1542]=0; WT[1543]=823467*(2^(-25)); WT[1544]=823219*(2^(-24)); WT[1545]=9873669*(2^(-27)); WT[1546]=6577819*(2^(-26)); WT[1547]=16429683*(2^(-27)); WT[1548]=9846915*(2^(-26)); WT[1549]=5736529*(2^(-25));
+WT[1550]=6546145*(2^(-25)); WT[1551]=14703635*(2^(-26)); WT[1552]=4076531*(2^(-24)); WT[1553]=8949395*(2^(-25)); WT[1554]=9740337*(2^(-25)); WT[1555]=10525413*(2^(-25)); WT[1556]=2826037*(2^(-23)); WT[1557]=6038037*(2^(-24));
+WT[1558]=12840725*(2^(-25)); WT[1559]=6798821*(2^(-24)); WT[1560]=112081*(2^(-18)); WT[1561]=15086453*(2^(-25)); WT[1562]=7908725*(2^(-24)); WT[1563]=16538919*(2^(-25)); WT[1564]=8625213*(2^(-24)); WT[1565]=8975771*(2^(-24));
+WT[1566]=4660461*(2^(-23)); WT[1567]=4830229*(2^(-23)); WT[1568]=156159*(2^(-18)); WT[1569]=10321873*(2^(-24)); WT[1570]=10643353*(2^(-24)); WT[1571]=5479211*(2^(-23)); WT[1572]=5633445*(2^(-23)); WT[1573]=11568571*(2^(-24));
+WT[1574]=11863283*(2^(-24)); WT[1575]=6075425*(2^(-23)); WT[1576]=12431097*(2^(-24)); WT[1577]=793991*(2^(-20)); WT[1578]=12968963*(2^(-24)); WT[1579]=6613129*(2^(-23)); WT[1580]=6737793*(2^(-23)); WT[1581]=13716797*(2^(-24));
+WT[1582]=13949745*(2^(-24)); WT[1583]=14174291*(2^(-24)); WT[1584]=7195149*(2^(-23)); WT[1585]=14597637*(2^(-24)); WT[1586]=1849523*(2^(-21)); WT[1587]=14985817*(2^(-24)); WT[1588]=1895803*(2^(-21)); WT[1589]=15337895*(2^(-24));
+WT[1590]=7750063*(2^(-23)); WT[1591]=7826511*(2^(-23)); WT[1592]=1974561*(2^(-21)); WT[1593]=15930439*(2^(-24)); WT[1594]=16054795*(2^(-24)); WT[1595]=16169479*(2^(-24)); WT[1596]=2034303*(2^(-21)); WT[1597]=16369565*(2^(-24));
+WT[1598]=8227423*(2^(-23)); WT[1599]=2066277*(2^(-21)); WT[1600]=4148907*(2^(-22)); WT[1601]=4162761*(2^(-22)); WT[1602]=16696429*(2^(-24)); WT[1603]=16731757*(2^(-24)); WT[1604]=16757007*(2^(-24)); WT[1605]=16772163*(2^(-24));
+WT[1606]=1; WT[1607]=16772163*(2^(-24)); WT[1608]=16757007*(2^(-24)); WT[1609]=16731757*(2^(-24)); WT[1610]=16696429*(2^(-24)); WT[1611]=4162761*(2^(-22)); WT[1612]=4148907*(2^(-22)); WT[1613]=2066277*(2^(-21));
+WT[1614]=8227423*(2^(-23)); WT[1615]=16369565*(2^(-24)); WT[1616]=2034303*(2^(-21)); WT[1617]=16169479*(2^(-24)); WT[1618]=16054795*(2^(-24)); WT[1619]=15930439*(2^(-24)); WT[1620]=1974561*(2^(-21)); WT[1621]=7826511*(2^(-23));
+WT[1622]=7750063*(2^(-23)); WT[1623]=15337895*(2^(-24)); WT[1624]=1895803*(2^(-21)); WT[1625]=14985817*(2^(-24)); WT[1626]=1849523*(2^(-21)); WT[1627]=14597637*(2^(-24)); WT[1628]=7195149*(2^(-23)); WT[1629]=14174291*(2^(-24));
+WT[1630]=13949745*(2^(-24)); WT[1631]=13716797*(2^(-24)); WT[1632]=6737793*(2^(-23)); WT[1633]=6613129*(2^(-23)); WT[1634]=12968963*(2^(-24)); WT[1635]=793991*(2^(-20)); WT[1636]=12431097*(2^(-24)); WT[1637]=6075425*(2^(-23));
+WT[1638]=11863283*(2^(-24)); WT[1639]=11568571*(2^(-24)); WT[1640]=5633445*(2^(-23)); WT[1641]=5479211*(2^(-23)); WT[1642]=10643353*(2^(-24)); WT[1643]=10321873*(2^(-24)); WT[1644]=156159*(2^(-18)); WT[1645]=4830229*(2^(-23));
+WT[1646]=4660461*(2^(-23)); WT[1647]=8975771*(2^(-24)); WT[1648]=8625213*(2^(-24)); WT[1649]=16538919*(2^(-25)); WT[1650]=7908725*(2^(-24)); WT[1651]=15086453*(2^(-25)); WT[1652]=112081*(2^(-18)); WT[1653]=6798821*(2^(-24));
+WT[1654]=12840725*(2^(-25)); WT[1655]=6038037*(2^(-24)); WT[1656]=2826037*(2^(-23)); WT[1657]=10525413*(2^(-25)); WT[1658]=9740337*(2^(-25)); WT[1659]=8949395*(2^(-25)); WT[1660]=4076531*(2^(-24)); WT[1661]=14703635*(2^(-26));
+WT[1662]=6546145*(2^(-25)); WT[1663]=5736529*(2^(-25)); WT[1664]=9846915*(2^(-26)); WT[1665]=16429683*(2^(-27)); WT[1666]=6577819*(2^(-26)); WT[1667]=9873669*(2^(-27)); WT[1668]=823219*(2^(-24)); WT[1669]=823467*(2^(-25));
+WT[1670]=0; WT[1671]=0; WT[1672]=0; WT[1673]=0; WT[1674]=0; WT[1675]=0; WT[1676]=0; WT[1677]=0;
+WT[1678]=0; WT[1679]=0; WT[1680]=0; WT[1681]=0; WT[1682]=0; WT[1683]=0; WT[1684]=0; WT[1685]=0;
+WT[1686]=0; WT[1687]=0; WT[1688]=0; WT[1689]=0; WT[1690]=0; WT[1691]=0; WT[1692]=0; WT[1693]=0;
+WT[1694]=0; WT[1695]=0; WT[1696]=0; WT[1697]=0; WT[1698]=0; WT[1699]=0; WT[1700]=0; WT[1701]=0;
+WT[1702]=0; WT[1703]=0; WT[1704]=0; WT[1705]=0; WT[1706]=0; WT[1707]=0; WT[1708]=0; WT[1709]=0;
+WT[1710]=0; WT[1711]=0; WT[1712]=0; WT[1713]=0; WT[1714]=0; WT[1715]=0; WT[1716]=0; WT[1717]=0;
+WT[1718]=0; WT[1719]=0; WT[1720]=0; WT[1721]=0; WT[1722]=0; WT[1723]=0; WT[1724]=0; WT[1725]=0;
+WT[1726]=0; WT[1727]=0; WT[1728]=0; WT[1729]=0; WT[1730]=0; WT[1731]=0; WT[1732]=0; WT[1733]=0;
+WT[1734]=0; WT[1735]=0; WT[1736]=0; WT[1737]=0; WT[1738]=0; WT[1739]=0; WT[1740]=0; WT[1741]=0;
+WT[1742]=0; WT[1743]=0; WT[1744]=0; WT[1745]=0; WT[1746]=0; WT[1747]=0; WT[1748]=0; WT[1749]=0;
+WT[1750]=0; WT[1751]=0; WT[1752]=0; WT[1753]=0; WT[1754]=0; WT[1755]=0; WT[1756]=0; WT[1757]=0;
+WT[1758]=0; WT[1759]=0; WT[1760]=0; WT[1761]=0; WT[1762]=0; WT[1763]=0; WT[1764]=0; WT[1765]=0;
+WT[1766]=0; WT[1767]=0; WT[1768]=0; WT[1769]=0; WT[1770]=0; WT[1771]=0; WT[1772]=0; WT[1773]=0;
+WT[1774]=0; WT[1775]=0; WT[1776]=0; WT[1777]=0; WT[1778]=0; WT[1779]=0; WT[1780]=0; WT[1781]=0;
+WT[1782]=0; WT[1783]=0; WT[1784]=0; WT[1785]=0; WT[1786]=0; WT[1787]=0; WT[1788]=0; WT[1789]=0;
+WT[1790]=0; WT[1791]=0; WT[1792]=0; WT[1793]=0; WT[1794]=0; WT[1795]=0; WT[1796]=0; WT[1797]=0;
+WT[1799]=0; WT[1800]=823467*(2^(-25)); WT[1801]=823219*(2^(-24)); WT[1802]=9873669*(2^(-27)); WT[1803]=6577819*(2^(-26)); WT[1804]=16429683*(2^(-27)); WT[1805]=9846915*(2^(-26)); WT[1806]=5736529*(2^(-25));
+WT[1807]=6546145*(2^(-25)); WT[1808]=14703635*(2^(-26)); WT[1809]=4076531*(2^(-24)); WT[1810]=8949395*(2^(-25)); WT[1811]=9740337*(2^(-25)); WT[1812]=10525413*(2^(-25)); WT[1813]=2826037*(2^(-23)); WT[1814]=6038037*(2^(-24));
+WT[1815]=12840725*(2^(-25)); WT[1816]=6798821*(2^(-24)); WT[1817]=112081*(2^(-18)); WT[1818]=15086453*(2^(-25)); WT[1819]=7908725*(2^(-24)); WT[1820]=16538919*(2^(-25)); WT[1821]=8625213*(2^(-24)); WT[1822]=8975771*(2^(-24));
+WT[1823]=4660461*(2^(-23)); WT[1824]=4830229*(2^(-23)); WT[1825]=156159*(2^(-18)); WT[1826]=10321873*(2^(-24)); WT[1827]=10643353*(2^(-24)); WT[1828]=5479211*(2^(-23)); WT[1829]=5633445*(2^(-23)); WT[1830]=11568571*(2^(-24));
+WT[1831]=11863283*(2^(-24)); WT[1832]=6075425*(2^(-23)); WT[1833]=12431097*(2^(-24)); WT[1834]=793991*(2^(-20)); WT[1835]=12968963*(2^(-24)); WT[1836]=6613129*(2^(-23)); WT[1837]=6737793*(2^(-23)); WT[1838]=13716797*(2^(-24));
+WT[1839]=13949745*(2^(-24)); WT[1840]=14174291*(2^(-24)); WT[1841]=7195149*(2^(-23)); WT[1842]=14597637*(2^(-24)); WT[1843]=1849523*(2^(-21)); WT[1844]=14985817*(2^(-24)); WT[1845]=1895803*(2^(-21)); WT[1846]=15337895*(2^(-24));
+WT[1847]=7750063*(2^(-23)); WT[1848]=7826511*(2^(-23)); WT[1849]=1974561*(2^(-21)); WT[1850]=15930439*(2^(-24)); WT[1851]=16054795*(2^(-24)); WT[1852]=16169479*(2^(-24)); WT[1853]=2034303*(2^(-21)); WT[1854]=16369565*(2^(-24));
+WT[1855]=8227423*(2^(-23)); WT[1856]=2066277*(2^(-21)); WT[1857]=4148907*(2^(-22)); WT[1858]=4162761*(2^(-22)); WT[1859]=16696429*(2^(-24)); WT[1860]=16731757*(2^(-24)); WT[1861]=16757007*(2^(-24)); WT[1862]=16772163*(2^(-24));
+WT[1863]=1; WT[1864]=16772163*(2^(-24)); WT[1865]=16757007*(2^(-24)); WT[1866]=16731757*(2^(-24)); WT[1867]=16696429*(2^(-24)); WT[1868]=4162761*(2^(-22)); WT[1869]=4148907*(2^(-22)); WT[1870]=2066277*(2^(-21));
+WT[1871]=8227423*(2^(-23)); WT[1872]=16369565*(2^(-24)); WT[1873]=2034303*(2^(-21)); WT[1874]=16169479*(2^(-24)); WT[1875]=16054795*(2^(-24)); WT[1876]=15930439*(2^(-24)); WT[1877]=1974561*(2^(-21)); WT[1878]=7826511*(2^(-23));
+WT[1879]=7750063*(2^(-23)); WT[1880]=15337895*(2^(-24)); WT[1881]=1895803*(2^(-21)); WT[1882]=14985817*(2^(-24)); WT[1883]=1849523*(2^(-21)); WT[1884]=14597637*(2^(-24)); WT[1885]=7195149*(2^(-23)); WT[1886]=14174291*(2^(-24));
+WT[1887]=13949745*(2^(-24)); WT[1888]=13716797*(2^(-24)); WT[1889]=6737793*(2^(-23)); WT[1890]=6613129*(2^(-23)); WT[1891]=12968963*(2^(-24)); WT[1892]=793991*(2^(-20)); WT[1893]=12431097*(2^(-24)); WT[1894]=6075425*(2^(-23));
+WT[1895]=11863283*(2^(-24)); WT[1896]=11568571*(2^(-24)); WT[1897]=5633445*(2^(-23)); WT[1898]=5479211*(2^(-23)); WT[1899]=10643353*(2^(-24)); WT[1900]=10321873*(2^(-24)); WT[1901]=156159*(2^(-18)); WT[1902]=4830229*(2^(-23));
+WT[1903]=4660461*(2^(-23)); WT[1904]=8975771*(2^(-24)); WT[1905]=8625213*(2^(-24)); WT[1906]=16538919*(2^(-25)); WT[1907]=7908725*(2^(-24)); WT[1908]=15086453*(2^(-25)); WT[1909]=112081*(2^(-18)); WT[1910]=6798821*(2^(-24));
+WT[1911]=12840725*(2^(-25)); WT[1912]=6038037*(2^(-24)); WT[1913]=2826037*(2^(-23)); WT[1914]=10525413*(2^(-25)); WT[1915]=9740337*(2^(-25)); WT[1916]=8949395*(2^(-25)); WT[1917]=4076531*(2^(-24)); WT[1918]=14703635*(2^(-26));
+WT[1919]=6546145*(2^(-25)); WT[1920]=5736529*(2^(-25)); WT[1921]=9846915*(2^(-26)); WT[1922]=16429683*(2^(-27)); WT[1923]=6577819*(2^(-26)); WT[1924]=9873669*(2^(-27)); WT[1925]=823219*(2^(-24)); WT[1926]=823467*(2^(-25));
+WT[1927]=0; WT[1928]=823467*(2^(-25)); WT[1929]=823219*(2^(-24)); WT[1930]=9873669*(2^(-27)); WT[1931]=6577819*(2^(-26)); WT[1932]=16429683*(2^(-27)); WT[1933]=9846915*(2^(-26)); WT[1934]=5736529*(2^(-25));
+WT[1935]=6546145*(2^(-25)); WT[1936]=14703635*(2^(-26)); WT[1937]=4076531*(2^(-24)); WT[1938]=8949395*(2^(-25)); WT[1939]=9740337*(2^(-25)); WT[1940]=10525413*(2^(-25)); WT[1941]=2826037*(2^(-23)); WT[1942]=6038037*(2^(-24));
+WT[1943]=12840725*(2^(-25)); WT[1944]=6798821*(2^(-24)); WT[1945]=112081*(2^(-18)); WT[1946]=15086453*(2^(-25)); WT[1947]=7908725*(2^(-24)); WT[1948]=16538919*(2^(-25)); WT[1949]=8625213*(2^(-24)); WT[1950]=8975771*(2^(-24));
+WT[1951]=4660461*(2^(-23)); WT[1952]=4830229*(2^(-23)); WT[1953]=156159*(2^(-18)); WT[1954]=10321873*(2^(-24)); WT[1955]=10643353*(2^(-24)); WT[1956]=5479211*(2^(-23)); WT[1957]=5633445*(2^(-23)); WT[1958]=11568571*(2^(-24));
+WT[1959]=11863283*(2^(-24)); WT[1960]=6075425*(2^(-23)); WT[1961]=12431097*(2^(-24)); WT[1962]=793991*(2^(-20)); WT[1963]=12968963*(2^(-24)); WT[1964]=6613129*(2^(-23)); WT[1965]=6737793*(2^(-23)); WT[1966]=13716797*(2^(-24));
+WT[1967]=13949745*(2^(-24)); WT[1968]=14174291*(2^(-24)); WT[1969]=7195149*(2^(-23)); WT[1970]=14597637*(2^(-24)); WT[1971]=1849523*(2^(-21)); WT[1972]=14985817*(2^(-24)); WT[1973]=1895803*(2^(-21)); WT[1974]=15337895*(2^(-24));
+WT[1975]=7750063*(2^(-23)); WT[1976]=7826511*(2^(-23)); WT[1977]=1974561*(2^(-21)); WT[1978]=15930439*(2^(-24)); WT[1979]=16054795*(2^(-24)); WT[1980]=16169479*(2^(-24)); WT[1981]=2034303*(2^(-21)); WT[1982]=16369565*(2^(-24));
+WT[1983]=8227423*(2^(-23)); WT[1984]=2066277*(2^(-21)); WT[1985]=4148907*(2^(-22)); WT[1986]=4162761*(2^(-22)); WT[1987]=16696429*(2^(-24)); WT[1988]=16731757*(2^(-24)); WT[1989]=16757007*(2^(-24)); WT[1990]=16772163*(2^(-24));
+WT[1991]=1; WT[1992]=16772163*(2^(-24)); WT[1993]=16757007*(2^(-24)); WT[1994]=16731757*(2^(-24)); WT[1995]=16696429*(2^(-24)); WT[1996]=4162761*(2^(-22)); WT[1997]=4148907*(2^(-22)); WT[1998]=2066277*(2^(-21));
+WT[1999]=8227423*(2^(-23)); WT[2000]=16369565*(2^(-24)); WT[2001]=2034303*(2^(-21)); WT[2002]=16169479*(2^(-24)); WT[2003]=16054795*(2^(-24)); WT[2004]=15930439*(2^(-24)); WT[2005]=1974561*(2^(-21)); WT[2006]=7826511*(2^(-23));
+WT[2007]=7750063*(2^(-23)); WT[2008]=15337895*(2^(-24)); WT[2009]=1895803*(2^(-21)); WT[2010]=14985817*(2^(-24)); WT[2011]=1849523*(2^(-21)); WT[2012]=14597637*(2^(-24)); WT[2013]=7195149*(2^(-23)); WT[2014]=14174291*(2^(-24));
+WT[2015]=13949745*(2^(-24)); WT[2016]=13716797*(2^(-24)); WT[2017]=6737793*(2^(-23)); WT[2018]=6613129*(2^(-23)); WT[2019]=12968963*(2^(-24)); WT[2020]=793991*(2^(-20)); WT[2021]=12431097*(2^(-24)); WT[2022]=6075425*(2^(-23));
+WT[2023]=11863283*(2^(-24)); WT[2024]=11568571*(2^(-24)); WT[2025]=5633445*(2^(-23)); WT[2026]=5479211*(2^(-23)); WT[2027]=10643353*(2^(-24)); WT[2028]=10321873*(2^(-24)); WT[2029]=156159*(2^(-18)); WT[2030]=4830229*(2^(-23));
+WT[2031]=4660461*(2^(-23)); WT[2032]=8975771*(2^(-24)); WT[2033]=8625213*(2^(-24)); WT[2034]=16538919*(2^(-25)); WT[2035]=7908725*(2^(-24)); WT[2036]=15086453*(2^(-25)); WT[2037]=112081*(2^(-18)); WT[2038]=6798821*(2^(-24));
+WT[2039]=12840725*(2^(-25)); WT[2040]=6038037*(2^(-24)); WT[2041]=2826037*(2^(-23)); WT[2042]=10525413*(2^(-25)); WT[2043]=9740337*(2^(-25)); WT[2044]=8949395*(2^(-25)); WT[2045]=4076531*(2^(-24)); WT[2046]=14703635*(2^(-26));
+WT[2047]=6546145*(2^(-25)); WT[2048]=5736529*(2^(-25)); WT[2049]=9846915*(2^(-26)); WT[2050]=16429683*(2^(-27)); WT[2051]=6577819*(2^(-26)); WT[2052]=9873669*(2^(-27)); WT[2053]=823219*(2^(-24)); WT[2054]=823467*(2^(-25));
+WT[2056]=0; WT[2057]=4062831*(2^(-38)); WT[2058]=16236645*(2^(-37)); WT[2059]=13679049*(2^(-35)); WT[2060]=16178041*(2^(-34)); WT[2061]=15756065*(2^(-33)); WT[2062]=13568155*(2^(-32)); WT[2063]=10730693*(2^(-31));
+WT[2064]=15945459*(2^(-31)); WT[2065]=5646825*(2^(-29)); WT[2066]=3850813*(2^(-28)); WT[2067]=10185943*(2^(-29)); WT[2068]=13132341*(2^(-29)); WT[2069]=16570577*(2^(-29)); WT[2070]=5131847*(2^(-27)); WT[2071]=12513175*(2^(-28));
+WT[2072]=3760961*(2^(-26)); WT[2073]=558253*(2^(-23)); WT[2074]=655641*(2^(-23)); WT[2075]=762433*(2^(-23)); WT[2076]=3514873*(2^(-25)); WT[2077]=16072431*(2^(-27)); WT[2078]=1139829*(2^(-23)); WT[2079]=5138135*(2^(-25));
+WT[2080]=719245*(2^(-22)); WT[2081]=6405947*(2^(-25)); WT[2082]=14186041*(2^(-26)); WT[2083]=3906931*(2^(-24)); WT[2084]=4283469*(2^(-24)); WT[2085]=9350487*(2^(-25)); WT[2086]=5081271*(2^(-24)); WT[2087]=11000929*(2^(-25));
+WT[2088]=5931641*(2^(-24)); WT[2089]=12747065*(2^(-25)); WT[2090]=13649557*(2^(-25)); WT[2091]=7283949*(2^(-24)); WT[2092]=7749541*(2^(-24)); WT[2093]=2054997*(2^(-22)); WT[2094]=8693671*(2^(-24)); WT[2095]=9168923*(2^(-24));
+WT[2096]=1205505*(2^(-21)); WT[2097]=10117291*(2^(-24)); WT[2098]=5293459*(2^(-23)); WT[2099]=11051161*(2^(-24)); WT[2100]=11508253*(2^(-24)); WT[2101]=11956429*(2^(-24)); WT[2102]=12393951*(2^(-24)); WT[2103]=12819099*(2^(-24));
+WT[2104]=13230185*(2^(-24)); WT[2105]=6812787*(2^(-23)); WT[2106]=14003669*(2^(-24)); WT[2107]=14362943*(2^(-24)); WT[2108]=14701935*(2^(-24)); WT[2109]=3754813*(2^(-22)); WT[2110]=15313593*(2^(-24)); WT[2111]=15583737*(2^(-24));
+WT[2112]=7914285*(2^(-23)); WT[2113]=16047071*(2^(-24)); WT[2114]=16238327*(2^(-24)); WT[2115]=4100385*(2^(-22)); WT[2116]=4134005*(2^(-22)); WT[2117]=2080151*(2^(-21)); WT[2118]=8358331*(2^(-23)); WT[2119]=8381031*(2^(-23));
+WT[2120]=1; WT[2121]=8381031*(2^(-23)); WT[2122]=8358331*(2^(-23)); WT[2123]=2080151*(2^(-21)); WT[2124]=4134005*(2^(-22)); WT[2125]=4100385*(2^(-22)); WT[2126]=16238327*(2^(-24)); WT[2127]=16047071*(2^(-24));
+WT[2128]=7914285*(2^(-23)); WT[2129]=15583737*(2^(-24)); WT[2130]=15313593*(2^(-24)); WT[2131]=3754813*(2^(-22)); WT[2132]=14701935*(2^(-24)); WT[2133]=14362943*(2^(-24)); WT[2134]=14003669*(2^(-24)); WT[2135]=6812787*(2^(-23));
+WT[2136]=13230185*(2^(-24)); WT[2137]=12819099*(2^(-24)); WT[2138]=12393951*(2^(-24)); WT[2139]=11956429*(2^(-24)); WT[2140]=11508253*(2^(-24)); WT[2141]=11051161*(2^(-24)); WT[2142]=5293459*(2^(-23)); WT[2143]=10117291*(2^(-24));
+WT[2144]=1205505*(2^(-21)); WT[2145]=9168923*(2^(-24)); WT[2146]=8693671*(2^(-24)); WT[2147]=2054997*(2^(-22)); WT[2148]=7749541*(2^(-24)); WT[2149]=7283949*(2^(-24)); WT[2150]=13649557*(2^(-25)); WT[2151]=12747065*(2^(-25));
+WT[2152]=5931641*(2^(-24)); WT[2153]=11000929*(2^(-25)); WT[2154]=5081271*(2^(-24)); WT[2155]=9350487*(2^(-25)); WT[2156]=4283469*(2^(-24)); WT[2157]=3906931*(2^(-24)); WT[2158]=14186041*(2^(-26)); WT[2159]=6405947*(2^(-25));
+WT[2160]=719245*(2^(-22)); WT[2161]=5138135*(2^(-25)); WT[2162]=1139829*(2^(-23)); WT[2163]=16072431*(2^(-27)); WT[2164]=3514873*(2^(-25)); WT[2165]=762433*(2^(-23)); WT[2166]=655641*(2^(-23)); WT[2167]=558253*(2^(-23));
+WT[2168]=3760961*(2^(-26)); WT[2169]=12513175*(2^(-28)); WT[2170]=5131847*(2^(-27)); WT[2171]=16570577*(2^(-29)); WT[2172]=13132341*(2^(-29)); WT[2173]=10185943*(2^(-29)); WT[2174]=3850813*(2^(-28)); WT[2175]=5646825*(2^(-29));
+WT[2176]=15945459*(2^(-31)); WT[2177]=10730693*(2^(-31)); WT[2178]=13568155*(2^(-32)); WT[2179]=15756065*(2^(-33)); WT[2180]=16178041*(2^(-34)); WT[2181]=13679049*(2^(-35)); WT[2182]=16236645*(2^(-37)); WT[2183]=4062831*(2^(-38));
+WT[2184]=0; WT[2185]=-4062831*(2^(-38)); WT[2186]=-16236645*(2^(-37)); WT[2187]=-13679049*(2^(-35)); WT[2188]=-16178041*(2^(-34)); WT[2189]=-15756065*(2^(-33)); WT[2190]=-13568155*(2^(-32)); WT[2191]=-10730693*(2^(-31));
+WT[2192]=-15945459*(2^(-31)); WT[2193]=-5646825*(2^(-29)); WT[2194]=-3850813*(2^(-28)); WT[2195]=-10185943*(2^(-29)); WT[2196]=-13132341*(2^(-29)); WT[2197]=-16570577*(2^(-29)); WT[2198]=-5131847*(2^(-27)); WT[2199]=-12513175*(2^(-28));
+WT[2200]=-3760961*(2^(-26)); WT[2201]=-558253*(2^(-23)); WT[2202]=-655641*(2^(-23)); WT[2203]=-762433*(2^(-23)); WT[2204]=-3514873*(2^(-25)); WT[2205]=-16072431*(2^(-27)); WT[2206]=-1139829*(2^(-23)); WT[2207]=-5138135*(2^(-25));
+WT[2208]=-719245*(2^(-22)); WT[2209]=-6405947*(2^(-25)); WT[2210]=-14186041*(2^(-26)); WT[2211]=-3906931*(2^(-24)); WT[2212]=-4283469*(2^(-24)); WT[2213]=-9350487*(2^(-25)); WT[2214]=-5081271*(2^(-24)); WT[2215]=-11000929*(2^(-25));
+WT[2216]=-5931641*(2^(-24)); WT[2217]=-12747065*(2^(-25)); WT[2218]=-13649557*(2^(-25)); WT[2219]=-7283949*(2^(-24)); WT[2220]=-7749541*(2^(-24)); WT[2221]=-2054997*(2^(-22)); WT[2222]=-8693671*(2^(-24)); WT[2223]=-9168923*(2^(-24));
+WT[2224]=-1205505*(2^(-21)); WT[2225]=-10117291*(2^(-24)); WT[2226]=-5293459*(2^(-23)); WT[2227]=-11051161*(2^(-24)); WT[2228]=-11508253*(2^(-24)); WT[2229]=-11956429*(2^(-24)); WT[2230]=-12393951*(2^(-24)); WT[2231]=-12819099*(2^(-24));
+WT[2232]=-13230185*(2^(-24)); WT[2233]=-6812787*(2^(-23)); WT[2234]=-14003669*(2^(-24)); WT[2235]=-14362943*(2^(-24)); WT[2236]=-14701935*(2^(-24)); WT[2237]=-3754813*(2^(-22)); WT[2238]=-15313593*(2^(-24)); WT[2239]=-15583737*(2^(-24));
+WT[2240]=-7914285*(2^(-23)); WT[2241]=-16047071*(2^(-24)); WT[2242]=-16238327*(2^(-24)); WT[2243]=-4100385*(2^(-22)); WT[2244]=-4134005*(2^(-22)); WT[2245]=-2080151*(2^(-21)); WT[2246]=-8358331*(2^(-23)); WT[2247]=-8381031*(2^(-23));
+WT[2248]=-1; WT[2249]=-8381031*(2^(-23)); WT[2250]=-8358331*(2^(-23)); WT[2251]=-2080151*(2^(-21)); WT[2252]=-4134005*(2^(-22)); WT[2253]=-4100385*(2^(-22)); WT[2254]=-16238327*(2^(-24)); WT[2255]=-16047071*(2^(-24));
+WT[2256]=-7914285*(2^(-23)); WT[2257]=-15583737*(2^(-24)); WT[2258]=-15313593*(2^(-24)); WT[2259]=-3754813*(2^(-22)); WT[2260]=-14701935*(2^(-24)); WT[2261]=-14362943*(2^(-24)); WT[2262]=-14003669*(2^(-24)); WT[2263]=-6812787*(2^(-23));
+WT[2264]=-13230185*(2^(-24)); WT[2265]=-12819099*(2^(-24)); WT[2266]=-12393951*(2^(-24)); WT[2267]=-11956429*(2^(-24)); WT[2268]=-11508253*(2^(-24)); WT[2269]=-11051161*(2^(-24)); WT[2270]=-5293459*(2^(-23)); WT[2271]=-10117291*(2^(-24));
+WT[2272]=-1205505*(2^(-21)); WT[2273]=-9168923*(2^(-24)); WT[2274]=-8693671*(2^(-24)); WT[2275]=-2054997*(2^(-22)); WT[2276]=-7749541*(2^(-24)); WT[2277]=-7283949*(2^(-24)); WT[2278]=-13649557*(2^(-25)); WT[2279]=-12747065*(2^(-25));
+WT[2280]=-5931641*(2^(-24)); WT[2281]=-11000929*(2^(-25)); WT[2282]=-5081271*(2^(-24)); WT[2283]=-9350487*(2^(-25)); WT[2284]=-4283469*(2^(-24)); WT[2285]=-3906931*(2^(-24)); WT[2286]=-14186041*(2^(-26)); WT[2287]=-6405947*(2^(-25));
+WT[2288]=-719245*(2^(-22)); WT[2289]=-5138135*(2^(-25)); WT[2290]=-1139829*(2^(-23)); WT[2291]=-16072431*(2^(-27)); WT[2292]=-3514873*(2^(-25)); WT[2293]=-762433*(2^(-23)); WT[2294]=-655641*(2^(-23)); WT[2295]=-558253*(2^(-23));
+WT[2296]=-3760961*(2^(-26)); WT[2297]=-12513175*(2^(-28)); WT[2298]=-5131847*(2^(-27)); WT[2299]=-16570577*(2^(-29)); WT[2300]=-13132341*(2^(-29)); WT[2301]=-10185943*(2^(-29)); WT[2302]=-3850813*(2^(-28)); WT[2303]=-5646825*(2^(-29));
+WT[2304]=-15945459*(2^(-31)); WT[2305]=-10730693*(2^(-31)); WT[2306]=-13568155*(2^(-32)); WT[2307]=-15756065*(2^(-33)); WT[2308]=-16178041*(2^(-34)); WT[2309]=-13679049*(2^(-35)); WT[2310]=-16236645*(2^(-37)); WT[2311]=-4062831*(2^(-38));
+k = 0; loop(9, WT[k * 257 + 256] = WT[k * 257]; k += 1; );
+
+// ---- constants
+D_FLAG = 1; R_FLAG = 2;                        // adsr state_flags
+TWO30 = 1073741824; TWO32 = 4294967296; TWO24 = 16777216; TWO31 = 2147483648;
+SV_PI = 13176795 * (2 ^ (-22));               // (float)M_PI
+SV_HPI = SV_PI / 2;                           // (float)M_PI / 2
+// "sin" curve: x = ( sinf( (float)M_PI * x / 32768.0F - (float)M_PI/2 ) + 1 ) * 32768/2, exact (glibc sinf port)
+sv_exact_save = sv_exact; sv_exact = 1;
+k = 0; loop(32769, CRV5[k] = floor(sv_f32(svs_sinf(sv_f32(sv_ftz(sv_f32(SV_PI * k) / 32768) - SV_HPI)) + 1) * 16384); k += 1; );
+sv_exact = sv_exact_save;
+
+sr_i = floor(srate + 0.5);
+MAXBUF = floor(sv_f32(sr_i * sv_f32(0.02)));  // psynth_net: max_buf_size = (int)( (float)freq * 0.02F )
+MAXBUF < 1 ? MAXBUF = 1;
+SEGMAX = max(64, min(MAXBUF, 8192));
+
+// ================================================================== envelope (psynths_adsr.cpp, float build)
+function env_reset_volf(e) ( e[E_volv] = e[E_vol] / 32768; e[E_volv2] = e[E_volv]; );
+function crv_inv(y, c) local(r)
+(
+  c === 1 ? floor(sv_f32(sqrt(sv_f32(y * 32768)))) :
+  c === 2 ? floor(sqrt(sqrt(y * 35184372088832))) :
+  c === 3 ? floor(sv_f32(32768 - sv_f32(sqrt(sv_f32((32768 - y) * 32768))))) :
+  c === 4 ? floor(32768 - sqrt(sqrt(35184372088832 * (32768 - y)))) :
+  c === 5 ? (
+    r = sv_f32(sv_f32(asin(y / 16384 - 1)) + SV_HPI);
+    floor(ffm ? sv_f32(r * SV_K32PI) : sv_f32(r * 32768 / SV_PI));
+  ) :
+  c === 6 ? (y !== 0 ? 1 : 0) :
+  c === 7 ? floor(y / 32) :
+  c === 8 ? floor(y / 16384) * 16384 :
+  c === 9 ? floor(y / 8192) * 8192 :
+  c === 10 ? floor(y / 4096) * 4096 :
+  c === 11 ? floor(y / 2048) * 2048 : y;
+);
+SV_K32PI = sv_f32(32768 / SV_PI);
+function crv(x, c)
+(
+  c === 0 ? x :
+  c === 1 ? floor(x * x / 32768) :
+  c === 2 ? ( x = floor(x * x / 32768); floor(x * x / 32768) ) :
+  c === 3 ? ( x -= 32768; 32768 - floor(x * x / 32768) ) :
+  c === 4 ? ( x -= 32768; x = floor(x * x / 32768); 32768 - floor(x * x / 32768) ) :
+  c === 5 ? CRV5[x] :
+  c === 6 ? (x !== 0 ? 32768 : 0) :
+  c === 7 ? min(32768, x * 32) :
+  c === 8 ? floor(x / 16384) * 16384 :
+  c === 9 ? floor(x / 8192) * 8192 :
+  c === 10 ? floor(x / 4096) * 4096 :
+  c === 11 ? floor(x / 2048) * 2048 : x;
+);
+function env_restart(e) local(last)
+(
+  e[E_v] = 0; e[E_v4] = 0;
+  e[E_v5] !== 0 ? (
+    e[E_smooth] ? (
+      last = sv_f2i(sv_f32(e[E_v5] * 32768)); last > 32767 ? last = 32767 : last < -32768 ? last = -32768;
+      e[E_smooth] === 1 ? e[E_v4] = last * 32768 :
+      e[E_smooth] === 2 ? e[E_v] = crv_inv(last, e[E_ac]) * 32768;
+    );
+  ) : env_reset_volf(e);
+  e[E_v2] = TWO30; e[E_flags] = 0;
+  e[E_a] === 0 ? ( e[E_v] = TWO30; e[E_flags] = D_FLAG; );
+  e[E_playing] = 1;
+);
+function env_start(e) ( env_restart(e); e[E_pressed] = 1; );
+function env_reset(e) ( e[E_flags] = 0; e[E_playing] = 0; e[E_v4] = 0; e[E_v5] = 0; env_reset_volf(e); );
+function env_change_adr(e, al, dl, rl)
+(
+  (e[E_a] !== al || e[E_d] !== dl || e[E_r] !== rl) ? ( e[E_a] = al; e[E_d] = dl; e[E_r] = rl; e[E_recalc] = 1; );
+);
+// adsr_env_run( a, out, frames, &env_frames ): returns the psynth_buf_state (0 silence, 1 filled, 2 filled silence)
+function env_run(e, out, frames) local(ret, len, pressed, i, go, fl, v, v2, sus, ped, c, cv, cv2, s, i2, v4, ad, vol, tgt, vv, vv2, vk)
+(
+  !e[E_playing] ? ( env_frames = 0; 0; ) : (
+    ret = 1;
+    e[E_recalc] ? (
+      e[E_recalc] = 0;
+      len = floor(e[E_a] * srate_m / 1000); len === 0 ? len = 1; e[E_ad] = max(1, floor(TWO30 / len));
+      len = floor(e[E_d] * srate_m / 1000); len === 0 ? len = 1; e[E_dd] = max(1, floor(TWO30 / len));
+      len = floor(e[E_r] * srate_m / 1000); len === 0 ? len = 1; e[E_rd] = max(1, floor(TWO30 / len));
+    );
+    pressed = e[E_pressed]; sus = e[E_sus]; ped = e[E_ped]; s = e[E_s];
+    fl = e[E_flags];
+    (!pressed && !ped) ? fl |= R_FLAG;
+    v = e[E_v]; v2 = e[E_v2];
+    i = 0; go = 1;
+    while (go && i < frames) (
+      (fl & R_FLAG) ? (
+        v2 -= e[E_rd];
+        v2 < 0 ? (
+          v2 = 0; e[E_v5] = 0; fl = 0; e[E_playing] = 0;
+          (sus === 2 && (pressed || ped)) ? (
+            e[E_v] = v; e[E_flags] = fl;
+            env_restart(e);
+            v = e[E_v]; v2 = e[E_v2]; fl = e[E_flags];
+          ) : (
+            env_reset_volf(e); go = 0;
+          );
+        );
+      );
+      go ? (
+        (fl & D_FLAG) ? (
+          v -= e[E_dd];
+          v < 0 ? ( v = 0; sus !== 1 ? fl |= R_FLAG; );
+        ) : (
+          v += e[E_ad];
+          v >= TWO30 ? ( v = TWO30; fl |= D_FLAG; );
+        );
+        cv = crv(floor(v / 32768), (fl & D_FLAG) ? e[E_dc] : e[E_ac]);
+        cv2 = crv(floor(v2 / 32768), e[E_rc]);
+        (fl & D_FLAG) ? cv = floor(cv * (32768 - s) / 32768) + s;
+        out[i] = sv_f32(cv * cv2) / TWO30;
+        i += 1;
+      );
+    );
+    e[E_v] = v; e[E_v2] = v2; e[E_flags] = fl;
+    v4 = e[E_v4];
+    v4 !== 0 ? (
+      ad = e[E_ad] * 2; i2 = 0;
+      while (i2 < i) (
+        v4 -= ad;
+        v4 < 0 ? ( v4 = 0; i2 = i; ) : (
+          out[i2] = sv_f32(out[i2] + floor(v4 / 32768) / 32768);
+          i2 += 1;
+        );
+      );
+      e[E_v4] = v4;
+    );
+    e[E_v5] = (e[E_playing] && i === frames) ? out[frames - 1] : 0;
+    vol = e[E_vol];
+    vk = 1;
+    e[E_smooth] ? (
+      tgt = vol / 32768;
+      vv = e[E_volv]; vv2 = e[E_volv2];
+      abs(sv_f32(vv2 - tgt)) > 1 / 32768 ? (
+        vk = 0; i2 = 0;
+        loop(i,
+          vv = sv_f32(sv_f32(tgt * svs_a0) + sv_f32(vv * svs_b1));
+          vv2 = sv_f32(sv_f32(vv * svs_a0) + sv_f32(vv2 * svs_b1));
+          out[i2] = sv_f32(out[i2] * vv2);
+          i2 += 1;
+        );
+        e[E_volv] = vv; e[E_volv2] = vv2;
+      );
+    );
+    vk ? (
+      vol < 32768 ? (
+        vol === 0 ? ( ret = 2; memset(out, 0, i); ) : (
+          tgt = vol / 32768; i2 = 0; loop(i, out[i2] = sv_f32(out[i2] * tgt); i2 += 1; );
+        );
+      );
+      vol > 32768 ? ( tgt = vol / 32768; i2 = 0; loop(i, out[i2] = sv_f32(out[i2] * tgt); i2 += 1; ); );
+    );
+    env_frames = i;
+    i < frames ? memset(out + i, 0, frames - i);
+    ret;
+  );
+);
+
+// ================================================================== FMX (psynths_fm2.cpp)
+function par(opn, p) ( CTL[9 + p * 5 + opn] );                 // pars[ opn * FM2_PARS + p ]
+function opmode(opn) ( opn === 4 ? 1 : CTL[9 + 21 * 5 + opn] );
+function get_vel2(v, sens)
+(
+  v *= 128;
+  sens === 0 ? v = 32768 :
+  sens === 1 ? ( v = 32768 - v; v = floor(v * v / 32768); v = floor(v * v / 32768); v = 32768 - v; ) :
+  sens === 3 ? ( v = floor(v * v / 32768); v = floor(v * v / 32768); ) :
+  sens === 4 ? ( v = floor(v * v / 32768); v = floor(v * v / 32768); v = floor(v * v / 32768); );
+  v;
+);
+function get_vel(v, sens) local(s1, s2)
+(
+  sens < 0 ? ( sens = -sens; v = 256 - v; );
+  s1 = floor(sens / 32); s2 = sens & 31;
+  floor((get_vel2(v, s1) * (32 - s2) + get_vel2(v, s1 + 1) * s2) / 32);
+);
+function get_vol(v, s) local(s1, s2, v1, v2, ss)
+(
+  v = max(0, min(32768, v));
+  s < 0 ? ( v = 32768 - v; s = -s; );
+  s1 = floor(s / 16); s2 = s & 15;
+  v1 = 32768; v2 = 32768 - floor(v * v / 32768);
+  s1 > 0 ? (
+    v1 = v2; ss = 1; while (ss < s1) ( v1 = floor(v1 * v1 / 32768); ss += 1; );
+    v2 = floor(v1 * v1 / 32768);
+  );
+  floor((v1 * (16 - s2) + v2 * s2) / 16);
+);
+function fm2_env_volume(ch, opn) local(e, vol, vs, sens, v)
+(
+  e = ch + OPOFS + opn * OPSTRIDE;
+  vol = par(opn, 0); vs = par(opn, 11) - 128; sens = par(opn, 12) - 128;
+  sens !== 0 ? ( v = get_vel(ch[F_vel], sens); vol = floor(vol * v / 32768); );
+  vs !== 0 ? ( v = get_vol(30720 - ch[F_pitch], vs); vol = floor(vol * v / 32768); );
+  e[E_vol] = floor(vol * CTL[118] / 1000);
+);
+function fm2_env_len(ch, opn) local(e, al, dl, rl, es, v)
+(
+  e = ch + OPOFS + opn * OPSTRIDE;
+  al = par(opn, 1); dl = par(opn, 2); rl = par(opn, 4); es = par(opn, 10) - 128;
+  es !== 0 ? (
+    v = get_vol(30720 - ch[F_pitch], es);
+    al = floor(al * v / 32768); dl = floor(dl * v / 32768); rl = floor(rl * v / 32768);
+  );
+  env_change_adr(e, al, dl, rl);
+);
+function fm2_env_pars(ch, opn) local(e)
+(
+  e = ch + OPOFS + opn * OPSTRIDE;
+  fm2_env_volume(ch, opn);
+  fm2_env_len(ch, opn);
+  e[E_s] = par(opn, 3); e[E_ac] = par(opn, 5); e[E_dc] = par(opn, 6); e[E_rc] = par(opn, 7);
+  e[E_sus] = par(opn, 8); e[E_ped] = par(opn, 9);
+);
+function fm2_recalc_pitch(ch) local(freq, delta, d2, cp, opn, op, bs)
+(
+  freq = sv_get_freq(FT, sv_idiv(ch[F_pitch], 4) - 2304);
+  bs = ch[F_pbapp];                           // pitch bend (semitones, 0 = none: the unchanged SunVox path)
+  delta = bs !== 0 ? floor(freq * 2 ^ (bs / 12) * 65536 / srate_m) : sv_udiv(freq * 65536, srate_m);
+  opn = 0;
+  loop(5,
+    op = ch + OPOFS + opn * OPSTRIDE;
+    d2 = delta;
+    cp = par(opn, 17) - 8192;
+    cp !== 0 ? ( d2 = sv_udiv(sv_get_freq(FT, 7680 - cp - 2304) * 65536, srate_m); );
+    op[O_delta] = floor(d2 * par(opn, 16) / 1000);
+    op[O_d32] = op[O_delta] - floor(op[O_delta] / TWO32) * TWO32;
+    opn += 1;
+  );
+);
+function smoother_reset_all() local(opn)
+(
+  opn = 0;
+  loop(5,
+    SMF[opn * 2] = SMF[opn * 2 + 1] = par(opn, 19) / 32768;
+    SMS[opn * 2] = SMS[opn * 2 + 1] = par(opn, 18) / 32768;
+    opn += 1;
+  );
+);
+function fm2_channel_on(ch, id, vel) local(za, opn, op)
+(
+  ch[F_active] ? (
+    za = 1; opn = 0;
+    loop(5, (par(opn, 1) !== 0 && opmode(opn) !== 0) ? za = 0; opn += 1; );
+    !za ? ch[RB_ANTICLICK] = 1;
+  ) : (
+    opn = 0; loop(5, env_reset(ch + OPOFS + opn * OPSTRIDE); opn += 1; );
+  );
+  ch[F_active] = 1; ch[F_on] = 1; ch[F_id] = id; ch[F_vel] = vel; ch[F_lpan] = 128; ch[RB_START] = 1;
+  opn = 0;
+  loop(5,
+    op = ch + OPOFS + opn * OPSTRIDE;
+    op[O_ptr] = par(opn, 15) * 512;
+    op[O_fbv] = 0;
+    fm2_env_pars(ch, opn);
+    env_start(op);
+    opn += 1;
+  );
+  no_active ? smoother_reset_all();
+);
+function fm2_channel_off(ch) local(opn)
+(
+  ch[F_on] = 0;
+  opn = 0; loop(5, ch[OPOFS + opn * OPSTRIDE + E_pressed] = 0; opn += 1; );
+);
+function fm2_note_on(id, note, mvel) local(c, ch, nch)
+(
+  nch = CTL[3];
+  !no_active ? (
+    c = 0; while (c < MAXV && VOX[c * VSTRIDE + F_id] !== id) ( c += 1; );
+    c < MAXV ? ( fm2_channel_off(VOX + c * VSTRIDE); VOX[c * VSTRIDE + F_id] = -1; );
+    c = 0;
+    while (c < nch && VOX[search_ptr * VSTRIDE + F_active]) (
+      search_ptr += 1; search_ptr >= nch ? search_ptr = 0;
+      c += 1;
+    );
+    c === nch ? (
+      search_ptr += 1; search_ptr >= nch ? search_ptr = 0;
+      c = 0;                                  // engine >= 2.1.3.1: skip held voices
+      while (c < nch && VOX[search_ptr * VSTRIDE + F_on]) (
+        search_ptr += 1; search_ptr >= nch ? search_ptr = 0;
+        c += 1;
+      );
+    );
+  ) : (
+    search_ptr = 0;
+  );
+  ch = VOX + search_ptr * VSTRIDE;
+  ch[F_pitch] = 30720 - note * 256;           // SunVox pitch of MIDI note N
+  ch[F_mch] = floor(id / 128); ch[F_pbapp] = PBC[ch[F_mch]];
+  fm2_recalc_pitch(ch);
+  fm2_channel_on(ch, id, floor(mvel * 128 / 127) * 2);
+  no_active = 0;
+);
+function fm2_note_off(id) local(c)
+(
+  !no_active ? (
+    c = 0; while (c < MAXV && VOX[c * VSTRIDE + F_id] !== id) ( c += 1; );
+    c < MAXV ? fm2_channel_off(VOX + c * VSTRIDE);
+  );
+);
+function fm2_all_notes_off() local(c)
+(
+  !no_active ? ( c = 0; loop(MAXV, fm2_channel_off(VOX + c * VSTRIDE); VOX[c * VSTRIDE + F_id] = -1; c += 1; ); );
+);
+function fm2_clean() local(c)
+(
+  c = 0; loop(MAXV, VOX[c * VSTRIDE + F_active] = 0; VOX[c * VSTRIDE + F_id] = -1; c += 1; );
+  no_active = 1;
+  svs_rs_reset();
+);
+function fm2_change_phase(opn, newph) local(c, op, d)
+(
+  !no_active ? (
+    d = (newph - par(opn, 15)) * 512;
+    c = 0;
+    loop(CTL[3],
+      VOX[c * VSTRIDE + F_active] ? (
+        op = VOX + c * VSTRIDE + OPOFS + opn * OPSTRIDE;
+        op[O_ptr] = sv_u32(op[O_ptr] + d);
+      );
+      c += 1;
+    );
+  );
+);
+// SET_GLOBAL_CONTROLLER k (called BEFORE the new value is stored, as psynth_net does)
+function fm2_ctl_event(k, val) local(c, opn, p)
+(
+  k >= 9 && k < 118 ? (
+    c = k - 9; opn = c % 5; p = floor(c / 5);
+    p <= 9 ? chg_op |= PW2[opn] :
+    p === 10 ? chg_op |= PW2[opn] :
+    (p === 11 || p === 12) ? chg_opvol |= PW2[opn] :
+    p === 15 ? fm2_change_phase(opn, val) :
+    (p === 16 || p === 17) ? chg_pitch = 1;
+  ) :
+  k === 2 ? ( chg_rs = 1; chg_nf = 1; ) :
+  k === 4 ? chg_io = 1 :
+  k === 6 ? ( val ? ( cap_ptr === MAXBUF ? cap_ptr = 0; ) : cap_ptr = MAXBUF; ) :
+  k === 7 ? chg_smooth = 1 :
+  k === 8 ? chg_nf = 1 :
+  k === 118 ? chg_opvol = 31;
+);
+function fm2_reinit_resampler() local(new_sr, src, c, ch, opn)
+(
+  new_sr = CTL[2] === 6 ? sr_i : CTL[2] === 0 ? 8000 : CTL[2] === 1 ? 11025 : CTL[2] === 2 ? 16000 :
+           CTL[2] === 3 ? 22050 : CTL[2] === 4 ? 32000 : 44100;
+  src = new_sr !== srate_m;
+  src ? srate_m = new_sr;
+  use_rs = srate_m !== sr_i;
+  use_rs ? ( rs_in !== srate_m ? ( svs_rs_init(srate_m, sr_i); rs_in = srate_m; ); );
+  src ? (
+    svs_smoother_init(100, srate_m);
+    !no_active ? (
+      c = 0;
+      loop(CTL[3],
+        ch = VOX + c * VSTRIDE;
+        ch[F_active] ? fm2_recalc_pitch(ch);
+        c += 1;
+      );
+    );
+    c = 0; loop(MAXV, opn = 0; loop(5, VOX[c * VSTRIDE + OPOFS + opn * OPSTRIDE + E_recalc] = 1; opn += 1; ); c += 1; );
+  );
+);
+function fm2_handle_changes() local(f, c, ch, opn, bits)
+(
+  chg_io ? ( nouts = CTL[4] ? 2 : 1; );
+  chg_rs ? fm2_reinit_resampler();
+  (chg_pitch && !no_active) ? (
+    c = 0; loop(CTL[3], ch = VOX + c * VSTRIDE; ch[F_active] ? fm2_recalc_pitch(ch); c += 1; );
+  );
+  chg_smooth ? ( c = 0; loop(MAXV, opn = 0; loop(5, VOX[c * VSTRIDE + OPOFS + opn * OPSTRIDE + E_smooth] = CTL[7]; opn += 1; ); c += 1; ); );
+  chg_nf ? (
+    noise_delta = TWO24;
+    CTL[8] < 32768 ? (
+      f = CTL[8] / 32768;
+      f = sv_f32(sv_f32(f * f) * 44100);
+      f < srate_m ? (
+        noise_delta = floor(sv_f32(f / srate_m) * TWO24);
+        noise_delta === 0 ? noise_delta = 1;
+      );
+    );
+  );
+  !no_active ? (
+    chg_op ? (
+      chg_opvol &= 31 - chg_op;
+      c = 0;
+      loop(CTL[3],
+        ch = VOX + c * VSTRIDE;
+        ch[F_active] ? ( opn = 0; loop(5, (chg_op & PW2[opn]) ? fm2_env_pars(ch, opn); opn += 1; ); );
+        c += 1;
+      );
+    );
+    chg_opvol ? (
+      c = 0;
+      loop(CTL[3],
+        ch = VOX + c * VSTRIDE;
+        ch[F_active] ? ( opn = 0; loop(5, (chg_opvol & PW2[opn]) ? fm2_env_volume(ch, opn); opn += 1; ); );
+        c += 1;
+      );
+    );
+  );
+  chg_io = chg_rs = chg_pitch = chg_smooth = chg_nf = chg_op = chg_opvol = 0; changed = 0;
+);
+
+// ---- wavetable lookup (get_wave_sample): 24-bit phase, 256-point table, linear interpolation in float32
+function wsmp(w, p) local(h, l)
+(
+  h = floor(p / 65536) & 255; l = (p & 65535) / 65536;
+  sv_f32(sv_f32(w[h] * (1 - l)) + sv_f32(w[h + 1] * l));
+);
+// get_wave_sample3 (get_wave_sample2 = fe 0): self-modulated phase. fo = official x86_64 order: in the "simple mode"
+// loop (empty input buffer) the official binary hoists env * selfmod: v * (env * sm) instead of (v * env) * sm
+function wsmp3(w, p, sm, fe, ev, fo) local(v, h, l)
+(
+  h = floor(p / 65536) & 255; l = (p & 65535) / 65536;
+  v = sv_f32(sv_f32(w[h] * (1 - l)) + sv_f32(w[h + 1] * l));
+  fe ? ( fo ? v = sv_f32(v * sv_f32(ev * sm)) : v = sv_f32(sv_f32(v * ev) * sm) ) : v = sv_f32(v * sm);
+  p += sv_f2i(v * 134217728);
+  p < 0 ? p += TWO32 : p >= TWO32 ? p -= TWO32;
+  h = floor(p / 65536) & 255; l = (p & 65535) / 65536;
+  sv_f32(sv_f32(w[h] * (1 - l)) + sv_f32(w[h + 1] * l));
+);
+// buf + get_wave_sample (official x86_64 order: ( w0 * (1 - l) + buf ) + w1 * l)
+function wadd(b, w, p) local(h, l)
+(
+  h = floor(p / 65536) & 255; l = (p & 65535) / 65536;
+  sv_f32(sv_f32(sv_f32(w[h] * (1 - l)) + b) + sv_f32(w[h + 1] * l));
+);
+function wadd3(b, w, p, sm) local(v, h, l)
+(
+  h = floor(p / 65536) & 255; l = (p & 65535) / 65536;
+  v = sv_f32(sv_f32(w[h] * (1 - l)) + sv_f32(w[h + 1] * l));
+  p += sv_f2i(sv_f32(v * sm) * 134217728);
+  p < 0 ? p += TWO32 : p >= TWO32 ? p -= TWO32;
+  h = floor(p / 65536) & 255; l = (p & 65535) / 65536;
+  sv_f32(sv_f32(sv_f32(w[h] * (1 - l)) + b) + sv_f32(w[h + 1] * l));
+);
+// psmoother_val for smoother s (v at s[0], v2 at s[1])
+function smval(s, t) ( s[0] = sv_f32(sv_f32(t * svs_a0) + sv_f32(s[0] * svs_b1)); s[1] = sv_f32(sv_f32(s[0] * svs_a0) + sv_f32(s[1] * svs_b1)); );
+function smchk(s, t) ( abs(sv_f32(s[1] - t)) > 1 / 32768 );
+function to_i16(x) ( x = sv_f2i(sv_f32(x * 32768)); x > 32767 ? 32767 : x < -32768 ? -32768 : x; );
+function i32w(x) ( x - floor((x + TWO31) / TWO32) * TWO32 );
+// catmull_rom_spline_interp_int16 (int32 arithmetic, wrapping like the x86 build)
+function crint(y0, y1, y2, y3, x) local(a, b, c2, t)
+(
+  x = floor(x / 4);
+  a = sv_idiv(3 * (y1 - y2) - y0 + y3, 2);
+  b = 2 * y2 + y0 - sv_idiv(5 * y1 + y3, 2);
+  c2 = sv_idiv(y2 - y0, 2);
+  t = floor(i32w(a * x) / 8192) + b;
+  t = floor(i32w(t * x) / 8192) + c2;
+  floor(i32w(t * x) / 8192) + y1;
+);
+
+// ---- fm2_op_gen( data, chan, opn, frames )
+function fm2_op_gen(ch, opn, n) local(op, w, mt, fe, tfb, tsm, fbc, smc, buf, ptr, d, d32, filled, simple, i, v, v2, p2, fb, sm, fbv, a1, a2, nz, nv, np, pp, y0, y1, y2, y3, rnd, seed, sF, sS, nd, df)
+(
+  op = ch + OPOFS + opn * OPSTRIDE;
+  w = par(opn, 13) - 1; w = w >= 0 ? WT + w * 257 : CW;
+  mt = par(opn, 20); fe = 0;
+  mt === 9 ? ( mt = 0; fe = 1; env_state === 0 ? memset(ENVB, 0, n); );
+  tfb = par(opn, 19) / 32768; tsm = par(opn, 18) / 32768;
+  sF = SMF + opn * 2; sS = SMS + opn * 2;
+  fbc = smchk(sF, tfb); smc = smchk(sS, tsm);
+  buf = OPB + opn * 64;
+  ptr = op[O_ptr]; d32 = op[O_d32]; d = op[O_delta];
+  df = sv_f32(d);                             // (float)delta for frequency modulation
+  filled = (opbits & PW2[opn]) !== 0;
+  simple = 0;
+  (!filled && !smc) ? ( mt >= 2 ? simple = 1; (tfb === 0 && !fbc) ? simple = 1; );
+  simple ? (
+    (mt === 2 || mt === 7 || mt === 10) ? (
+      0;   // nothing: an empty buffer multiplied / ANDed / min-abs'ed stays empty (phase not advanced either)
+    ) : (
+      i = 0;
+      tsm !== 0 ? (
+        loop(n, buf[i] = wsmp3(w, ptr, tsm, fe, ENVB[i], ffm); ptr += d32; ptr >= TWO32 ? ptr -= TWO32; i += 1; );
+      ) : (
+        loop(n, buf[i] = wsmp(w, ptr); ptr += d32; ptr >= TWO32 ? ptr -= TWO32; i += 1; );
+      );
+      i = 0;
+      mt === 4 ? ( loop(n, buf[i] = -buf[i]; i += 1; ); ) :
+      mt === 5 ? ( loop(n, buf[i] > 0 ? buf[i] = 0; i += 1; ); ) :
+      mt === 6 ? ( loop(n, buf[i] < 0 ? buf[i] = 0; i += 1; ); );
+      opbits |= PW2[opn];
+    );
+  ) : (
+    !filled ? ( memset(buf, 0, n); opbits |= PW2[opn]; );
+    fbv = op[O_fbv];
+    i = 0;
+    (fbc || smc) ? (
+      loop(n,
+        fb = smval(sF, tfb); sm = smval(sS, tsm);
+        v = buf[i];
+        mt < 2 ? v = sv_f32(v + sv_f32(fbv * fb));
+        p2 = ptr;
+        mt === 0 ? ( p2 = ptr + sv_f2i(v * 16777216); p2 < 0 ? p2 += TWO32 : p2 >= TWO32 ? p2 -= TWO32; );
+        v2 = wsmp3(w, p2, sm, fe, ENVB[i], 0);
+        fbv = v2; fe ? fbv = sv_f32(fbv * ENVB[i]);
+        mt === 0 ? ( buf[i] = v2; ptr += d32; ) :
+        mt === 1 ? ( buf[i] = v2; ptr += sv_f2i(sv_f32(df * sv_f32(v + 1))); ) :
+        mt === 2 ? ( buf[i] = sv_f32(buf[i] * v2); ptr += d32; ) :
+        mt === 3 ? ( buf[i] = sv_f32(buf[i] + v2); ptr += d32; ) :
+        mt === 4 ? ( buf[i] = sv_f32(buf[i] - v2); ptr += d32; ) :
+        mt === 5 ? ( v2 < buf[i] ? buf[i] = v2; ptr += d32; ) :
+        mt === 6 ? ( v2 > buf[i] ? buf[i] = v2; ptr += d32; ) :
+        mt === 7 ? ( a1 = to_i16(buf[i]) + 65536; a2 = to_i16(v2) + 65536; a1 = (a1 & a2) & 65535; buf[i] = (a1 >= 32768 ? a1 - 65536 : a1) / 32768; ptr += d32; ) :
+        mt === 8 ? ( a1 = to_i16(buf[i]) + 65536; a2 = to_i16(v2) + 65536; a1 = (a1 ~ a2) & 65535; buf[i] = (a1 >= 32768 ? a1 - 65536 : a1) / 32768; ptr += d32; ) :
+        mt === 10 ? ( abs(v2) < abs(buf[i]) ? buf[i] = v2; ptr += d32; ) :
+        mt === 11 ? ( abs(v2) > abs(buf[i]) ? buf[i] = v2; ptr += d32; );
+        ptr = ptr - floor(ptr / TWO32) * TWO32;
+        i += 1;
+      );
+    ) : mt === 0 ? (
+      tsm !== 0 ? (
+        loop(n,
+          v = buf[i];
+          tfb !== 0 ? v = sv_f32(v + sv_f32(fbv * tfb));
+          p2 = ptr + sv_f2i(v * 16777216); p2 < 0 ? p2 += TWO32 : p2 >= TWO32 ? p2 -= TWO32;
+          v = wsmp3(w, p2, tsm, fe, ENVB[i], 0);
+          buf[i] = v;
+          fe ? v = sv_f32(v * ENVB[i]);
+          fbv = v;
+          ptr += d32; ptr >= TWO32 ? ptr -= TWO32;
+          i += 1;
+        );
+      ) : (
+        loop(n,
+          v = buf[i];
+          tfb !== 0 ? v = sv_f32(v + sv_f32(fbv * tfb));
+          p2 = ptr + sv_f2i(v * 16777216); p2 < 0 ? p2 += TWO32 : p2 >= TWO32 ? p2 -= TWO32;
+          v = wsmp(w, p2);
+          buf[i] = v;
+          fe ? v = sv_f32(v * ENVB[i]);
+          fbv = v;
+          ptr += d32; ptr >= TWO32 ? ptr -= TWO32;
+          i += 1;
+        );
+      );
+    ) : mt === 1 ? (
+      loop(n,
+        v = ffm ? sv_f32(sv_f32(sv_f32(fbv * tfb) + 1) + buf[i]) : sv_f32(sv_f32(buf[i] + sv_f32(fbv * tfb)) + 1);
+        v2 = tsm !== 0 ? wsmp3(w, ptr, tsm, 0, 0, 0) : wsmp(w, ptr);
+        fbv = v2; buf[i] = v2;
+        ptr += sv_f2i(sv_f32(df * v));
+        ptr = ptr - floor(ptr / TWO32) * TWO32;
+        i += 1;
+      );
+    ) : mt === 2 ? (
+      loop(n,
+        v = tsm !== 0 ? wsmp3(w, ptr, tsm, 0, 0, 0) : wsmp(w, ptr);
+        buf[i] = sv_f32(buf[i] * v);
+        ptr += d32; ptr >= TWO32 ? ptr -= TWO32;
+        i += 1;
+      );
+    ) : mt === 3 ? (
+      loop(n,
+        ffm ? ( buf[i] = tsm !== 0 ? wadd3(buf[i], w, ptr, tsm) : wadd(buf[i], w, ptr); ) : (
+          v = tsm !== 0 ? wsmp3(w, ptr, tsm, 0, 0, 0) : wsmp(w, ptr);
+          buf[i] = sv_f32(buf[i] + v);
+        );
+        ptr += d32; ptr >= TWO32 ? ptr -= TWO32;
+        i += 1;
+      );
+    ) : (
+      loop(n,
+        v = tsm !== 0 ? wsmp3(w, ptr, tsm, 0, 0, 0) : wsmp(w, ptr);
+        mt === 4 ? buf[i] = sv_f32(buf[i] - v) :
+        mt === 5 ? ( v < buf[i] ? buf[i] = v; ) :
+        mt === 6 ? ( v > buf[i] ? buf[i] = v; ) :
+        mt === 7 ? ( a1 = to_i16(buf[i]) + 65536; a2 = to_i16(v) + 65536; a1 = (a1 & a2) & 65535; buf[i] = (a1 >= 32768 ? a1 - 65536 : a1) / 32768; ) :
+        mt === 8 ? ( a1 = to_i16(buf[i]) + 65536; a2 = to_i16(v) + 65536; a1 = (a1 ~ a2) & 65535; buf[i] = (a1 >= 32768 ? a1 - 65536 : a1) / 32768; ) :
+        mt === 10 ? ( abs(v) < abs(buf[i]) ? buf[i] = v; ) :
+        mt === 11 ? ( abs(v) > abs(buf[i]) ? buf[i] = v; );
+        ptr += d32; ptr >= TWO32 ? ptr -= TWO32;
+        i += 1;
+      );
+    );
+    op[O_fbv] = fbv;
+  );
+  op[O_ptr] = ptr;
+  nz = par(opn, 14);
+  nz !== 0 ? (
+    (opbits & PW2[opn]) === 0 ? memset(buf, 0, n);
+    nv = nz / 32768;
+    seed = ch[F_seed];
+    i = 0;
+    noise_delta !== TWO24 ? (
+      np = op[O_nptr];
+      loop(n,
+        pp = floor(np / TWO24);
+        y0 = op[O_nv + (pp & 3)]; y1 = op[O_nv + ((pp + 1) & 3)]; y2 = op[O_nv + ((pp + 2) & 3)]; y3 = op[O_nv + ((pp + 3) & 3)];
+        rnd = crint(y0, y1, y2, y3, floor(np / 512) & 32767);
+        buf[i] = sv_f32(buf[i] + sv_f32(rnd / 32768 * nv));
+        np += noise_delta; np >= TWO32 ? np -= TWO32;
+        floor(np / TWO24) !== pp ? ( seed = sv_lcg(seed, 12345); op[O_nv + (pp & 3)] = sv_rand2_of(seed); );
+        i += 1;
+      );
+      op[O_nptr] = np;
+    ) : (
+      loop(n,
+        seed = sv_lcg(seed, 12345);
+        buf[i] = sv_f32(buf[i] + sv_f32(sv_rand2_of(seed) / 32768 * nv));
+        i += 1;
+      );
+    );
+    ch[F_seed] = seed;
+    opbits |= PW2[opn];
+  );
+);
+function fm2_op_copy(opn, n, mainout) local(mode, buf, b, outo, dest, bit, i)
+(
+  mode = opmode(opn); buf = OPB + opn * 64;
+  (opbits & PW2[opn]) ? (
+    b = 0;
+    loop(5 - opn,
+      outo = 5 - b;
+      (mode & PW2[b]) ? (
+        dest = outo === 5 ? mainout : OPB + outo * 64;
+        (opbits & PW2[outo]) ? (
+          i = 0; loop(n, dest[i] = sv_f32(dest[i] + buf[i]); i += 1; );
+        ) : (
+          memcpy(dest, buf, n); opbits |= PW2[outo];
+        );
+      );
+      b += 1;
+    );
+  );
+);
+
+// ---- pitch bend: per MIDI channel the current value PBC follows the target PBT (semitones) through a one-pole smoother
+// (about 4 ms) evaluated per 64-frame chunk of this render call; PBS[c * PBN + chunk] = the value of chunk 'chunk',
+// PBM[c] = 1 when channel c moves in this call. Only runs while a bend is moving (pb_dirty).
+function fm2_pb_prepare(rf) local(c, k, nk, cur, tgt, a)
+(
+  nk = min(PBN, floor((rf + 63) / 64));
+  a = 1 - exp(-64 / srate_m / 0.004);
+  pb_mov = 0; pb_dirty = 0; c = 0;
+  loop(16,
+    cur = PBC[c]; tgt = PBT[c];
+    PBM[c] = 0;
+    cur !== tgt ? (
+      k = 0;
+      loop(nk,
+        cur += (tgt - cur) * a;
+        abs(tgt - cur) < 0.0002 ? cur = tgt;
+        PBS[c * PBN + k] = cur;
+        k += 1;
+      );
+      PBC[c] = cur; PBM[c] = 1; pb_mov = 1;
+      cur !== tgt ? pb_dirty = 1;
+    );
+    c += 1;
+  );
+);
+function fm2_pb_snap() local(c) ( c = 0; loop(16, PBC[c] = PBT[c]; PBM[c] = 0; c += 1; ); pb_dirty = 0; );
+
+// ---- PS_CMD_RENDER_REPLACE for output frames [off, off + n) (host rate); input = INH[off ..]
+function fm2_render(off, n) local(i, a, src_p, src_step, p2, v0, v1, pp, v2, rf, dL, dR, retval, c, ch, opn, mode, size, mainf, k, in_step, ip, hh, ll, nch, dead, pbm_ch, bk)
+(
+  changed ? fm2_handle_changes();
+  CTL[6] ? (
+    (CTL[6] === 2 && cap_ptr >= MAXBUF) ? cap_ptr = 0;
+    cap_ptr < MAXBUF ? (
+      i = 0;
+      while (i < n) (
+        CAPB[cap_ptr] = INH[off + i];
+        cap_ptr += 1;
+        cap_ptr >= MAXBUF ? (
+          src_step = floor(floor(MAXBUF * 32768 / 256) / 2);
+          src_p = 0; a = 0;
+          loop(256,
+            p2 = floor(src_p / 32768); v0 = CAPB[p2]; v1 = p2 + 1 < MAXBUF ? CAPB[p2 + 1] : v0; pp = src_p & 32767;
+            v2 = sv_ftz(sv_f32(sv_f32(v0 * (32768 - pp)) + sv_f32(v1 * pp)) / 32768);
+            CW[a] = sv_ftz(sv_f32(v2 * a) / 256);
+            src_p += src_step; a += 1;
+          );
+          a = 0;
+          loop(256,
+            p2 = floor(src_p / 32768); v0 = CAPB[p2]; v1 = p2 + 1 < MAXBUF ? CAPB[p2 + 1] : v0; pp = src_p & 32767;
+            v2 = sv_ftz(sv_f32(sv_f32(v0 * (32768 - pp)) + sv_f32(v1 * pp)) / 32768);
+            CW[a] = sv_f32(CW[a] + sv_ftz(sv_f32(v2 * (256 - a)) / 256));
+            src_p += src_step; a += 1;
+          );
+          CW[256] = CW[0];
+          CTL[6] === 1 ? i = n : cap_ptr = 0;
+        );
+        i += 1;
+      );
+    );
+  );
+  use_rs ? ( rf = svs_rs_begin(n); dL = RS_L + 4; dR = RS_R + 4; ) : ( rf = n; dL = OUT_L + off; dR = OUT_R + off; );
+  retval = 0;
+  pb_mov = 0;
+  (pb_dirty && rf > 0) ? ( no_active ? fm2_pb_snap() : fm2_pb_prepare(rf); );
+  (rf > 0 && !no_active) ? (
+    CTL[5] ? (
+      use_rs ? (
+        in_step = floor(n * 32768 / rf); ip = 0; i = 0;
+        loop(rf,
+          hh = floor(ip / 32768); ll = (ip & 32767) / 32768;
+          INB[i] = sv_f32(sv_f32(INH[off + hh] * (1 - ll)) + sv_f32(INH[off + hh + 1] * ll));
+          ip += in_step; i += 1;
+        );
+      ) : memcpy(INB, INH + off, rf);
+    );
+    memcpy(TMPF, SMF, 10); memcpy(TMPS, SMS, 10);
+    no_active = 1;
+    nch = CTL[3];
+    ui_nv = 0;
+    c = 0;
+    loop(nch,
+      ch = VOX + c * VSTRIDE;
+      ch[F_active] ? (
+        no_active = 0;
+        ui_nv += 1;
+        memcpy(SMF, TMPF, 10); memcpy(SMS, TMPS, 10);
+        i = 0; dead = 0;
+        pbm_ch = pb_mov ? PBM[ch[F_mch]] : 0;
+        while (!dead) (
+          pbm_ch ? (                              // pitch bend moving on this voice's channel: new deltas every chunk
+            bk = PBS[ch[F_mch] * PBN + min(floor(i / 64), PBN - 1)];
+            bk !== ch[F_pbapp] ? ( ch[F_pbapp] = bk; fm2_recalc_pitch(ch); );
+          );
+          size = min(64, rf - i);
+          opbits = 0;
+          CTL[5] ? ( opbits = PW2[CTL[5] - 1]; memcpy(OPB + (CTL[5] - 1) * 64, INB + i, 64); );
+          mainf = 0;
+          opn = 0;
+          loop(5,
+            mode = opmode(opn);
+            mode !== 0 ? (
+              env_state = env_run(ch + OPOFS + opn * OPSTRIDE, ENVB, size);
+              fm2_op_gen(ch, opn, size);
+              env_state ? (
+                (opbits & PW2[opn]) ? ( k = OPB + opn * 64; a = 0; loop(size, k[a] = sv_f32(k[a] * ENVB[a]); a += 1; ); );
+              ) : ( opbits &= 63 - PW2[opn]; );
+              fm2_op_copy(opn, size, RBUF + i);
+              ((mode & 1) && env_frames > mainf) ? mainf = env_frames;
+            );
+            opn += 1;
+          );
+          (opbits & 32) === 0 ? memset(RBUF + i, 0, size);
+          ui_opact |= opbits & 63;
+          mainf < size ? (
+            ch[F_active] = 0; ch[F_id] = -1;
+            mainf === 0 ? (
+              k = rf - (i + size);
+              k > 0 ? (
+                opn = 0;
+                loop(5,
+                  a = par(opn, 19) / 32768; smchk(SMF + opn * 2, a) ? loop(k, smval(SMF + opn * 2, a); );
+                  a = par(opn, 18) / 32768; smchk(SMS + opn * 2, a) ? loop(k, smval(SMS + opn * 2, a); );
+                  opn += 1;
+                );
+              );
+              dead = 1;
+            );
+          );
+          !dead ? ( i += size; i >= rf ? dead = 1; );
+        );
+        retval = svs_rb2out(retval, dL, dR, nouts, rf, RBUF, RBUF, i, CTL[0], (CTL[1] + ch[F_lpan] - 128) * 256, ch, srate_m);
+      );
+      c += 1;
+    );
+  );
+  no_active ? ui_nv = 0;
+  ui_nvoices = ui_nv;
+  use_rs ? ( retval = svs_rs_end(retval, OUT_L + off, OUT_R + off, nouts); );
+  retval === 0 ? ( memset(OUT_L + off, 0, n); memset(OUT_R + off, 0, n); );
+  nouts === 1 ? memcpy(OUT_R + off, OUT_L + off, n);
+);
+
+// ---- slider -> SunVox controller values (raw), with SunVox's controller-event side effects for changes
+function sv_read_ctls() local(k)
+(
+  CTLN[0] = max(0, min(32768, floor(sv_vol + 0.5)));
+  CTLN[1] = max(-128, min(128, floor(sv_pan_ui + 0.5))) + 128;
+  CTLN[2] = max(0, min(6, floor(sv_srate + 0.5)));
+  CTLN[3] = max(1, min(32, floor(sv_poly + 0.5)));
+  CTLN[4] = max(0, min(1, floor(sv_stereo + 0.5)));
+  CTLN[5] = max(0, min(5, floor(sv_in2op + 0.5)));
+  CTLN[6] = max(0, min(2, floor(sv_capture + 0.5)));
+  CTLN[7] = max(0, min(3, floor(sv_smooth + 0.5)));
+  CTLN[8] = max(0, min(32768, floor(sv_nfilter + 0.5)));
+  CTLN[9] = max(0, min(32768, floor(o1_vol + 0.5)));
+  CTLN[10] = max(0, min(32768, floor(o2_vol + 0.5)));
+  CTLN[11] = max(0, min(32768, floor(o3_vol + 0.5)));
+  CTLN[12] = max(0, min(32768, floor(o4_vol + 0.5)));
+  CTLN[13] = max(0, min(32768, floor(o5_vol + 0.5)));
+  CTLN[14] = max(0, min(10000, floor(o1_a + 0.5)));
+  CTLN[15] = max(0, min(10000, floor(o2_a + 0.5)));
+  CTLN[16] = max(0, min(10000, floor(o3_a + 0.5)));
+  CTLN[17] = max(0, min(10000, floor(o4_a + 0.5)));
+  CTLN[18] = max(0, min(10000, floor(o5_a + 0.5)));
+  CTLN[19] = max(0, min(10000, floor(o1_d + 0.5)));
+  CTLN[20] = max(0, min(10000, floor(o2_d + 0.5)));
+  CTLN[21] = max(0, min(10000, floor(o3_d + 0.5)));
+  CTLN[22] = max(0, min(10000, floor(o4_d + 0.5)));
+  CTLN[23] = max(0, min(10000, floor(o5_d + 0.5)));
+  CTLN[24] = max(0, min(32768, floor(o1_s + 0.5)));
+  CTLN[25] = max(0, min(32768, floor(o2_s + 0.5)));
+  CTLN[26] = max(0, min(32768, floor(o3_s + 0.5)));
+  CTLN[27] = max(0, min(32768, floor(o4_s + 0.5)));
+  CTLN[28] = max(0, min(32768, floor(o5_s + 0.5)));
+  CTLN[29] = max(0, min(10000, floor(o1_r + 0.5)));
+  CTLN[30] = max(0, min(10000, floor(o2_r + 0.5)));
+  CTLN[31] = max(0, min(10000, floor(o3_r + 0.5)));
+  CTLN[32] = max(0, min(10000, floor(o4_r + 0.5)));
+  CTLN[33] = max(0, min(10000, floor(o5_r + 0.5)));
+  CTLN[34] = max(0, min(11, floor(o1_ac + 0.5)));
+  CTLN[35] = max(0, min(11, floor(o2_ac + 0.5)));
+  CTLN[36] = max(0, min(11, floor(o3_ac + 0.5)));
+  CTLN[37] = max(0, min(11, floor(o4_ac + 0.5)));
+  CTLN[38] = max(0, min(11, floor(o5_ac + 0.5)));
+  CTLN[39] = max(0, min(11, floor(o1_dc + 0.5)));
+  CTLN[40] = max(0, min(11, floor(o2_dc + 0.5)));
+  CTLN[41] = max(0, min(11, floor(o3_dc + 0.5)));
+  CTLN[42] = max(0, min(11, floor(o4_dc + 0.5)));
+  CTLN[43] = max(0, min(11, floor(o5_dc + 0.5)));
+  CTLN[44] = max(0, min(11, floor(o1_rc + 0.5)));
+  CTLN[45] = max(0, min(11, floor(o2_rc + 0.5)));
+  CTLN[46] = max(0, min(11, floor(o3_rc + 0.5)));
+  CTLN[47] = max(0, min(11, floor(o4_rc + 0.5)));
+  CTLN[48] = max(0, min(11, floor(o5_rc + 0.5)));
+  CTLN[49] = max(0, min(2, floor(o1_sus + 0.5)));
+  CTLN[50] = max(0, min(2, floor(o2_sus + 0.5)));
+  CTLN[51] = max(0, min(2, floor(o3_sus + 0.5)));
+  CTLN[52] = max(0, min(2, floor(o4_sus + 0.5)));
+  CTLN[53] = max(0, min(2, floor(o5_sus + 0.5)));
+  CTLN[54] = max(0, min(1, floor(o1_ped + 0.5)));
+  CTLN[55] = max(0, min(1, floor(o2_ped + 0.5)));
+  CTLN[56] = max(0, min(1, floor(o3_ped + 0.5)));
+  CTLN[57] = max(0, min(1, floor(o4_ped + 0.5)));
+  CTLN[58] = max(0, min(1, floor(o5_ped + 0.5)));
+  CTLN[59] = max(-128, min(128, floor(o1_escl + 0.5))) + 128;
+  CTLN[60] = max(-128, min(128, floor(o2_escl + 0.5))) + 128;
+  CTLN[61] = max(-128, min(128, floor(o3_escl + 0.5))) + 128;
+  CTLN[62] = max(-128, min(128, floor(o4_escl + 0.5))) + 128;
+  CTLN[63] = max(-128, min(128, floor(o5_escl + 0.5))) + 128;
+  CTLN[64] = max(-128, min(128, floor(o1_vscl + 0.5))) + 128;
+  CTLN[65] = max(-128, min(128, floor(o2_vscl + 0.5))) + 128;
+  CTLN[66] = max(-128, min(128, floor(o3_vscl + 0.5))) + 128;
+  CTLN[67] = max(-128, min(128, floor(o4_vscl + 0.5))) + 128;
+  CTLN[68] = max(-128, min(128, floor(o5_vscl + 0.5))) + 128;
+  CTLN[69] = max(-128, min(128, floor(o1_vel + 0.5))) + 128;
+  CTLN[70] = max(-128, min(128, floor(o2_vel + 0.5))) + 128;
+  CTLN[71] = max(-128, min(128, floor(o3_vel + 0.5))) + 128;
+  CTLN[72] = max(-128, min(128, floor(o4_vel + 0.5))) + 128;
+  CTLN[73] = max(-128, min(128, floor(o5_vel + 0.5))) + 128;
+  CTLN[74] = max(0, min(9, floor(o1_wave + 0.5)));
+  CTLN[75] = max(0, min(9, floor(o2_wave + 0.5)));
+  CTLN[76] = max(0, min(9, floor(o3_wave + 0.5)));
+  CTLN[77] = max(0, min(9, floor(o4_wave + 0.5)));
+  CTLN[78] = max(0, min(9, floor(o5_wave + 0.5)));
+  CTLN[79] = max(0, min(32768, floor(o1_noise + 0.5)));
+  CTLN[80] = max(0, min(32768, floor(o2_noise + 0.5)));
+  CTLN[81] = max(0, min(32768, floor(o3_noise + 0.5)));
+  CTLN[82] = max(0, min(32768, floor(o4_noise + 0.5)));
+  CTLN[83] = max(0, min(32768, floor(o5_noise + 0.5)));
+  CTLN[84] = max(0, min(32768, floor(o1_phase + 0.5)));
+  CTLN[85] = max(0, min(32768, floor(o2_phase + 0.5)));
+  CTLN[86] = max(0, min(32768, floor(o3_phase + 0.5)));
+  CTLN[87] = max(0, min(32768, floor(o4_phase + 0.5)));
+  CTLN[88] = max(0, min(32768, floor(o5_phase + 0.5)));
+  CTLN[89] = max(0, min(32000, floor(o1_fmul + 0.5)));
+  CTLN[90] = max(0, min(32000, floor(o2_fmul + 0.5)));
+  CTLN[91] = max(0, min(32000, floor(o3_fmul + 0.5)));
+  CTLN[92] = max(0, min(32000, floor(o4_fmul + 0.5)));
+  CTLN[93] = max(0, min(32000, floor(o5_fmul + 0.5)));
+  CTLN[94] = max(-8192, min(8192, floor(o1_cpitch + 0.5))) + 8192;
+  CTLN[95] = max(-8192, min(8192, floor(o2_cpitch + 0.5))) + 8192;
+  CTLN[96] = max(-8192, min(8192, floor(o3_cpitch + 0.5))) + 8192;
+  CTLN[97] = max(-8192, min(8192, floor(o4_cpitch + 0.5))) + 8192;
+  CTLN[98] = max(-8192, min(8192, floor(o5_cpitch + 0.5))) + 8192;
+  CTLN[99] = max(0, min(32768, floor(o1_self + 0.5)));
+  CTLN[100] = max(0, min(32768, floor(o2_self + 0.5)));
+  CTLN[101] = max(0, min(32768, floor(o3_self + 0.5)));
+  CTLN[102] = max(0, min(32768, floor(o4_self + 0.5)));
+  CTLN[103] = max(0, min(32768, floor(o5_self + 0.5)));
+  CTLN[104] = max(0, min(32768, floor(o1_fb + 0.5)));
+  CTLN[105] = max(0, min(32768, floor(o2_fb + 0.5)));
+  CTLN[106] = max(0, min(32768, floor(o3_fb + 0.5)));
+  CTLN[107] = max(0, min(32768, floor(o4_fb + 0.5)));
+  CTLN[108] = max(0, min(32768, floor(o5_fb + 0.5)));
+  CTLN[109] = max(0, min(11, floor(o1_mod + 0.5)));
+  CTLN[110] = max(0, min(11, floor(o2_mod + 0.5)));
+  CTLN[111] = max(0, min(11, floor(o3_mod + 0.5)));
+  CTLN[112] = max(0, min(11, floor(o4_mod + 0.5)));
+  CTLN[113] = max(0, min(11, floor(o5_mod + 0.5)));
+  CTLN[114] = max(0, min(31, floor(o1_out + 0.5)));
+  CTLN[115] = max(0, min(15, floor(o2_out + 0.5)));
+  CTLN[116] = max(0, min(7, floor(o3_out + 0.5)));
+  CTLN[117] = max(0, min(3, floor(o4_out + 0.5)));
+  CTLN[118] = max(0, min(8000, floor(sv_envgain + 0.5)));
+);
+function sv_apply() local(k, v, c)
+(
+  sv_exact = sv_prec < 0.5 || sv_prec >= 1.5;
+  ffm = sv_prec >= 1.5;
+  sv_read_ctls();
+  k = max(0, min(24, floor(sv_bendrange + 0.5)));
+  k !== bend_rng ? ( bend_rng = k; c = 0; loop(16, PBT[c] = PBX[c] * k; c += 1; ); pb_dirty = 1; );
+  k = 0;
+  loop(119,
+    v = CTLN[k];
+    v !== CTL[k] ? ( changed = 1; fm2_ctl_event(k, v); CTL[k] = v; );
+    k += 1;
+  );
+);
+
+// ---- custom waveform file (file slider): the WHOLE file is one cycle, resampled (linear, wrapping) to 256 points. wav / ogg: first
+// channel; txt: one number per line; raw: whatever REAPER's file_mem decodes. Peaks above 1 are scaled down, values are
+// rounded to 16 bit like SunVox's waveform data. Runs in @slider (file_open is only allowed there / in @serialize).
+function cw_cl(v) ( v > 1 ? 1 : v < -1 ? -1 : v >= -1 ? v : 0 );   // clamp to -1..1, NaN -> 0
+function cw_load_file() local(h, nch, sr, n, go, v, nfr, a, pos, i0, fr, i1, pk, sc, x)
+(
+  h = file_open(slider123);
+  h > 0 ? (
+    nch = 0; sr = 0; n = 0;
+    file_riff(h, nch, sr);
+    file_text(h) ? (
+      go = 1;
+      while (go && n < 32768) ( file_var(h, v); file_avail(h) ? ( LDB[n] = v; n += 1; ) : go = 0; );
+    ) : n = file_mem(h, LDB, min(file_avail(h), 32768));
+    file_close(h);
+    nch = max(1, nch);
+    nfr = floor(n / nch);
+    nfr >= 2 ? (
+      pk = 0; a = 0;
+      loop(256,
+        pos = a * nfr / 256; i0 = floor(pos); fr = pos - i0; i1 = i0 + 1 >= nfr ? 0 : i0 + 1;
+        x = LDB[i0 * nch] * (1 - fr) + LDB[i1 * nch] * fr;
+        x = (x > -1073741824 && x < 1073741824) ? x : 0;
+        CWT[a] = x; pk = max(pk, abs(x));
+        a += 1;
+      );
+      sc = pk > 1 ? 1 / pk : 1;
+      a = 0;
+      loop(256, CW[a] = floor(cw_cl(CWT[a] * sc) * 32768 + 0.5) / 32768; a += 1; );
+      CW[256] = CW[0];
+    );
+  );
+);
+// file slider changed by the user -> load it. The first @slider after @init / @serialize only syncs: a saved project / preset
+// already carries the wave itself (@serialize) and must not be overwritten by re-reading the file.
+function cw_filecheck()
+(
+  cw_fsel === -2 ? cw_fsel = slider123 : slider123 !== cw_fsel ? ( cw_fsel = slider123; cw_load_file(); );
+);
+
+// ---- PS_CMD_INIT + PS_CMD_SETUP_FINISHED (initial controller values = the sliders)
+sv_exact = sv_prec < 0.5 || sv_prec >= 1.5;
+ffm = sv_prec >= 1.5;
+sv_read_ctls();
+bend_rng = max(0, min(24, floor(sv_bendrange + 0.5))); pb_dirty = 0; pb_mov = 0;
+memcpy(CTL, CTLN, 119);
+srate_m = 0; rs_in = 0; use_rs = 0; nouts = 1; no_active = 1; search_ptr = 0;
+cap_ptr = MAXBUF;
+chg_io = chg_rs = chg_pitch = chg_nf = 1; chg_op = 31; chg_opvol = 31; chg_smooth = 0; changed = 1;
+fm2_handle_changes();
+sv_rand_state = 1;                           // noise seeds: stime_ns() (0 here) + pseudo_random() + c * 7
+c = 0;
+loop(MAXV,
+  ch = VOX + c * VSTRIDE;
+  ch[F_id] = -1;
+  ch[F_seed] = sv_u32(sv_pseudo_random() + c * 7);
+  opn = 0;
+  loop(5,
+    op = ch + OPOFS + opn * OPSTRIDE;
+    op[E_vol] = 32768; op[E_a] = 100; op[E_d] = 100; op[E_s] = 16384; op[E_r] = 100; op[E_sus] = 1; op[E_smooth] = 2;
+    op[E_recalc] = 1; env_reset_volf(op);
+    k = 0; loop(4, ch[F_seed] = sv_lcg(ch[F_seed], 12345); op[O_nv + k] = sv_rand2_of(ch[F_seed]); k += 1; );
+    opn += 1;
+  );
+  c += 1;
+);
+c = 0; loop(MAXV, opn = 0; loop(5, VOX[c * VSTRIDE + OPOFS + opn * OPSTRIDE + E_smooth] = CTL[7]; opn += 1; ); c += 1; );
+memset(INW, 0, BLKMAX); memset(INH, 0, BLKMAX + 16);
+inw_n = 0;
+
+UMIN[1]=0;UMAX[1]=32768;UDEF[1]=16384;UST[1]=512;UL[1]=0;UFM[1]=0;UOP[1]=0;UPAR[1]=-1;
+UMIN[2]=-128;UMAX[2]=128;UDEF[2]=0;UST[2]=4;UL[2]=0;UFM[2]=1;UOP[2]=0;UPAR[2]=-1;
+UMIN[3]=0;UMAX[3]=6;UDEF[3]=5;UST[3]=1;UL[3]=1;UFM[3]=0;UOP[3]=0;UPAR[3]=-1;
+UMIN[4]=1;UMAX[4]=32;UDEF[4]=4;UST[4]=1;UL[4]=0;UFM[4]=0;UOP[4]=0;UPAR[4]=-1;
+UMIN[5]=0;UMAX[5]=1;UDEF[5]=0;UST[5]=1;UL[5]=2;UFM[5]=0;UOP[5]=0;UPAR[5]=-1;
+UMIN[6]=0;UMAX[6]=5;UDEF[6]=0;UST[6]=1;UL[6]=3;UFM[6]=0;UOP[6]=0;UPAR[6]=-1;
+UMIN[7]=0;UMAX[7]=2;UDEF[7]=0;UST[7]=1;UL[7]=4;UFM[7]=0;UOP[7]=0;UPAR[7]=-1;
+UMIN[8]=0;UMAX[8]=3;UDEF[8]=2;UST[8]=1;UL[8]=5;UFM[8]=0;UOP[8]=0;UPAR[8]=-1;
+UMIN[9]=0;UMAX[9]=32768;UDEF[9]=32768;UST[9]=512;UL[9]=0;UFM[9]=6;UOP[9]=0;UPAR[9]=-1;
+UMIN[10]=0;UMAX[10]=32768;UDEF[10]=32768;UST[10]=512;UL[10]=0;UFM[10]=0;UOP[10]=1;UPAR[10]=0;
+UMIN[11]=0;UMAX[11]=32768;UDEF[11]=32768;UST[11]=512;UL[11]=0;UFM[11]=0;UOP[11]=2;UPAR[11]=0;
+UMIN[12]=0;UMAX[12]=32768;UDEF[12]=32768;UST[12]=512;UL[12]=0;UFM[12]=0;UOP[12]=3;UPAR[12]=0;
+UMIN[13]=0;UMAX[13]=32768;UDEF[13]=32768;UST[13]=512;UL[13]=0;UFM[13]=0;UOP[13]=4;UPAR[13]=0;
+UMIN[14]=0;UMAX[14]=32768;UDEF[14]=32768;UST[14]=512;UL[14]=0;UFM[14]=0;UOP[14]=5;UPAR[14]=0;
+UMIN[15]=0;UMAX[15]=10000;UDEF[15]=100;UST[15]=10;UL[15]=0;UFM[15]=0;UOP[15]=1;UPAR[15]=1;
+UMIN[16]=0;UMAX[16]=10000;UDEF[16]=100;UST[16]=10;UL[16]=0;UFM[16]=0;UOP[16]=2;UPAR[16]=1;
+UMIN[17]=0;UMAX[17]=10000;UDEF[17]=100;UST[17]=10;UL[17]=0;UFM[17]=0;UOP[17]=3;UPAR[17]=1;
+UMIN[18]=0;UMAX[18]=10000;UDEF[18]=100;UST[18]=10;UL[18]=0;UFM[18]=0;UOP[18]=4;UPAR[18]=1;
+UMIN[19]=0;UMAX[19]=10000;UDEF[19]=100;UST[19]=10;UL[19]=0;UFM[19]=0;UOP[19]=5;UPAR[19]=1;
+UMIN[20]=0;UMAX[20]=10000;UDEF[20]=100;UST[20]=10;UL[20]=0;UFM[20]=0;UOP[20]=1;UPAR[20]=2;
+UMIN[21]=0;UMAX[21]=10000;UDEF[21]=100;UST[21]=10;UL[21]=0;UFM[21]=0;UOP[21]=2;UPAR[21]=2;
+UMIN[22]=0;UMAX[22]=10000;UDEF[22]=100;UST[22]=10;UL[22]=0;UFM[22]=0;UOP[22]=3;UPAR[22]=2;
+UMIN[23]=0;UMAX[23]=10000;UDEF[23]=100;UST[23]=10;UL[23]=0;UFM[23]=0;UOP[23]=4;UPAR[23]=2;
+UMIN[24]=0;UMAX[24]=10000;UDEF[24]=100;UST[24]=10;UL[24]=0;UFM[24]=0;UOP[24]=5;UPAR[24]=2;
+UMIN[25]=0;UMAX[25]=32768;UDEF[25]=16384;UST[25]=512;UL[25]=0;UFM[25]=0;UOP[25]=1;UPAR[25]=3;
+UMIN[26]=0;UMAX[26]=32768;UDEF[26]=16384;UST[26]=512;UL[26]=0;UFM[26]=0;UOP[26]=2;UPAR[26]=3;
+UMIN[27]=0;UMAX[27]=32768;UDEF[27]=16384;UST[27]=512;UL[27]=0;UFM[27]=0;UOP[27]=3;UPAR[27]=3;
+UMIN[28]=0;UMAX[28]=32768;UDEF[28]=16384;UST[28]=512;UL[28]=0;UFM[28]=0;UOP[28]=4;UPAR[28]=3;
+UMIN[29]=0;UMAX[29]=32768;UDEF[29]=16384;UST[29]=512;UL[29]=0;UFM[29]=0;UOP[29]=5;UPAR[29]=3;
+UMIN[30]=0;UMAX[30]=10000;UDEF[30]=100;UST[30]=10;UL[30]=0;UFM[30]=0;UOP[30]=1;UPAR[30]=4;
+UMIN[31]=0;UMAX[31]=10000;UDEF[31]=100;UST[31]=10;UL[31]=0;UFM[31]=0;UOP[31]=2;UPAR[31]=4;
+UMIN[32]=0;UMAX[32]=10000;UDEF[32]=100;UST[32]=10;UL[32]=0;UFM[32]=0;UOP[32]=3;UPAR[32]=4;
+UMIN[33]=0;UMAX[33]=10000;UDEF[33]=100;UST[33]=10;UL[33]=0;UFM[33]=0;UOP[33]=4;UPAR[33]=4;
+UMIN[34]=0;UMAX[34]=10000;UDEF[34]=100;UST[34]=10;UL[34]=0;UFM[34]=0;UOP[34]=5;UPAR[34]=4;
+UMIN[35]=0;UMAX[35]=11;UDEF[35]=0;UST[35]=1;UL[35]=6;UFM[35]=0;UOP[35]=1;UPAR[35]=5;
+UMIN[36]=0;UMAX[36]=11;UDEF[36]=0;UST[36]=1;UL[36]=6;UFM[36]=0;UOP[36]=2;UPAR[36]=5;
+UMIN[37]=0;UMAX[37]=11;UDEF[37]=0;UST[37]=1;UL[37]=6;UFM[37]=0;UOP[37]=3;UPAR[37]=5;
+UMIN[38]=0;UMAX[38]=11;UDEF[38]=0;UST[38]=1;UL[38]=6;UFM[38]=0;UOP[38]=4;UPAR[38]=5;
+UMIN[39]=0;UMAX[39]=11;UDEF[39]=0;UST[39]=1;UL[39]=6;UFM[39]=0;UOP[39]=5;UPAR[39]=5;
+UMIN[40]=0;UMAX[40]=11;UDEF[40]=0;UST[40]=1;UL[40]=6;UFM[40]=0;UOP[40]=1;UPAR[40]=6;
+UMIN[41]=0;UMAX[41]=11;UDEF[41]=0;UST[41]=1;UL[41]=6;UFM[41]=0;UOP[41]=2;UPAR[41]=6;
+UMIN[42]=0;UMAX[42]=11;UDEF[42]=0;UST[42]=1;UL[42]=6;UFM[42]=0;UOP[42]=3;UPAR[42]=6;
+UMIN[43]=0;UMAX[43]=11;UDEF[43]=0;UST[43]=1;UL[43]=6;UFM[43]=0;UOP[43]=4;UPAR[43]=6;
+UMIN[44]=0;UMAX[44]=11;UDEF[44]=0;UST[44]=1;UL[44]=6;UFM[44]=0;UOP[44]=5;UPAR[44]=6;
+UMIN[45]=0;UMAX[45]=11;UDEF[45]=0;UST[45]=1;UL[45]=6;UFM[45]=0;UOP[45]=1;UPAR[45]=7;
+UMIN[46]=0;UMAX[46]=11;UDEF[46]=0;UST[46]=1;UL[46]=6;UFM[46]=0;UOP[46]=2;UPAR[46]=7;
+UMIN[47]=0;UMAX[47]=11;UDEF[47]=0;UST[47]=1;UL[47]=6;UFM[47]=0;UOP[47]=3;UPAR[47]=7;
+UMIN[48]=0;UMAX[48]=11;UDEF[48]=0;UST[48]=1;UL[48]=6;UFM[48]=0;UOP[48]=4;UPAR[48]=7;
+UMIN[49]=0;UMAX[49]=11;UDEF[49]=0;UST[49]=1;UL[49]=6;UFM[49]=0;UOP[49]=5;UPAR[49]=7;
+UMIN[50]=0;UMAX[50]=2;UDEF[50]=0;UST[50]=1;UL[50]=7;UFM[50]=0;UOP[50]=1;UPAR[50]=8;
+UMIN[51]=0;UMAX[51]=2;UDEF[51]=0;UST[51]=1;UL[51]=7;UFM[51]=0;UOP[51]=2;UPAR[51]=8;
+UMIN[52]=0;UMAX[52]=2;UDEF[52]=0;UST[52]=1;UL[52]=7;UFM[52]=0;UOP[52]=3;UPAR[52]=8;
+UMIN[53]=0;UMAX[53]=2;UDEF[53]=0;UST[53]=1;UL[53]=7;UFM[53]=0;UOP[53]=4;UPAR[53]=8;
+UMIN[54]=0;UMAX[54]=2;UDEF[54]=1;UST[54]=1;UL[54]=7;UFM[54]=0;UOP[54]=5;UPAR[54]=8;
+UMIN[55]=0;UMAX[55]=1;UDEF[55]=0;UST[55]=1;UL[55]=8;UFM[55]=0;UOP[55]=1;UPAR[55]=9;
+UMIN[56]=0;UMAX[56]=1;UDEF[56]=0;UST[56]=1;UL[56]=8;UFM[56]=0;UOP[56]=2;UPAR[56]=9;
+UMIN[57]=0;UMAX[57]=1;UDEF[57]=0;UST[57]=1;UL[57]=8;UFM[57]=0;UOP[57]=3;UPAR[57]=9;
+UMIN[58]=0;UMAX[58]=1;UDEF[58]=0;UST[58]=1;UL[58]=8;UFM[58]=0;UOP[58]=4;UPAR[58]=9;
+UMIN[59]=0;UMAX[59]=1;UDEF[59]=0;UST[59]=1;UL[59]=8;UFM[59]=0;UOP[59]=5;UPAR[59]=9;
+UMIN[60]=-128;UMAX[60]=128;UDEF[60]=0;UST[60]=4;UL[60]=0;UFM[60]=1;UOP[60]=1;UPAR[60]=10;
+UMIN[61]=-128;UMAX[61]=128;UDEF[61]=0;UST[61]=4;UL[61]=0;UFM[61]=1;UOP[61]=2;UPAR[61]=10;
+UMIN[62]=-128;UMAX[62]=128;UDEF[62]=0;UST[62]=4;UL[62]=0;UFM[62]=1;UOP[62]=3;UPAR[62]=10;
+UMIN[63]=-128;UMAX[63]=128;UDEF[63]=0;UST[63]=4;UL[63]=0;UFM[63]=1;UOP[63]=4;UPAR[63]=10;
+UMIN[64]=-128;UMAX[64]=128;UDEF[64]=0;UST[64]=4;UL[64]=0;UFM[64]=1;UOP[64]=5;UPAR[64]=10;
+UMIN[65]=-128;UMAX[65]=128;UDEF[65]=0;UST[65]=4;UL[65]=0;UFM[65]=1;UOP[65]=1;UPAR[65]=11;
+UMIN[66]=-128;UMAX[66]=128;UDEF[66]=0;UST[66]=4;UL[66]=0;UFM[66]=1;UOP[66]=2;UPAR[66]=11;
+UMIN[67]=-128;UMAX[67]=128;UDEF[67]=0;UST[67]=4;UL[67]=0;UFM[67]=1;UOP[67]=3;UPAR[67]=11;
+UMIN[68]=-128;UMAX[68]=128;UDEF[68]=0;UST[68]=4;UL[68]=0;UFM[68]=1;UOP[68]=4;UPAR[68]=11;
+UMIN[69]=-128;UMAX[69]=128;UDEF[69]=0;UST[69]=4;UL[69]=0;UFM[69]=1;UOP[69]=5;UPAR[69]=11;
+UMIN[70]=-128;UMAX[70]=128;UDEF[70]=64;UST[70]=4;UL[70]=0;UFM[70]=1;UOP[70]=1;UPAR[70]=12;
+UMIN[71]=-128;UMAX[71]=128;UDEF[71]=64;UST[71]=4;UL[71]=0;UFM[71]=1;UOP[71]=2;UPAR[71]=12;
+UMIN[72]=-128;UMAX[72]=128;UDEF[72]=64;UST[72]=4;UL[72]=0;UFM[72]=1;UOP[72]=3;UPAR[72]=12;
+UMIN[73]=-128;UMAX[73]=128;UDEF[73]=64;UST[73]=4;UL[73]=0;UFM[73]=1;UOP[73]=4;UPAR[73]=12;
+UMIN[74]=-128;UMAX[74]=128;UDEF[74]=64;UST[74]=4;UL[74]=0;UFM[74]=1;UOP[74]=5;UPAR[74]=12;
+UMIN[75]=0;UMAX[75]=9;UDEF[75]=6;UST[75]=1;UL[75]=9;UFM[75]=0;UOP[75]=1;UPAR[75]=13;
+UMIN[76]=0;UMAX[76]=9;UDEF[76]=6;UST[76]=1;UL[76]=9;UFM[76]=0;UOP[76]=2;UPAR[76]=13;
+UMIN[77]=0;UMAX[77]=9;UDEF[77]=6;UST[77]=1;UL[77]=9;UFM[77]=0;UOP[77]=3;UPAR[77]=13;
+UMIN[78]=0;UMAX[78]=9;UDEF[78]=6;UST[78]=1;UL[78]=9;UFM[78]=0;UOP[78]=4;UPAR[78]=13;
+UMIN[79]=0;UMAX[79]=9;UDEF[79]=6;UST[79]=1;UL[79]=9;UFM[79]=0;UOP[79]=5;UPAR[79]=13;
+UMIN[80]=0;UMAX[80]=32768;UDEF[80]=0;UST[80]=512;UL[80]=0;UFM[80]=0;UOP[80]=1;UPAR[80]=14;
+UMIN[81]=0;UMAX[81]=32768;UDEF[81]=0;UST[81]=512;UL[81]=0;UFM[81]=0;UOP[81]=2;UPAR[81]=14;
+UMIN[82]=0;UMAX[82]=32768;UDEF[82]=0;UST[82]=512;UL[82]=0;UFM[82]=0;UOP[82]=3;UPAR[82]=14;
+UMIN[83]=0;UMAX[83]=32768;UDEF[83]=0;UST[83]=512;UL[83]=0;UFM[83]=0;UOP[83]=4;UPAR[83]=14;
+UMIN[84]=0;UMAX[84]=32768;UDEF[84]=0;UST[84]=512;UL[84]=0;UFM[84]=0;UOP[84]=5;UPAR[84]=14;
+UMIN[85]=0;UMAX[85]=32768;UDEF[85]=0;UST[85]=512;UL[85]=0;UFM[85]=0;UOP[85]=1;UPAR[85]=15;
+UMIN[86]=0;UMAX[86]=32768;UDEF[86]=0;UST[86]=512;UL[86]=0;UFM[86]=0;UOP[86]=2;UPAR[86]=15;
+UMIN[87]=0;UMAX[87]=32768;UDEF[87]=0;UST[87]=512;UL[87]=0;UFM[87]=0;UOP[87]=3;UPAR[87]=15;
+UMIN[88]=0;UMAX[88]=32768;UDEF[88]=0;UST[88]=512;UL[88]=0;UFM[88]=0;UOP[88]=4;UPAR[88]=15;
+UMIN[89]=0;UMAX[89]=32768;UDEF[89]=0;UST[89]=512;UL[89]=0;UFM[89]=0;UOP[89]=5;UPAR[89]=15;
+UMIN[90]=0;UMAX[90]=32000;UDEF[90]=1000;UST[90]=100;UL[90]=0;UFM[90]=2;UOP[90]=1;UPAR[90]=16;
+UMIN[91]=0;UMAX[91]=32000;UDEF[91]=1000;UST[91]=100;UL[91]=0;UFM[91]=2;UOP[91]=2;UPAR[91]=16;
+UMIN[92]=0;UMAX[92]=32000;UDEF[92]=1000;UST[92]=100;UL[92]=0;UFM[92]=2;UOP[92]=3;UPAR[92]=16;
+UMIN[93]=0;UMAX[93]=32000;UDEF[93]=1000;UST[93]=100;UL[93]=0;UFM[93]=2;UOP[93]=4;UPAR[93]=16;
+UMIN[94]=0;UMAX[94]=32000;UDEF[94]=1000;UST[94]=100;UL[94]=0;UFM[94]=2;UOP[94]=5;UPAR[94]=16;
+UMIN[95]=-8192;UMAX[95]=8192;UDEF[95]=0;UST[95]=64;UL[95]=0;UFM[95]=3;UOP[95]=1;UPAR[95]=17;
+UMIN[96]=-8192;UMAX[96]=8192;UDEF[96]=0;UST[96]=64;UL[96]=0;UFM[96]=3;UOP[96]=2;UPAR[96]=17;
+UMIN[97]=-8192;UMAX[97]=8192;UDEF[97]=0;UST[97]=64;UL[97]=0;UFM[97]=3;UOP[97]=3;UPAR[97]=17;
+UMIN[98]=-8192;UMAX[98]=8192;UDEF[98]=0;UST[98]=64;UL[98]=0;UFM[98]=3;UOP[98]=4;UPAR[98]=17;
+UMIN[99]=-8192;UMAX[99]=8192;UDEF[99]=0;UST[99]=64;UL[99]=0;UFM[99]=3;UOP[99]=5;UPAR[99]=17;
+UMIN[100]=0;UMAX[100]=32768;UDEF[100]=0;UST[100]=512;UL[100]=0;UFM[100]=0;UOP[100]=1;UPAR[100]=18;
+UMIN[101]=0;UMAX[101]=32768;UDEF[101]=0;UST[101]=512;UL[101]=0;UFM[101]=0;UOP[101]=2;UPAR[101]=18;
+UMIN[102]=0;UMAX[102]=32768;UDEF[102]=0;UST[102]=512;UL[102]=0;UFM[102]=0;UOP[102]=3;UPAR[102]=18;
+UMIN[103]=0;UMAX[103]=32768;UDEF[103]=0;UST[103]=512;UL[103]=0;UFM[103]=0;UOP[103]=4;UPAR[103]=18;
+UMIN[104]=0;UMAX[104]=32768;UDEF[104]=0;UST[104]=512;UL[104]=0;UFM[104]=0;UOP[104]=5;UPAR[104]=18;
+UMIN[105]=0;UMAX[105]=32768;UDEF[105]=0;UST[105]=512;UL[105]=0;UFM[105]=0;UOP[105]=1;UPAR[105]=19;
+UMIN[106]=0;UMAX[106]=32768;UDEF[106]=0;UST[106]=512;UL[106]=0;UFM[106]=0;UOP[106]=2;UPAR[106]=19;
+UMIN[107]=0;UMAX[107]=32768;UDEF[107]=0;UST[107]=512;UL[107]=0;UFM[107]=0;UOP[107]=3;UPAR[107]=19;
+UMIN[108]=0;UMAX[108]=32768;UDEF[108]=0;UST[108]=512;UL[108]=0;UFM[108]=0;UOP[108]=4;UPAR[108]=19;
+UMIN[109]=0;UMAX[109]=32768;UDEF[109]=0;UST[109]=512;UL[109]=0;UFM[109]=0;UOP[109]=5;UPAR[109]=19;
+UMIN[110]=0;UMAX[110]=11;UDEF[110]=0;UST[110]=1;UL[110]=10;UFM[110]=0;UOP[110]=1;UPAR[110]=20;
+UMIN[111]=0;UMAX[111]=11;UDEF[111]=0;UST[111]=1;UL[111]=10;UFM[111]=0;UOP[111]=2;UPAR[111]=20;
+UMIN[112]=0;UMAX[112]=11;UDEF[112]=0;UST[112]=1;UL[112]=10;UFM[112]=0;UOP[112]=3;UPAR[112]=20;
+UMIN[113]=0;UMAX[113]=11;UDEF[113]=0;UST[113]=1;UL[113]=10;UFM[113]=0;UOP[113]=4;UPAR[113]=20;
+UMIN[114]=0;UMAX[114]=11;UDEF[114]=0;UST[114]=1;UL[114]=10;UFM[114]=0;UOP[114]=5;UPAR[114]=20;
+UMIN[115]=0;UMAX[115]=31;UDEF[115]=0;UST[115]=1;UL[115]=0;UFM[115]=0;UOP[115]=1;UPAR[115]=21;
+UMIN[116]=0;UMAX[116]=15;UDEF[116]=0;UST[116]=1;UL[116]=0;UFM[116]=0;UOP[116]=2;UPAR[116]=21;
+UMIN[117]=0;UMAX[117]=7;UDEF[117]=0;UST[117]=1;UL[117]=0;UFM[117]=0;UOP[117]=3;UPAR[117]=21;
+UMIN[118]=0;UMAX[118]=3;UDEF[118]=2;UST[118]=1;UL[118]=0;UFM[118]=0;UOP[118]=4;UPAR[118]=21;
+UMIN[119]=0;UMAX[119]=8000;UDEF[119]=1000;UST[119]=100;UL[119]=0;UFM[119]=5;UOP[119]=0;UPAR[119]=-1;
+UMIN[120]=0;UMAX[120]=2;UDEF[120]=2;UST[120]=1;UL[120]=11;UFM[120]=0;UOP[120]=0;UPAR[120]=-1;
+UMIN[121]=0;UMAX[121]=24;UDEF[121]=2;UST[121]=1;UL[121]=0;UFM[121]=7;UOP[121]=0;UPAR[121]=-1;
+UMIN[122]=0;UMAX[122]=16777215;UDEF[122]=0;UST[122]=1;UL[122]=0;UFM[122]=0;UOP[122]=0;UPAR[122]=-1;
+ui_sc = 1; ui_lastid = 0; ui_act = 0; ui_drag = 0; ui_commit = 0;
+ui_touch_n = 0; ui_hold = 0; ui_ignore = 0; ui_cwopen = 0; ui_cwdrag = 0; ui_modal = 0; ui_pl = 0; ui_pr = 0; ui_hotop = 0;
+cw_fsel = -2;
+gfx_ext_retina = 1;
+function ui_read() ( UV[1] = sv_vol; UV[2] = sv_pan_ui; UV[3] = sv_srate; UV[4] = sv_poly; UV[5] = sv_stereo; UV[6] = sv_in2op; UV[7] = sv_capture; UV[8] = sv_smooth; UV[9] = sv_nfilter; UV[10] = o1_vol; UV[11] = o2_vol; UV[12] = o3_vol; UV[13] = o4_vol; UV[14] = o5_vol; UV[15] = o1_a; UV[16] = o2_a; UV[17] = o3_a; UV[18] = o4_a; UV[19] = o5_a; UV[20] = o1_d; UV[21] = o2_d; UV[22] = o3_d; UV[23] = o4_d; UV[24] = o5_d; UV[25] = o1_s; UV[26] = o2_s; UV[27] = o3_s; UV[28] = o4_s; UV[29] = o5_s; UV[30] = o1_r; UV[31] = o2_r; UV[32] = o3_r; UV[33] = o4_r; UV[34] = o5_r; UV[35] = o1_ac; UV[36] = o2_ac; UV[37] = o3_ac; UV[38] = o4_ac; UV[39] = o5_ac; UV[40] = o1_dc; UV[41] = o2_dc; UV[42] = o3_dc; UV[43] = o4_dc; UV[44] = o5_dc; UV[45] = o1_rc; UV[46] = o2_rc; UV[47] = o3_rc; UV[48] = o4_rc; UV[49] = o5_rc; UV[50] = o1_sus; UV[51] = o2_sus; UV[52] = o3_sus; UV[53] = o4_sus; UV[54] = o5_sus; UV[55] = o1_ped; UV[56] = o2_ped; UV[57] = o3_ped; UV[58] = o4_ped; UV[59] = o5_ped; UV[60] = o1_escl; UV[61] = o2_escl; UV[62] = o3_escl; UV[63] = o4_escl; UV[64] = o5_escl; UV[65] = o1_vscl; UV[66] = o2_vscl; UV[67] = o3_vscl; UV[68] = o4_vscl; UV[69] = o5_vscl; UV[70] = o1_vel; UV[71] = o2_vel; UV[72] = o3_vel; UV[73] = o4_vel; UV[74] = o5_vel; UV[75] = o1_wave; UV[76] = o2_wave; UV[77] = o3_wave; UV[78] = o4_wave; UV[79] = o5_wave; UV[80] = o1_noise; UV[81] = o2_noise; UV[82] = o3_noise; UV[83] = o4_noise; UV[84] = o5_noise; UV[85] = o1_phase; UV[86] = o2_phase; UV[87] = o3_phase; UV[88] = o4_phase; UV[89] = o5_phase; UV[90] = o1_fmul; UV[91] = o2_fmul; UV[92] = o3_fmul; UV[93] = o4_fmul; UV[94] = o5_fmul; UV[95] = o1_cpitch; UV[96] = o2_cpitch; UV[97] = o3_cpitch; UV[98] = o4_cpitch; UV[99] = o5_cpitch; UV[100] = o1_self; UV[101] = o2_self; UV[102] = o3_self; UV[103] = o4_self; UV[104] = o5_self; UV[105] = o1_fb; UV[106] = o2_fb; UV[107] = o3_fb; UV[108] = o4_fb; UV[109] = o5_fb; UV[110] = o1_mod; UV[111] = o2_mod; UV[112] = o3_mod; UV[113] = o4_mod; UV[114] = o5_mod; UV[115] = o1_out; UV[116] = o2_out; UV[117] = o3_out; UV[118] = o4_out; UV[119] = sv_envgain; UV[120] = sv_prec; UV[121] = sv_bendrange; UV[122] = sv_cwrev; );
+function ui_write(id, v) ( id === 1 ? ( sv_vol = v );
+  id === 2 ? ( sv_pan_ui = v );
+  id === 3 ? ( sv_srate = v );
+  id === 4 ? ( sv_poly = v );
+  id === 5 ? ( sv_stereo = v );
+  id === 6 ? ( sv_in2op = v );
+  id === 7 ? ( sv_capture = v );
+  id === 8 ? ( sv_smooth = v );
+  id === 9 ? ( sv_nfilter = v );
+  id === 10 ? ( o1_vol = v );
+  id === 11 ? ( o2_vol = v );
+  id === 12 ? ( o3_vol = v );
+  id === 13 ? ( o4_vol = v );
+  id === 14 ? ( o5_vol = v );
+  id === 15 ? ( o1_a = v );
+  id === 16 ? ( o2_a = v );
+  id === 17 ? ( o3_a = v );
+  id === 18 ? ( o4_a = v );
+  id === 19 ? ( o5_a = v );
+  id === 20 ? ( o1_d = v );
+  id === 21 ? ( o2_d = v );
+  id === 22 ? ( o3_d = v );
+  id === 23 ? ( o4_d = v );
+  id === 24 ? ( o5_d = v );
+  id === 25 ? ( o1_s = v );
+  id === 26 ? ( o2_s = v );
+  id === 27 ? ( o3_s = v );
+  id === 28 ? ( o4_s = v );
+  id === 29 ? ( o5_s = v );
+  id === 30 ? ( o1_r = v );
+  id === 31 ? ( o2_r = v );
+  id === 32 ? ( o3_r = v );
+  id === 33 ? ( o4_r = v );
+  id === 34 ? ( o5_r = v );
+  id === 35 ? ( o1_ac = v );
+  id === 36 ? ( o2_ac = v );
+  id === 37 ? ( o3_ac = v );
+  id === 38 ? ( o4_ac = v );
+  id === 39 ? ( o5_ac = v );
+  id === 40 ? ( o1_dc = v );
+  id === 41 ? ( o2_dc = v );
+  id === 42 ? ( o3_dc = v );
+  id === 43 ? ( o4_dc = v );
+  id === 44 ? ( o5_dc = v );
+  id === 45 ? ( o1_rc = v );
+  id === 46 ? ( o2_rc = v );
+  id === 47 ? ( o3_rc = v );
+  id === 48 ? ( o4_rc = v );
+  id === 49 ? ( o5_rc = v );
+  id === 50 ? ( o1_sus = v );
+  id === 51 ? ( o2_sus = v );
+  id === 52 ? ( o3_sus = v );
+  id === 53 ? ( o4_sus = v );
+  id === 54 ? ( o5_sus = v );
+  id === 55 ? ( o1_ped = v );
+  id === 56 ? ( o2_ped = v );
+  id === 57 ? ( o3_ped = v );
+  id === 58 ? ( o4_ped = v );
+  id === 59 ? ( o5_ped = v );
+  id === 60 ? ( o1_escl = v );
+  id === 61 ? ( o2_escl = v );
+  id === 62 ? ( o3_escl = v );
+  id === 63 ? ( o4_escl = v );
+  id === 64 ? ( o5_escl = v );
+  id === 65 ? ( o1_vscl = v );
+  id === 66 ? ( o2_vscl = v );
+  id === 67 ? ( o3_vscl = v );
+  id === 68 ? ( o4_vscl = v );
+  id === 69 ? ( o5_vscl = v );
+  id === 70 ? ( o1_vel = v );
+  id === 71 ? ( o2_vel = v );
+  id === 72 ? ( o3_vel = v );
+  id === 73 ? ( o4_vel = v );
+  id === 74 ? ( o5_vel = v );
+  id === 75 ? ( o1_wave = v );
+  id === 76 ? ( o2_wave = v );
+  id === 77 ? ( o3_wave = v );
+  id === 78 ? ( o4_wave = v );
+  id === 79 ? ( o5_wave = v );
+  id === 80 ? ( o1_noise = v );
+  id === 81 ? ( o2_noise = v );
+  id === 82 ? ( o3_noise = v );
+  id === 83 ? ( o4_noise = v );
+  id === 84 ? ( o5_noise = v );
+  id === 85 ? ( o1_phase = v );
+  id === 86 ? ( o2_phase = v );
+  id === 87 ? ( o3_phase = v );
+  id === 88 ? ( o4_phase = v );
+  id === 89 ? ( o5_phase = v );
+  id === 90 ? ( o1_fmul = v );
+  id === 91 ? ( o2_fmul = v );
+  id === 92 ? ( o3_fmul = v );
+  id === 93 ? ( o4_fmul = v );
+  id === 94 ? ( o5_fmul = v );
+  id === 95 ? ( o1_cpitch = v );
+  id === 96 ? ( o2_cpitch = v );
+  id === 97 ? ( o3_cpitch = v );
+  id === 98 ? ( o4_cpitch = v );
+  id === 99 ? ( o5_cpitch = v );
+  id === 100 ? ( o1_self = v );
+  id === 101 ? ( o2_self = v );
+  id === 102 ? ( o3_self = v );
+  id === 103 ? ( o4_self = v );
+  id === 104 ? ( o5_self = v );
+  id === 105 ? ( o1_fb = v );
+  id === 106 ? ( o2_fb = v );
+  id === 107 ? ( o3_fb = v );
+  id === 108 ? ( o4_fb = v );
+  id === 109 ? ( o5_fb = v );
+  id === 110 ? ( o1_mod = v );
+  id === 111 ? ( o2_mod = v );
+  id === 112 ? ( o3_mod = v );
+  id === 113 ? ( o4_mod = v );
+  id === 114 ? ( o5_mod = v );
+  id === 115 ? ( o1_out = v );
+  id === 116 ? ( o2_out = v );
+  id === 117 ? ( o3_out = v );
+  id === 118 ? ( o4_out = v );
+  id === 119 ? ( sv_envgain = v );
+  id === 120 ? ( sv_prec = v );
+  id === 121 ? ( sv_bendrange = v );
+  id === 122 ? ( sv_cwrev = v ); );
+function ui_notify(id, e) ( id === 1 ? ( e ? slider_automate(sv_vol, 1) : slider_automate(sv_vol) );
+  id === 2 ? ( e ? slider_automate(sv_pan_ui, 1) : slider_automate(sv_pan_ui) );
+  id === 3 ? ( e ? slider_automate(sv_srate, 1) : slider_automate(sv_srate) );
+  id === 4 ? ( e ? slider_automate(sv_poly, 1) : slider_automate(sv_poly) );
+  id === 5 ? ( e ? slider_automate(sv_stereo, 1) : slider_automate(sv_stereo) );
+  id === 6 ? ( e ? slider_automate(sv_in2op, 1) : slider_automate(sv_in2op) );
+  id === 7 ? ( e ? slider_automate(sv_capture, 1) : slider_automate(sv_capture) );
+  id === 8 ? ( e ? slider_automate(sv_smooth, 1) : slider_automate(sv_smooth) );
+  id === 9 ? ( e ? slider_automate(sv_nfilter, 1) : slider_automate(sv_nfilter) );
+  id === 10 ? ( e ? slider_automate(o1_vol, 1) : slider_automate(o1_vol) );
+  id === 11 ? ( e ? slider_automate(o2_vol, 1) : slider_automate(o2_vol) );
+  id === 12 ? ( e ? slider_automate(o3_vol, 1) : slider_automate(o3_vol) );
+  id === 13 ? ( e ? slider_automate(o4_vol, 1) : slider_automate(o4_vol) );
+  id === 14 ? ( e ? slider_automate(o5_vol, 1) : slider_automate(o5_vol) );
+  id === 15 ? ( e ? slider_automate(o1_a, 1) : slider_automate(o1_a) );
+  id === 16 ? ( e ? slider_automate(o2_a, 1) : slider_automate(o2_a) );
+  id === 17 ? ( e ? slider_automate(o3_a, 1) : slider_automate(o3_a) );
+  id === 18 ? ( e ? slider_automate(o4_a, 1) : slider_automate(o4_a) );
+  id === 19 ? ( e ? slider_automate(o5_a, 1) : slider_automate(o5_a) );
+  id === 20 ? ( e ? slider_automate(o1_d, 1) : slider_automate(o1_d) );
+  id === 21 ? ( e ? slider_automate(o2_d, 1) : slider_automate(o2_d) );
+  id === 22 ? ( e ? slider_automate(o3_d, 1) : slider_automate(o3_d) );
+  id === 23 ? ( e ? slider_automate(o4_d, 1) : slider_automate(o4_d) );
+  id === 24 ? ( e ? slider_automate(o5_d, 1) : slider_automate(o5_d) );
+  id === 25 ? ( e ? slider_automate(o1_s, 1) : slider_automate(o1_s) );
+  id === 26 ? ( e ? slider_automate(o2_s, 1) : slider_automate(o2_s) );
+  id === 27 ? ( e ? slider_automate(o3_s, 1) : slider_automate(o3_s) );
+  id === 28 ? ( e ? slider_automate(o4_s, 1) : slider_automate(o4_s) );
+  id === 29 ? ( e ? slider_automate(o5_s, 1) : slider_automate(o5_s) );
+  id === 30 ? ( e ? slider_automate(o1_r, 1) : slider_automate(o1_r) );
+  id === 31 ? ( e ? slider_automate(o2_r, 1) : slider_automate(o2_r) );
+  id === 32 ? ( e ? slider_automate(o3_r, 1) : slider_automate(o3_r) );
+  id === 33 ? ( e ? slider_automate(o4_r, 1) : slider_automate(o4_r) );
+  id === 34 ? ( e ? slider_automate(o5_r, 1) : slider_automate(o5_r) );
+  id === 35 ? ( e ? slider_automate(o1_ac, 1) : slider_automate(o1_ac) );
+  id === 36 ? ( e ? slider_automate(o2_ac, 1) : slider_automate(o2_ac) );
+  id === 37 ? ( e ? slider_automate(o3_ac, 1) : slider_automate(o3_ac) );
+  id === 38 ? ( e ? slider_automate(o4_ac, 1) : slider_automate(o4_ac) );
+  id === 39 ? ( e ? slider_automate(o5_ac, 1) : slider_automate(o5_ac) );
+  id === 40 ? ( e ? slider_automate(o1_dc, 1) : slider_automate(o1_dc) );
+  id === 41 ? ( e ? slider_automate(o2_dc, 1) : slider_automate(o2_dc) );
+  id === 42 ? ( e ? slider_automate(o3_dc, 1) : slider_automate(o3_dc) );
+  id === 43 ? ( e ? slider_automate(o4_dc, 1) : slider_automate(o4_dc) );
+  id === 44 ? ( e ? slider_automate(o5_dc, 1) : slider_automate(o5_dc) );
+  id === 45 ? ( e ? slider_automate(o1_rc, 1) : slider_automate(o1_rc) );
+  id === 46 ? ( e ? slider_automate(o2_rc, 1) : slider_automate(o2_rc) );
+  id === 47 ? ( e ? slider_automate(o3_rc, 1) : slider_automate(o3_rc) );
+  id === 48 ? ( e ? slider_automate(o4_rc, 1) : slider_automate(o4_rc) );
+  id === 49 ? ( e ? slider_automate(o5_rc, 1) : slider_automate(o5_rc) );
+  id === 50 ? ( e ? slider_automate(o1_sus, 1) : slider_automate(o1_sus) );
+  id === 51 ? ( e ? slider_automate(o2_sus, 1) : slider_automate(o2_sus) );
+  id === 52 ? ( e ? slider_automate(o3_sus, 1) : slider_automate(o3_sus) );
+  id === 53 ? ( e ? slider_automate(o4_sus, 1) : slider_automate(o4_sus) );
+  id === 54 ? ( e ? slider_automate(o5_sus, 1) : slider_automate(o5_sus) );
+  id === 55 ? ( e ? slider_automate(o1_ped, 1) : slider_automate(o1_ped) );
+  id === 56 ? ( e ? slider_automate(o2_ped, 1) : slider_automate(o2_ped) );
+  id === 57 ? ( e ? slider_automate(o3_ped, 1) : slider_automate(o3_ped) );
+  id === 58 ? ( e ? slider_automate(o4_ped, 1) : slider_automate(o4_ped) );
+  id === 59 ? ( e ? slider_automate(o5_ped, 1) : slider_automate(o5_ped) );
+  id === 60 ? ( e ? slider_automate(o1_escl, 1) : slider_automate(o1_escl) );
+  id === 61 ? ( e ? slider_automate(o2_escl, 1) : slider_automate(o2_escl) );
+  id === 62 ? ( e ? slider_automate(o3_escl, 1) : slider_automate(o3_escl) );
+  id === 63 ? ( e ? slider_automate(o4_escl, 1) : slider_automate(o4_escl) );
+  id === 64 ? ( e ? slider_automate(o5_escl, 1) : slider_automate(o5_escl) );
+  id === 65 ? ( e ? slider_automate(o1_vscl, 1) : slider_automate(o1_vscl) );
+  id === 66 ? ( e ? slider_automate(o2_vscl, 1) : slider_automate(o2_vscl) );
+  id === 67 ? ( e ? slider_automate(o3_vscl, 1) : slider_automate(o3_vscl) );
+  id === 68 ? ( e ? slider_automate(o4_vscl, 1) : slider_automate(o4_vscl) );
+  id === 69 ? ( e ? slider_automate(o5_vscl, 1) : slider_automate(o5_vscl) );
+  id === 70 ? ( e ? slider_automate(o1_vel, 1) : slider_automate(o1_vel) );
+  id === 71 ? ( e ? slider_automate(o2_vel, 1) : slider_automate(o2_vel) );
+  id === 72 ? ( e ? slider_automate(o3_vel, 1) : slider_automate(o3_vel) );
+  id === 73 ? ( e ? slider_automate(o4_vel, 1) : slider_automate(o4_vel) );
+  id === 74 ? ( e ? slider_automate(o5_vel, 1) : slider_automate(o5_vel) );
+  id === 75 ? ( e ? slider_automate(o1_wave, 1) : slider_automate(o1_wave) );
+  id === 76 ? ( e ? slider_automate(o2_wave, 1) : slider_automate(o2_wave) );
+  id === 77 ? ( e ? slider_automate(o3_wave, 1) : slider_automate(o3_wave) );
+  id === 78 ? ( e ? slider_automate(o4_wave, 1) : slider_automate(o4_wave) );
+  id === 79 ? ( e ? slider_automate(o5_wave, 1) : slider_automate(o5_wave) );
+  id === 80 ? ( e ? slider_automate(o1_noise, 1) : slider_automate(o1_noise) );
+  id === 81 ? ( e ? slider_automate(o2_noise, 1) : slider_automate(o2_noise) );
+  id === 82 ? ( e ? slider_automate(o3_noise, 1) : slider_automate(o3_noise) );
+  id === 83 ? ( e ? slider_automate(o4_noise, 1) : slider_automate(o4_noise) );
+  id === 84 ? ( e ? slider_automate(o5_noise, 1) : slider_automate(o5_noise) );
+  id === 85 ? ( e ? slider_automate(o1_phase, 1) : slider_automate(o1_phase) );
+  id === 86 ? ( e ? slider_automate(o2_phase, 1) : slider_automate(o2_phase) );
+  id === 87 ? ( e ? slider_automate(o3_phase, 1) : slider_automate(o3_phase) );
+  id === 88 ? ( e ? slider_automate(o4_phase, 1) : slider_automate(o4_phase) );
+  id === 89 ? ( e ? slider_automate(o5_phase, 1) : slider_automate(o5_phase) );
+  id === 90 ? ( e ? slider_automate(o1_fmul, 1) : slider_automate(o1_fmul) );
+  id === 91 ? ( e ? slider_automate(o2_fmul, 1) : slider_automate(o2_fmul) );
+  id === 92 ? ( e ? slider_automate(o3_fmul, 1) : slider_automate(o3_fmul) );
+  id === 93 ? ( e ? slider_automate(o4_fmul, 1) : slider_automate(o4_fmul) );
+  id === 94 ? ( e ? slider_automate(o5_fmul, 1) : slider_automate(o5_fmul) );
+  id === 95 ? ( e ? slider_automate(o1_cpitch, 1) : slider_automate(o1_cpitch) );
+  id === 96 ? ( e ? slider_automate(o2_cpitch, 1) : slider_automate(o2_cpitch) );
+  id === 97 ? ( e ? slider_automate(o3_cpitch, 1) : slider_automate(o3_cpitch) );
+  id === 98 ? ( e ? slider_automate(o4_cpitch, 1) : slider_automate(o4_cpitch) );
+  id === 99 ? ( e ? slider_automate(o5_cpitch, 1) : slider_automate(o5_cpitch) );
+  id === 100 ? ( e ? slider_automate(o1_self, 1) : slider_automate(o1_self) );
+  id === 101 ? ( e ? slider_automate(o2_self, 1) : slider_automate(o2_self) );
+  id === 102 ? ( e ? slider_automate(o3_self, 1) : slider_automate(o3_self) );
+  id === 103 ? ( e ? slider_automate(o4_self, 1) : slider_automate(o4_self) );
+  id === 104 ? ( e ? slider_automate(o5_self, 1) : slider_automate(o5_self) );
+  id === 105 ? ( e ? slider_automate(o1_fb, 1) : slider_automate(o1_fb) );
+  id === 106 ? ( e ? slider_automate(o2_fb, 1) : slider_automate(o2_fb) );
+  id === 107 ? ( e ? slider_automate(o3_fb, 1) : slider_automate(o3_fb) );
+  id === 108 ? ( e ? slider_automate(o4_fb, 1) : slider_automate(o4_fb) );
+  id === 109 ? ( e ? slider_automate(o5_fb, 1) : slider_automate(o5_fb) );
+  id === 110 ? ( e ? slider_automate(o1_mod, 1) : slider_automate(o1_mod) );
+  id === 111 ? ( e ? slider_automate(o2_mod, 1) : slider_automate(o2_mod) );
+  id === 112 ? ( e ? slider_automate(o3_mod, 1) : slider_automate(o3_mod) );
+  id === 113 ? ( e ? slider_automate(o4_mod, 1) : slider_automate(o4_mod) );
+  id === 114 ? ( e ? slider_automate(o5_mod, 1) : slider_automate(o5_mod) );
+  id === 115 ? ( e ? slider_automate(o1_out, 1) : slider_automate(o1_out) );
+  id === 116 ? ( e ? slider_automate(o2_out, 1) : slider_automate(o2_out) );
+  id === 117 ? ( e ? slider_automate(o3_out, 1) : slider_automate(o3_out) );
+  id === 118 ? ( e ? slider_automate(o4_out, 1) : slider_automate(o4_out) );
+  id === 119 ? ( e ? slider_automate(sv_envgain, 1) : slider_automate(sv_envgain) );
+  id === 120 ? ( e ? slider_automate(sv_prec, 1) : slider_automate(sv_prec) );
+  id === 121 ? ( e ? slider_automate(sv_bendrange, 1) : slider_automate(sv_bendrange) );
+  id === 122 ? ( e ? slider_automate(sv_cwrev, 1) : slider_automate(sv_cwrev) ); );   // slider_automate(var) = touch / change, (var, 1) = end touch
+function ui_chg(id) ( id === 1 ? sliderchange(sv_vol);
+  id === 2 ? sliderchange(sv_pan_ui);
+  id === 3 ? sliderchange(sv_srate);
+  id === 4 ? sliderchange(sv_poly);
+  id === 5 ? sliderchange(sv_stereo);
+  id === 6 ? sliderchange(sv_in2op);
+  id === 7 ? sliderchange(sv_capture);
+  id === 8 ? sliderchange(sv_smooth);
+  id === 9 ? sliderchange(sv_nfilter);
+  id === 10 ? sliderchange(o1_vol);
+  id === 11 ? sliderchange(o2_vol);
+  id === 12 ? sliderchange(o3_vol);
+  id === 13 ? sliderchange(o4_vol);
+  id === 14 ? sliderchange(o5_vol);
+  id === 15 ? sliderchange(o1_a);
+  id === 16 ? sliderchange(o2_a);
+  id === 17 ? sliderchange(o3_a);
+  id === 18 ? sliderchange(o4_a);
+  id === 19 ? sliderchange(o5_a);
+  id === 20 ? sliderchange(o1_d);
+  id === 21 ? sliderchange(o2_d);
+  id === 22 ? sliderchange(o3_d);
+  id === 23 ? sliderchange(o4_d);
+  id === 24 ? sliderchange(o5_d);
+  id === 25 ? sliderchange(o1_s);
+  id === 26 ? sliderchange(o2_s);
+  id === 27 ? sliderchange(o3_s);
+  id === 28 ? sliderchange(o4_s);
+  id === 29 ? sliderchange(o5_s);
+  id === 30 ? sliderchange(o1_r);
+  id === 31 ? sliderchange(o2_r);
+  id === 32 ? sliderchange(o3_r);
+  id === 33 ? sliderchange(o4_r);
+  id === 34 ? sliderchange(o5_r);
+  id === 35 ? sliderchange(o1_ac);
+  id === 36 ? sliderchange(o2_ac);
+  id === 37 ? sliderchange(o3_ac);
+  id === 38 ? sliderchange(o4_ac);
+  id === 39 ? sliderchange(o5_ac);
+  id === 40 ? sliderchange(o1_dc);
+  id === 41 ? sliderchange(o2_dc);
+  id === 42 ? sliderchange(o3_dc);
+  id === 43 ? sliderchange(o4_dc);
+  id === 44 ? sliderchange(o5_dc);
+  id === 45 ? sliderchange(o1_rc);
+  id === 46 ? sliderchange(o2_rc);
+  id === 47 ? sliderchange(o3_rc);
+  id === 48 ? sliderchange(o4_rc);
+  id === 49 ? sliderchange(o5_rc);
+  id === 50 ? sliderchange(o1_sus);
+  id === 51 ? sliderchange(o2_sus);
+  id === 52 ? sliderchange(o3_sus);
+  id === 53 ? sliderchange(o4_sus);
+  id === 54 ? sliderchange(o5_sus);
+  id === 55 ? sliderchange(o1_ped);
+  id === 56 ? sliderchange(o2_ped);
+  id === 57 ? sliderchange(o3_ped);
+  id === 58 ? sliderchange(o4_ped);
+  id === 59 ? sliderchange(o5_ped);
+  id === 60 ? sliderchange(o1_escl);
+  id === 61 ? sliderchange(o2_escl);
+  id === 62 ? sliderchange(o3_escl);
+  id === 63 ? sliderchange(o4_escl);
+  id === 64 ? sliderchange(o5_escl);
+  id === 65 ? sliderchange(o1_vscl);
+  id === 66 ? sliderchange(o2_vscl);
+  id === 67 ? sliderchange(o3_vscl);
+  id === 68 ? sliderchange(o4_vscl);
+  id === 69 ? sliderchange(o5_vscl);
+  id === 70 ? sliderchange(o1_vel);
+  id === 71 ? sliderchange(o2_vel);
+  id === 72 ? sliderchange(o3_vel);
+  id === 73 ? sliderchange(o4_vel);
+  id === 74 ? sliderchange(o5_vel);
+  id === 75 ? sliderchange(o1_wave);
+  id === 76 ? sliderchange(o2_wave);
+  id === 77 ? sliderchange(o3_wave);
+  id === 78 ? sliderchange(o4_wave);
+  id === 79 ? sliderchange(o5_wave);
+  id === 80 ? sliderchange(o1_noise);
+  id === 81 ? sliderchange(o2_noise);
+  id === 82 ? sliderchange(o3_noise);
+  id === 83 ? sliderchange(o4_noise);
+  id === 84 ? sliderchange(o5_noise);
+  id === 85 ? sliderchange(o1_phase);
+  id === 86 ? sliderchange(o2_phase);
+  id === 87 ? sliderchange(o3_phase);
+  id === 88 ? sliderchange(o4_phase);
+  id === 89 ? sliderchange(o5_phase);
+  id === 90 ? sliderchange(o1_fmul);
+  id === 91 ? sliderchange(o2_fmul);
+  id === 92 ? sliderchange(o3_fmul);
+  id === 93 ? sliderchange(o4_fmul);
+  id === 94 ? sliderchange(o5_fmul);
+  id === 95 ? sliderchange(o1_cpitch);
+  id === 96 ? sliderchange(o2_cpitch);
+  id === 97 ? sliderchange(o3_cpitch);
+  id === 98 ? sliderchange(o4_cpitch);
+  id === 99 ? sliderchange(o5_cpitch);
+  id === 100 ? sliderchange(o1_self);
+  id === 101 ? sliderchange(o2_self);
+  id === 102 ? sliderchange(o3_self);
+  id === 103 ? sliderchange(o4_self);
+  id === 104 ? sliderchange(o5_self);
+  id === 105 ? sliderchange(o1_fb);
+  id === 106 ? sliderchange(o2_fb);
+  id === 107 ? sliderchange(o3_fb);
+  id === 108 ? sliderchange(o4_fb);
+  id === 109 ? sliderchange(o5_fb);
+  id === 110 ? sliderchange(o1_mod);
+  id === 111 ? sliderchange(o2_mod);
+  id === 112 ? sliderchange(o3_mod);
+  id === 113 ? sliderchange(o4_mod);
+  id === 114 ? sliderchange(o5_mod);
+  id === 115 ? sliderchange(o1_out);
+  id === 116 ? sliderchange(o2_out);
+  id === 117 ? sliderchange(o3_out);
+  id === 118 ? sliderchange(o4_out);
+  id === 119 ? sliderchange(sv_envgain);
+  id === 120 ? sliderchange(sv_prec);
+  id === 121 ? sliderchange(sv_bendrange);
+  id === 122 ? sliderchange(sv_cwrev); );
+function ui_lbl(set, v, s) ( set === 1 && v === 0 ? strcpy(s, "8000 Hz");
+  set === 1 && v === 1 ? strcpy(s, "11025 Hz");
+  set === 1 && v === 2 ? strcpy(s, "16000 Hz");
+  set === 1 && v === 3 ? strcpy(s, "22050 Hz");
+  set === 1 && v === 4 ? strcpy(s, "32000 Hz");
+  set === 1 && v === 5 ? strcpy(s, "44100 Hz");
+  set === 1 && v === 6 ? strcpy(s, "native");
+  set === 2 && v === 0 ? strcpy(s, "mono");
+  set === 2 && v === 1 ? strcpy(s, "stereo");
+  set === 3 && v === 0 ? strcpy(s, "off");
+  set === 3 && v === 1 ? strcpy(s, "op 1");
+  set === 3 && v === 2 ? strcpy(s, "op 2");
+  set === 3 && v === 3 ? strcpy(s, "op 3");
+  set === 3 && v === 4 ? strcpy(s, "op 4");
+  set === 3 && v === 5 ? strcpy(s, "op 5");
+  set === 4 && v === 0 ? strcpy(s, "off");
+  set === 4 && v === 1 ? strcpy(s, "single");
+  set === 4 && v === 2 ? strcpy(s, "contin.");
+  set === 5 && v === 0 ? strcpy(s, "off");
+  set === 5 && v === 1 ? strcpy(s, "restart+vol");
+  set === 5 && v === 2 ? strcpy(s, "restart2+vol");
+  set === 5 && v === 3 ? strcpy(s, "vol only");
+  set === 6 && v === 0 ? strcpy(s, "linear");
+  set === 6 && v === 1 ? strcpy(s, "exp1");
+  set === 6 && v === 2 ? strcpy(s, "exp2");
+  set === 6 && v === 3 ? strcpy(s, "-exp1");
+  set === 6 && v === 4 ? strcpy(s, "-exp2");
+  set === 6 && v === 5 ? strcpy(s, "sin");
+  set === 6 && v === 6 ? strcpy(s, "rect");
+  set === 6 && v === 7 ? strcpy(s, "s.rect");
+  set === 6 && v === 8 ? strcpy(s, "bit2");
+  set === 6 && v === 9 ? strcpy(s, "bit3");
+  set === 6 && v === 10 ? strcpy(s, "bit4");
+  set === 6 && v === 11 ? strcpy(s, "bit5");
+  set === 7 && v === 0 ? strcpy(s, "off");
+  set === 7 && v === 1 ? strcpy(s, "on");
+  set === 7 && v === 2 ? strcpy(s, "repeat");
+  set === 8 && v === 0 ? strcpy(s, "off");
+  set === 8 && v === 1 ? strcpy(s, "on");
+  set === 9 && v === 0 ? strcpy(s, "custom");
+  set === 9 && v === 1 ? strcpy(s, "tri");
+  set === 9 && v === 2 ? strcpy(s, "tri^3");
+  set === 9 && v === 3 ? strcpy(s, "saw");
+  set === 9 && v === 4 ? strcpy(s, "saw^3");
+  set === 9 && v === 5 ? strcpy(s, "square");
+  set === 9 && v === 6 ? strcpy(s, "sin");
+  set === 9 && v === 7 ? strcpy(s, "hsin");
+  set === 9 && v === 8 ? strcpy(s, "asin");
+  set === 9 && v === 9 ? strcpy(s, "sin^3");
+  set === 10 && v === 0 ? strcpy(s, "phase");
+  set === 10 && v === 1 ? strcpy(s, "freq");
+  set === 10 && v === 2 ? strcpy(s, "mul");
+  set === 10 && v === 3 ? strcpy(s, "add");
+  set === 10 && v === 4 ? strcpy(s, "sub");
+  set === 10 && v === 5 ? strcpy(s, "min");
+  set === 10 && v === 6 ? strcpy(s, "max");
+  set === 10 && v === 7 ? strcpy(s, "AND");
+  set === 10 && v === 8 ? strcpy(s, "XOR");
+  set === 10 && v === 9 ? strcpy(s, "phase+");
+  set === 10 && v === 10 ? strcpy(s, "min abs");
+  set === 10 && v === 11 ? strcpy(s, "max abs");
+  set === 11 && v === 0 ? strcpy(s, "exact (strict)");
+  set === 11 && v === 1 ? strcpy(s, "fast");
+  set === 11 && v === 2 ? strcpy(s, "exact (official)"); );
+function ui_hlabel(k, s) ( k === 0 ? strcpy(s, "Volume"); k === 1 ? strcpy(s, "Panning"); k === 2 ? strcpy(s, "Sample rate"); k === 3 ? strcpy(s, "Polyphony"); k === 4 ? strcpy(s, "Channels"); k === 5 ? strcpy(s, "Input > Op"); k === 6 ? strcpy(s, "Input > Wave"); k === 7 ? strcpy(s, "ADSR smooth"); k === 8 ? strcpy(s, "Noise filter"); k === 9 ? strcpy(s, "Env gain"); k === 10 ? strcpy(s, "Precision"); k === 11 ? strcpy(s, "Bend range"); );
+function ui_colhdr(t, k, s) ( t === 0 && k === 0 ? strcpy(s, "Vol"); t === 0 && k === 1 ? strcpy(s, "Attack"); t === 0 && k === 2 ? strcpy(s, "Decay"); t === 0 && k === 3 ? strcpy(s, "Sustain"); t === 0 && k === 4 ? strcpy(s, "Release"); t === 0 && k === 5 ? strcpy(s, "A curve"); t === 0 && k === 6 ? strcpy(s, "D curve"); t === 0 && k === 7 ? strcpy(s, "R curve"); t === 0 && k === 8 ? strcpy(s, "Sustain"); t === 0 && k === 9 ? strcpy(s, "Pedal"); t === 0 && k === 10 ? strcpy(s, "Env scl"); t === 0 && k === 11 ? strcpy(s, "Vol scl"); t === 0 && k === 12 ? strcpy(s, "Vel sens"); t === 1 && k === 0 ? strcpy(s, "Waveform"); t === 1 && k === 1 ? strcpy(s, "Noise"); t === 1 && k === 2 ? strcpy(s, "Phase"); t === 1 && k === 3 ? strcpy(s, "Freq mul"); t === 1 && k === 4 ? strcpy(s, "Fix pitch"); t === 1 && k === 5 ? strcpy(s, "Self-mod"); t === 1 && k === 6 ? strcpy(s, "Feedback"); t === 1 && k === 7 ? strcpy(s, "Mod type"); t === 1 && k === 8 ? strcpy(s, "Output to"); );
+function ui_desc(id, s) (
+  id === 1 ? strcpy(s, "Volume (0-32768; 16384 = SunVox default)") :
+  id === 2 ? strcpy(s, "Panning (-128 left .. +128 right)") :
+  id === 3 ? strcpy(s, "Internal sample rate (lower = lo-fi, resampled to the host rate)") :
+  id === 4 ? strcpy(s, "Polyphony: simultaneous voices (1-32)") :
+  id === 5 ? strcpy(s, "Mono or stereo processing (stereo: per-voice panning)") :
+  id === 6 ? strcpy(s, "Feed the audio input into an operator (instead of its oscillator)") :
+  id === 7 ? strcpy(s, "Capture the audio input as the custom waveform (single cycle / continuous)") :
+  id === 8 ? strcpy(s, "ADSR smooth transitions (restart / volume change)") :
+  id === 9 ? strcpy(s, "Noise filter cutoff (32768 = off)") :
+  id === 119 ? strcpy(s, "Envelope gain x1/1000 (scales attack / decay / release times)") :
+  id === 120 ? strcpy(s, "Precision: bit-exact strict build / fast / bit-exact official SunVox x86_64 (default)") :
+  id === 121 ? strcpy(s, "Pitch bend range in semitones (MIDI pitch bend, per channel; 0 = bend off)") :
+  id === 122 ? strcpy(s, "Custom waveform revision") :
+  UPAR[id] === 0 ? sprintf(s, "Operator %d volume (0-32768)", UOP[id]) :
+  UPAR[id] === 1 ? sprintf(s, "Operator %d attack time (ms)", UOP[id]) :
+  UPAR[id] === 2 ? sprintf(s, "Operator %d decay time (ms)", UOP[id]) :
+  UPAR[id] === 3 ? sprintf(s, "Operator %d sustain level (0-32768)", UOP[id]) :
+  UPAR[id] === 4 ? sprintf(s, "Operator %d release time (ms)", UOP[id]) :
+  UPAR[id] === 5 ? sprintf(s, "Operator %d attack curve (click = next, right-click = menu)", UOP[id]) :
+  UPAR[id] === 6 ? sprintf(s, "Operator %d decay curve", UOP[id]) :
+  UPAR[id] === 7 ? sprintf(s, "Operator %d release curve", UOP[id]) :
+  UPAR[id] === 8 ? sprintf(s, "Operator %d sustain: off / on (hold until note-off) / repeat (loop the envelope)", UOP[id]) :
+  UPAR[id] === 9 ? sprintf(s, "Operator %d sustain pedal (hold after note-off)", UOP[id]) :
+  UPAR[id] === 10 ? sprintf(s, "Operator %d envelope scaling: shorter envelopes on higher keys (+) or lower keys (-)", UOP[id]) :
+  UPAR[id] === 11 ? sprintf(s, "Operator %d volume scaling by key", UOP[id]) :
+  UPAR[id] === 12 ? sprintf(s, "Operator %d velocity sensitivity (64 = SunVox default)", UOP[id]) :
+  UPAR[id] === 13 ? sprintf(s, "Operator %d waveform (custom = captured input)", UOP[id]) :
+  UPAR[id] === 14 ? sprintf(s, "Operator %d noise amount mixed into the oscillator", UOP[id]) :
+  UPAR[id] === 15 ? sprintf(s, "Operator %d oscillator phase (resets on change)", UOP[id]) :
+  UPAR[id] === 16 ? sprintf(s, "Operator %d frequency multiplier (x1.000 = note pitch)", UOP[id]) :
+  UPAR[id] === 17 ? sprintf(s, "Operator %d constant pitch: ignore the note (0 = off; 64 per semitone, C5 = 0 Hz offset)", UOP[id]) :
+  UPAR[id] === 18 ? sprintf(s, "Operator %d self-modulation amount", UOP[id]) :
+  UPAR[id] === 19 ? sprintf(s, "Operator %d feedback amount (output into its own modulation input)", UOP[id]) :
+  UPAR[id] === 20 ? sprintf(s, "Operator %d how the incoming modulation is applied", UOP[id]) :
+  UPAR[id] === 21 ? sprintf(s, "Operator %d output routing: click a box to send to a higher operator or Out", UOP[id]) :
+  strcpy(s, "");
+);
+
+// ======================================================================================================
+// Custom UI (@gfx). Sliders 1..122 are hidden in REAPER's default panel (123 = the visible 'Custom wave file' slider); this panel edits them instead.
+// Slider access is by SLIDER NUMBER through the generated functions ui_read / ui_write / ui_notify / ui_chg /
+// ui_lbl / ui_desc and the generated metadata arrays (UMIN/UMAX/UDEF range + default, UST wheel step, UL label
+// set, UFM value format, UOP operator 1..5 (0 = global), UPAR SunVox operator parameter index).
+// Editing protocol (as SpectraVoice): every change writes the slider, calls slider_automate() (automation /
+// touch recording) and asks @block to apply it (ui_commit: the sound follows the drag live); at the end of the
+// gesture (mouse release, or 0.4 s after the last wheel step) the touch ends, the host gets sliderchange() and
+// one undo point (sliderchange(-1)).
+// Layout (logical units, scaled by ui_sc to the window; nothing ever leaves the window): title bar, header
+// (11 global controls + routing diagram), Envelope table (5 operator rows), Oscillator table (5 rows), status.
+// ======================================================================================================
+function ui_px(v) ( max(0, floor(v * ui_sc + 0.5)); );
+function ui_fill(x, y, w, h) local(x0, y0)
+(
+  x0 = ui_px(x); y0 = ui_px(y);
+  gfx_rect(x0, y0, max(1, ui_px(x + w) - x0), max(1, ui_px(y + h) - y0));
+);
+function ui_col(r, g, b) ( gfx_set(r / 255, g / 255, b / 255, 1); );
+function ui_text(s, x, y, w, h, fl) ( gfx_x = ui_px(x); gfx_y = ui_px(y); gfx_drawstr(s, fl, ui_px(x + w), ui_px(y + h)); );
+// operator colour (SunVox draws FMX operators from color2 to color3; here cyan -> violet)
+function ui_opcol(o, a) local(t)
+(
+  t = (o - 1) / 4;
+  gfx_set((40 + t * 150) / 255, (190 - t * 90) / 255, (255 - t * 30) / 255, a);
+);
+function ui_hl(x, y, w) ( ui_fill(x, y, w, max(1 / ui_sc, 1.4)); );
+function ui_vl(x, y, h) ( ui_fill(x, y, max(1 / ui_sc, 1.4), h); );
+
+// ---- edit lifecycle
+function ui_edit_begin() ( ui_drag = 1; ui_hold = 0; );
+function ui_edit_set(id, nv)
+(
+  nv = floor(nv + 0.5);
+  nv < UMIN[id] ? ( nv = UMIN[id] );
+  nv > UMAX[id] ? ( nv = UMAX[id] );
+  nv !== floor(UV[id] + 0.5) ? (
+    ui_write(id, nv); UV[id] = nv;
+    ui_notify(id, 0);                           // slider_automate(): records automation / touch
+    UT[id] === 0 ? ( UT[id] = 1; ui_touch_n += 1; );
+    ui_commit = 1;                              // @block applies it (live)
+  );
+);
+function ui_edit_end() local(i)
+(
+  ui_drag = 0; ui_hold = 0;
+  ui_touch_n > 0 ? (
+    i = 1;
+    loop(122,
+      UT[i] ? ( ui_notify(i, 1); ui_chg(i); UT[i] = 0; );   // end touch, then sliderchange()
+      i += 1;
+    );
+    ui_touch_n = 0;
+    ui_commit = 1;
+    sliderchange(-1);                           // new undo point
+  );
+);
+function ui_set1(id, nv) ( ui_edit_begin(); ui_edit_set(id, nv); ui_edit_end(); );
+function ui_sid(o, p) ( p === 21 && o === 5 ? 0 : 10 + p * 5 + o - 1; );   // slider number of operator o (1..5), parameter p
+
+// ---- value text
+function ui_note(v, s) local(n, r, oc, nm)
+(
+  n = floor(v / 64); r = v - n * 64; oc = floor(n / 12); nm = n - oc * 12;
+  nm === 0 ? strcpy(#ui_n, "C") : nm === 1 ? strcpy(#ui_n, "C#") : nm === 2 ? strcpy(#ui_n, "D") : nm === 3 ? strcpy(#ui_n, "D#") :
+  nm === 4 ? strcpy(#ui_n, "E") : nm === 5 ? strcpy(#ui_n, "F") : nm === 6 ? strcpy(#ui_n, "F#") : nm === 7 ? strcpy(#ui_n, "G") :
+  nm === 8 ? strcpy(#ui_n, "G#") : nm === 9 ? strcpy(#ui_n, "A") : nm === 10 ? strcpy(#ui_n, "A#") : strcpy(#ui_n, "B");
+  r === 0 ? sprintf(s, "%s%d", #ui_n, oc) : sprintf(s, "%s%d+%d", #ui_n, oc, r);
+);
+function ui_valstr(id, v, s)
+(
+  UL[id] > 0 ? ui_lbl(UL[id], v - UMIN[id], s) :
+  UFM[id] === 1 ? ( v === 0 ? strcpy(s, "0") : sprintf(s, "%+d", v) ) :
+  UFM[id] === 2 ? sprintf(s, "x%.3f", v / 1000) :
+  UFM[id] === 3 ? ( v === 0 ? strcpy(s, "off") : ui_note(v, s) ) :
+  UFM[id] === 5 ? sprintf(s, "%.3f", v / 1000) :
+  UFM[id] === 6 ? ( v >= 32768 ? strcpy(s, "off") : sprintf(s, "%d", v) ) :
+  UFM[id] === 7 ? ( v === 0 ? strcpy(s, "off") : sprintf(s, "%d st", v) ) :
+  sprintf(s, "%d", v);
+);
+
+// ---- right-click menus (enum: pick a value; numeric: reset / min / max / x2 / half)
+function ui_menu(id, v) local(mn, mx, i, r)
+(
+  mn = UMIN[id]; mx = UMAX[id];
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  UL[id] > 0 ? (
+    strcpy(#ui_m, "");
+    i = mn;
+    while (i <= mx) (
+      i === v ? strcat(#ui_m, "!");
+      ui_lbl(UL[id], i - mn, #ui_t);
+      strcat(#ui_m, #ui_t);
+      i < mx ? strcat(#ui_m, "|");
+      i += 1;
+    );
+    r = gfx_showmenu(#ui_m);
+    r > 0 ? ui_set1(id, mn + r - 1);
+  ) : (
+    strcpy(#ui_m, "Reset to default|Minimum|Maximum|Double (x2)|Half (/2)");
+    r = gfx_showmenu(#ui_m);
+    r === 1 ? ui_set1(id, UDEF[id]) :
+    r === 2 ? ui_set1(id, mn) :
+    r === 3 ? ui_set1(id, mx) :
+    r === 4 ? ui_set1(id, v * 2) :
+    r === 5 ? ui_set1(id, v / 2);
+  );
+  ui_ignore = 1;                                // swallow the mouse-up that closed the menu
+);
+// operator menu (right-click on the operator number): reset / copy / paste the whole operator (one undo point)
+function ui_opmenu(o) local(r, p, id)
+(
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  sprintf(#ui_m, "#Operator %d||Reset operator to defaults|Copy operator|%sPaste operator", o, ui_clip ? "" : "#");
+  r = gfx_showmenu(#ui_m);
+  r === 2 ? (
+    ui_edit_begin(); p = 0; loop(22, id = ui_sid(o, p); id ? ui_edit_set(id, UDEF[id]); p += 1; ); ui_edit_end();
+  ) : r === 3 ? (
+    p = 0; loop(22, id = ui_sid(o, p); UCLIP[p] = id ? floor(UV[id] + 0.5) : 0; p += 1; ); ui_clip = 1;
+  ) : r === 4 && ui_clip ? (
+    ui_edit_begin(); p = 0; loop(21, id = ui_sid(o, p); id ? ui_edit_set(id, UCLIP[p]); p += 1; ); ui_edit_end();   // output routing (p 21) is not pasted
+  );
+  ui_ignore = 1;
+);
+
+// ---- one editable cell. bar = 1: tinted fill proportional to the value.
+//   drag (up / right = more; Shift or Ctrl = fine /10; both = /100), wheel (Shift/Ctrl = 1 unit),
+//   double-click = default, right-click = menu; enum cells: click = next (Shift: previous), wheel steps.
+function ui_hover(x, y, w, h) ( ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && !ui_ignore && !ui_modal && !ui_cwdrag; );
+function ui_cell(id, x, y, w, h, bar) local(hov, v, mn, mx, rng, isenum, fw, nv, act, d)
+(
+  v = floor(UV[id] + 0.5); mn = UMIN[id]; mx = UMAX[id]; rng = mx - mn; isenum = UL[id] > 0;
+  hov = ui_hover(x, y, w, h) && (ui_act === 0 || ui_act === id);
+  hov ? ( ui_hot = id );
+  hov && ui_lpress ? (
+    (ui_lastid === id && ui_now - ui_lastt < 0.35) ? (
+      ui_lastid = 0;
+      ui_set1(id, UDEF[id]);                    // double-click: default
+    ) : (
+      ui_lastid = id; ui_lastt = ui_now;
+      isenum ? (
+        nv = v + (ui_shift ? -1 : 1);
+        nv > mx ? ( nv = mn ) : nv < mn ? ( nv = mx );
+        ui_set1(id, nv);
+      ) : (
+        ui_act = id; ui_v0 = v; ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; ui_edit_begin();
+      );
+    );
+  );
+  hov && ui_rpress ? ui_menu(id, v);
+  ui_act === id && ui_l ? (
+    ui_fine !== ui_m0 ? ( ui_v0 = floor(UV[id] + 0.5); ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; );
+    fw = (ui_shift && ui_ctrl) ? 0.01 : ui_fine ? 0.1 : 1;
+    ui_edit_set(id, ui_v0 + ((ui_mx - ui_x0) - (ui_my - ui_y0)) * rng / 250 * fw);
+  );
+  hov && mouse_wheel !== 0 && ui_act === 0 ? (
+    ui_edit_begin();
+    d = mouse_wheel > 0 ? 1 : -1;
+    ui_edit_set(id, floor(UV[id] + 0.5) + d * ((isenum || ui_fine) ? 1 : UST[id]));
+    ui_hold = ui_now + 0.4;                     // end of wheel gesture
+    mouse_wheel = 0;
+  );
+  act = ui_act === id;
+  v = floor(UV[id] + 0.5);
+  act ? ui_col(78, 98, 124) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  (bar && rng > 0) ? (
+    gfx_set(0.20, 0.50, 0.85, 0.50);
+    UFM[id] === 1 ? (                            // signed: bar from the centre
+      ui_fill(x + w * min(-mn, v - mn) / rng, y, w * abs(v) / rng, h);
+    ) : ui_fill(x, y, w * (v - mn) / rng, h);
+  );
+  ui_valstr(id, v, #ui_s);
+  ui_dim ? ui_col(125, 137, 150) : ui_col(228, 234, 240);
+  ui_text(#ui_s, x, y, w, h, 5);
+);
+
+// ---- routing toggles of operator o: targets 2..5 (higher operators only) and Out. Bit of target t: 6 - t; Out: bit 0.
+function ui_route(o, x, y, w, h) local(id, v, k, bx, bw, bit, ok, on, hov, t)
+(
+  id = ui_sid(o, 21);
+  v = id ? floor(UV[id] + 0.5) : 1;
+  bw = (w - 4 * 2) / 5;
+  k = 0;
+  loop(5,
+    bx = x + k * (bw + 2);
+    t = k + 2;                                  // k 0..3 -> ops 2..5, k 4 -> Out
+    bit = k === 4 ? 1 : 2 ^ (6 - t);
+    ok = k === 4 ? 1 : t > o;
+    on = (v & bit) !== 0;
+    hov = ok && id && ui_hover(bx, y, bw, h) && ui_act === 0;
+    hov ? ( ui_hot = id );
+    hov && ui_lpress ? ( ui_set1(id, v ~ bit); v = floor(UV[id] + 0.5); on = (v & bit) !== 0; );
+    hov && ui_rpress ? ui_menu(id, v);
+    !ok ? ( ui_col(30, 37, 47); ui_fill(bx, y, bw, h); ) : (
+      on ? ( k === 4 ? ui_col(255, 166, 48) : ui_opcol(t, 1); ) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+      ui_fill(bx, y, bw, h);
+      on ? ui_col(16, 20, 26) : ui_col(150, 162, 175);
+      k === 4 ? strcpy(#ui_s, "Out") : sprintf(#ui_s, "%d", t);
+      ui_text(#ui_s, bx, y, bw, h, 5);
+    );
+    k += 1;
+  );
+);
+
+// ---- envelope picture of operator o (A, D, sustain plateau, R; time axis ~ sqrt(ms)); height ~ volume
+function ui_envpic(o, x, y, w, h) local(a, d, s, r, ac, dc, rc, sus, vol, wa, wd, ws, wr, tot, px0, px1, npx, k, t, lv, rl, x0, yb, hh)
+(
+  a = UV[ui_sid(o, 1)]; d = UV[ui_sid(o, 2)]; s = UV[ui_sid(o, 3)]; r = UV[ui_sid(o, 4)];
+  ac = UV[ui_sid(o, 5)]; dc = UV[ui_sid(o, 6)]; rc = UV[ui_sid(o, 7)]; sus = UV[ui_sid(o, 8)]; vol = UV[ui_sid(o, 0)];
+  ui_col(31, 39, 50); ui_fill(x, y, w, h);
+  wa = sqrt(a) + 1; wd = sqrt(d) + 1; wr = sqrt(r) + 1; ws = sus === 1 ? (wa + wd + wr) * 0.35 + 8 : 0;
+  tot = wa + wd + ws + wr;
+  px0 = ui_px(x + 2); px1 = ui_px(x + w - 2); npx = px1 - px0;
+  yb = ui_px(y + h - 2); hh = ui_px(y + h - 2) - ui_px(y + 3);
+  ui_dim ? gfx_set(0.45, 0.5, 0.56, 0.6) : ui_opcol(o, 0.85);
+  rl = s / 32768;                               // level when the release starts (sustain off: the decay ends at S, then releases)
+  k = 0;
+  loop(npx,
+    t = (k + 0.5) / npx * tot;
+    t < wa ? ( lv = crv(floor(32768 * t / wa), ac) / 32768; ) :
+    t < wa + wd ? ( lv = (floor(crv(floor(32768 * (1 - (t - wa) / wd)), dc) * (32768 - s) / 32768) + s) / 32768; ) :
+    t < wa + wd + ws ? ( lv = rl; ) :
+    ( lv = rl * crv(floor(32768 * (1 - (t - wa - wd - ws) / wr)), rc) / 32768; );
+    lv *= min(1, vol / 32768);
+    lv > 0.004 ? gfx_rect(px0 + k, yb - floor(lv * hh + 0.5), 1, max(1, floor(lv * hh + 0.5)));
+    k += 1;
+  );
+  sus === 2 ? ( ui_col(150, 162, 175); gfx_setfont(2); ui_text("rpt", x, y, w - 3, 12, 2); gfx_setfont(1); );
+);
+// ---- waveform picture of operator o (one cycle of its wavetable)
+function ui_wavepic(o, x, y, w, h) local(wv, tb, px0, px1, npx, k, v, ym, hh, nz)
+(
+  wv = floor(UV[ui_sid(o, 13)] + 0.5); nz = UV[ui_sid(o, 14)];
+  tb = wv > 0 ? WT + (wv - 1) * 257 : CW;
+  (wv === 0 && ui_hover(x, y, w, h) && ui_act === 0) ? ( ui_hint = 3; ui_lpress ? ( ui_cwopen = 1; ui_cwjust = 1; ); );
+  ui_col(31, 39, 50); ui_fill(x, y, w, h);
+  ui_col(48, 60, 76); ui_hl(x, y + h / 2, w);
+  px0 = ui_px(x + 2); px1 = ui_px(x + w - 2); npx = px1 - px0;
+  ym = ui_px(y + h / 2); hh = (ui_px(y + h - 3) - ui_px(y + 3)) / 2;
+  ui_dim ? gfx_set(0.45, 0.5, 0.56, 0.6) : ui_opcol(o, 0.85);
+  k = 0;
+  loop(npx,
+    v = max(-1, min(1, tb[floor(k * 256 / npx)]));
+    v >= 0 ? gfx_rect(px0 + k, ym - floor(v * hh + 0.5), 1, max(1, floor(v * hh + 0.5))) : gfx_rect(px0 + k, ym, 1, max(1, floor(-v * hh + 0.5)));
+    k += 1;
+  );
+  nz > 0 ? ( gfx_set(1, 1, 1, 0.08 + 0.25 * nz / 32768); ui_fill(x, y + 2, w, h - 4); );
+  wv === 0 ? ( ui_col(150, 162, 175); gfx_setfont(2); ui_text("custom (click: edit)", x, y, w - 3, 12, 2); gfx_setfont(1); );
+);
+
+// ---- routing diagram (as SunVox's FMX panel): boxes 1..5 + OUT, links drawn under the boxes, feedback loops above
+function ui_diagram(x, y, w, h) local(bs, sp, o, bx, by, v, id, k, t, tx, y3, act, fb, mt)
+(
+  ui_col(26, 33, 43); ui_fill(x, y, w, h);
+  gfx_setfont(2); ui_col(125, 137, 150); ui_text("Routing (live activity)", x + 6, y + 2, w, 12, 0);
+  bs = 20; sp = (w - 16 - bs) / 5; by = y + 26;
+  act = ui_opact; ui_opact = 0;
+  o = 1;
+  loop(5,
+    bx = x + 8 + (o - 1) * sp;
+    id = ui_sid(o, 21); v = id ? floor(UV[id] + 0.5) : 1;
+    v === 0 ? ( gfx_set(0.4, 0.45, 0.5, 0.6); ) : ui_opcol(o, 1);
+    k = 0;
+    loop(5,
+      t = 5 - k;                                // bit k -> operator t+1 (k = 0: output)
+      (v & (2 ^ k)) ? (
+        tx = k === 0 ? x + 8 + 5 * sp : x + 8 + t * sp;
+        tx === bx + sp ? ( ui_hl(bx + bs, by + bs / 2, sp - bs) ) : (
+          y3 = by + bs + 4 + (o - 1) * 4;
+          ui_vl(bx + bs / 2 + 3, by + bs, y3 - by - bs); ui_hl(bx + bs / 2 + 3, y3, tx + bs / 2 - 3 - bx - bs / 2 - 3);
+          ui_vl(tx + bs / 2 - 3, by + bs, y3 - by - bs + 1.4);
+        );
+      );
+      k += 1;
+    );
+    fb = UV[ui_sid(o, 19)]; mt = floor(UV[ui_sid(o, 20)] + 0.5);
+    fb > 0 ? (
+      (mt === 0 || mt === 1 || mt === 9) ? ui_opcol(o, 1) : gfx_set(0.4, 0.45, 0.5, 0.6);
+      ui_vl(bx + bs / 2, by - 6, 6); ui_hl(bx + bs / 2, by - 6, bs / 2 + 4); ui_vl(bx + bs + 4, by - 6, bs / 2 + 6); ui_hl(bx + bs, by + bs / 2, 4);
+    );
+    (act & (2 ^ (o - 1))) ? ( ui_opcol(o, 0.45); ui_fill(bx, by, bs, bs); );
+    v === 0 ? gfx_set(0.4, 0.45, 0.5, 0.6) : ui_opcol(o, 1);
+    ui_fill(bx, by, bs, 1.4); ui_fill(bx, by + bs - 1.4, bs, 1.4); ui_fill(bx, by, 1.4, bs); ui_fill(bx + bs - 1.4, by, 1.4, bs);
+    gfx_setfont(1); sprintf(#ui_s, "%d", o); ui_text(#ui_s, bx, by, bs, bs, 5);
+    o += 1;
+  );
+  bx = x + 8 + 5 * sp;
+  (act & 32) ? ( gfx_set(1, 0.65, 0.19, 0.35); ui_fill(bx - 6, by, bs + 12, bs); );
+  ui_col(255, 166, 48); gfx_setfont(2); ui_text("OUT", bx - 6, by, bs + 12, bs, 5);
+);
+
+// operator number cell (row label); right-click = operator menu
+function ui_opnum(o, x, y, w, h) local(hov)
+(
+  hov = ui_hover(x, y, w, h) && ui_act === 0;
+  hov ? ui_hotop = o;
+  hov && ui_rpress ? ui_opmenu(o);
+  hov ? ui_col(52, 64, 80) : ui_col(34, 42, 54); ui_fill(x, y, w, h);
+  ui_dim ? gfx_set(0.43, 0.48, 0.53, 1) : ui_opcol(o, 1);
+  gfx_setfont(3); sprintf(#ui_s, "%d", o); ui_text(#ui_s, x, y, w, h, 5); gfx_setfont(1);
+);
+
+// ======================================================================================================
+// Custom waveform editor (modal panel over the main window; opened by the title-bar button or a click on a custom
+// operator's waveform picture). 256 points, -1..+1. Drawing / buttons write CW (read by the oscillators; the audio thread
+// only reads it), bump the hidden revision slider (slider_automate: marks the project dirty) and end the gesture with one
+// undo point. The data itself is saved by @serialize.
+// ======================================================================================================
+function ui_btn(lab, x, y, w, h) local(hov)
+(
+  hov = ui_hover(x, y, w, h) && ui_act === 0;
+  hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  ui_col(228, 234, 240); ui_text(lab, x, y, w, h, 5);
+  hov && ui_lpress;
+);
+function ui_cw_touch() ( ui_edit_begin(); ui_edit_set(122, UV[122] >= UMAX[122] ? 0 : UV[122] + 1); );
+function ui_cw_round() local(a) ( a = 0; loop(256, CW[a] = floor(max(-1, min(1, CW[a])) * 32768 + 0.5) / 32768; a += 1; ); CW[256] = CW[0]; );
+function ui_cw_op(k) local(a, pk, m, pass)
+(
+  ui_cw_touch();
+  k === 1 ? memcpy(CW, WT + 5 * 257, 257) :                        // Reset: the base sine
+  k === 2 ? memset(CW, 0, 257) :                                   // Clear
+  k === 3 ? (                                                      // Smooth: two [1 2 1]/4 passes, circular
+    pass = 0;
+    loop(2,
+      a = 0; loop(256, CWT[a] = (CW[(a + 255) & 255] + 2 * CW[a] + CW[(a + 1) & 255]) / 4; a += 1; );
+      memcpy(CW, CWT, 256); pass += 1;
+    );
+  ) :
+  k === 4 ? (                                                      // Normalize to peak 1
+    pk = 0; a = 0; loop(256, pk = max(pk, abs(CW[a])); a += 1; );
+    pk > 0 ? ( a = 0; loop(256, CW[a] = CW[a] / pk; a += 1; ); );
+  ) :
+  k === 5 ? (                                                      // Remove DC offset
+    m = 0; a = 0; loop(256, m += CW[a]; a += 1; ); m /= 256;
+    a = 0; loop(256, CW[a] = CW[a] - m; a += 1; );
+  ) :
+  k === 6 ? ( a = 0; loop(256, CW[a] = -CW[a]; a += 1; ); ) :     // Invert
+  k === 7 ? ( a = 0; loop(256, CWT[a] = CW[255 - a]; a += 1; ); memcpy(CW, CWT, 256); ) :   // Reverse
+  (k >= 8 && k <= 16) ? memcpy(CW, WT + (k - 8) * 257, 257);       // copy of base waveform 1..9
+  ui_cw_round();
+  ui_edit_end();
+);
+function ui_cw_menu() local(r)
+(
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  r = gfx_showmenu("Reset (sine)|Clear|Smooth|Normalize|Remove DC offset|Invert|Reverse|Copy: triangle|Copy: triangle^3|Copy: saw|Copy: saw^3|Copy: square|Copy: sin|Copy: hsin|Copy: asin|Copy: sin^3");
+  r > 0 ? ui_cw_op(r);
+  ui_ignore = 1;
+);
+// draw / interpolate at logical point (cx, cy) of the drawing area
+function ui_cw_at(cx, cy) local(i, v, i0, k)
+(
+  i = max(0, min(255, floor((cx - ui_cax) * 256 / ui_caw)));
+  v = max(-1, min(1, 1 - 2 * (cy - ui_cay) / ui_cah));
+  v = floor(v * 32768 + 0.5) / 32768;
+  (ui_cwprev >= 0 && ui_cwprev !== i) ? (
+    i0 = ui_cwprev; k = i0 < i ? 1 : -1;
+    while (i0 !== i) (
+      i0 += k;
+      CW[i0] = floor((ui_cwprevv + (v - ui_cwprevv) * (i0 - ui_cwprev) / (i - ui_cwprev)) * 32768 + 0.5) / 32768;
+    );
+  ) : CW[i] = v;
+  CW[256] = CW[0];
+  ui_cwprev = i; ui_cwprevv = v;
+);
+function ui_cwthumb(x, y, w, h) local(px0, npx, k, ym, hh, v)
+(
+  ui_col(31, 39, 50); ui_fill(x, y, w, h);
+  ui_col(48, 60, 76); ui_hl(x, y + h / 2, w);
+  px0 = ui_px(x + 1); npx = ui_px(x + w - 1) - px0; ym = ui_px(y + h / 2); hh = (ui_px(y + h - 1) - ui_px(y + 1)) / 2;
+  gfx_set(0.31, 0.78, 1, 1);
+  k = 0;
+  loop(npx, v = max(-1, min(1, CW[floor(k * 256 / npx)])); gfx_rect(px0 + k, ym - floor(v * hh + 0.5), 1, max(1, ui_px(1))); k += 1; );
+);
+function ui_cwbtn(x, y, w, h) local(hov)
+(
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && !ui_ignore && ui_act === 0 && !ui_cwdrag;
+  hov ? ui_hint = 1;
+  hov && ui_lpress ? ( ui_cwopen = !ui_cwopen; ui_cwopen ? ui_cwjust = 1; );
+  ui_cwopen ? ui_col(0, 112, 190) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  gfx_setfont(2); ui_col(228, 234, 240); ui_text("Custom wave", x + 6, y, w - 50, h, 4);
+  ui_cwthumb(x + w - 44, y + 2, 40, h - 4);
+);
+function ui_cwpanel() local(px, py, pw, ph, x, y, i, v, x0, x1, ym, hov, o, id, inarea, ix)
+(
+  gfx_set(0.03, 0.05, 0.08, 0.68); ui_fill(0, 25, ui_lw, ui_lh - 25);
+  pw = 640; ph = 400; px = (ui_lw - pw) / 2; py = 34;
+  ui_col(26, 33, 43); ui_fill(px, py, pw, ph);
+  ui_col(0, 155, 255); ui_fill(px, py, pw, 2);
+  gfx_setfont(3); ui_col(236, 240, 244); ui_text("Custom waveform", px + 12, py + 5, 180, 22, 4);
+  gfx_setfont(2); ui_col(125, 137, 150);
+  strcpy(#ui_t, "256 points. Used by operators:");
+  o = 1; ix = 0;
+  loop(5,
+    id = ui_sid(o, 21);
+    (floor(UV[ui_sid(o, 13)] + 0.5) === 0 && (id ? floor(UV[id] + 0.5) : 1) !== 0) ? ( sprintf(#ui_s, " %d", o); strcat(#ui_t, #ui_s); ix = 1; );
+    o += 1;
+  );
+  !ix ? strcat(#ui_t, " none (set an operator's waveform to custom)");
+  ui_text(#ui_t, px + 190, py + 5, pw - 230, 22, 4);
+  gfx_setfont(1);
+  ui_btn("X", px + pw - 30, py + 5, 22, 20) ? ui_cwopen = 0;
+  // buttons
+  x = px + 12; y = py + 32;
+  ui_btn("Reset", x, y, 54, 22) ? ui_cw_op(1); x += 60;
+  ui_btn("Clear", x, y, 50, 22) ? ui_cw_op(2); x += 56;
+  ui_btn("Smooth", x, y, 58, 22) ? ui_cw_op(3); x += 64;
+  ui_btn("Normalize", x, y, 72, 22) ? ui_cw_op(4); x += 78;
+  ui_btn("Invert", x, y, 52, 22) ? ui_cw_op(6); x += 58;
+  ui_btn("Reverse", x, y, 60, 22) ? ui_cw_op(7); x += 66;
+  gfx_setfont(2); ui_col(150, 162, 175); ui_text("Capture input:", x + 8, y, 80, 22, 4); gfx_setfont(1);
+  ui_cell(7, x + 92, y, px + pw - 12 - (x + 92), 22, 0);
+  // drawing area
+  ui_cax = px + 12; ui_cay = py + 62; ui_caw = pw - 24; ui_cah = 280;
+  ui_col(18, 24, 32); ui_fill(ui_cax, ui_cay, ui_caw, ui_cah);
+  ui_col(36, 46, 60);
+  ui_fill(ui_cax, ui_cay + ui_cah * 0.25, ui_caw, 1); ui_fill(ui_cax, ui_cay + ui_cah * 0.75, ui_caw, 1);
+  ui_fill(ui_cax + ui_caw * 0.25, ui_cay, 1, ui_cah); ui_fill(ui_cax + ui_caw * 0.5, ui_cay, 1, ui_cah); ui_fill(ui_cax + ui_caw * 0.75, ui_cay, 1, ui_cah);
+  ui_col(70, 86, 106); ui_fill(ui_cax, ui_cay + ui_cah * 0.5, ui_caw, 1);
+  ym = ui_cay + ui_cah * 0.5;
+  i = 0;
+  loop(256,
+    v = max(-1, min(1, CW[i]));
+    x0 = ui_cax + ui_caw * i / 256; x1 = ui_cax + ui_caw * (i + 1) / 256;
+    gfx_set(0.0, 0.42, 0.85, 0.55);
+    v >= 0 ? ui_fill(x0, ym - v * ui_cah / 2, x1 - x0, v * ui_cah / 2) : ui_fill(x0, ym, x1 - x0, -v * ui_cah / 2);
+    gfx_set(0.45, 0.82, 1, 1);
+    ui_fill(x0, ym - v * ui_cah / 2 - 0.7, x1 - x0, 1.4);
+    i += 1;
+  );
+  gfx_setfont(2); ui_col(125, 137, 150);
+  ui_text("+1", ui_cax + 3, ui_cay + 1, 30, 12, 4); ui_text("0", ui_cax + 3, ym + 1, 30, 12, 4); ui_text("-1", ui_cax + 3, ui_cay + ui_cah - 13, 30, 12, 4);
+  // editing
+  inarea = ui_hover(ui_cax, ui_cay, ui_caw, ui_cah) && ui_act === 0;
+  inarea ? ( ui_hint = 2; ui_cwpt = max(0, min(255, floor((ui_mx - ui_cax) * 256 / ui_caw))); );
+  inarea && ui_lpress ? (
+    (ui_lastid === -2 && ui_now - ui_lastt < 0.35) ? ( ui_lastid = 0; ui_cw_op(1); ) : (
+      ui_lastid = -2; ui_lastt = ui_now;
+      ui_cwdrag = 1; ui_cwprev = -1; ui_cw_touch();
+      ui_cw_at(ui_mx, ui_my);
+    );
+  );
+  ui_cwdrag && ui_l ? ui_cw_at(ui_mx, ui_my);
+  inarea && ui_rpress ? ui_cw_menu();
+  // help
+  ui_col(150, 162, 175);
+  ui_text("Drag with the left mouse button to draw. Double-click: reset to a sine. Right-click: menu (more shapes).", px + 12, ui_cay + ui_cah + 6, pw - 24, 13, 4);
+  ui_text("Files: pick a .wav / .txt / .raw in the 'Custom wave file' slider above the panel (REAPER Data/FMXWaves).", px + 12, ui_cay + ui_cah + 19, pw - 24, 13, 4);
+  ui_text("Whole file = one cycle. Saved with the project, presets and undo. Esc, X or a click outside closes.", px + 12, ui_cay + ui_cah + 32, pw - 24, 13, 4);
+  // click outside the panel closes it (not on the click that opened it)
+  ui_cwjust ? ui_cwjust = 0 : ( ui_lpress && !(ui_mx >= px && ui_mx < px + pw && ui_my >= py && ui_my < py + ph) && !ui_cwdrag ) ? ui_cwopen = 0;
+);
+
+// ---- the panel
+function ui_frame() local(gap, cellw, k, hid, bmax, c, cx, cy, ncol, hdw, dgw, ty, rowh, avail, x, o, ry, fy, ncl, xs, ws, tw, nc, wsum, unit, id, ty2)
+(
+  ui_key = gfx_getchar();                       // flush keys; makes mouse_cap carry Shift / Ctrl without a click
+  ui_now = time_precise();
+  ui_key === 27 && ui_cwopen ? ui_cwopen = 0;
+  ui_modal = ui_cwopen;                         // while the custom wave editor is open the main window is inert
+  ui_hint = 0;
+  ui_sc = max(0.4, min(gfx_w / 780, gfx_h / 560));
+  ui_lw = gfx_w / ui_sc; ui_lh = gfx_h / ui_sc;
+  ui_mx = mouse_x / ui_sc; ui_my = mouse_y / ui_sc;
+  ui_l = (mouse_cap & 1) !== 0; ui_r = (mouse_cap & 2) !== 0;
+  ui_shift = (mouse_cap & 8) !== 0; ui_ctrl = (mouse_cap & 4) !== 0;
+  ui_fine = (ui_shift || ui_ctrl) ? 1 : 0;
+  (!ui_l && !ui_r) ? ( ui_ignore = 0 );
+  ui_lpress = ui_l && !ui_pl && !ui_ignore;
+  ui_rpress = ui_r && !ui_pr && !ui_ignore;
+  ui_hot = 0; ui_dim = 0; ui_hotop = 0;
+  ui_read();
+
+  gfx_clear = 22 + 28 * 256 + 36 * 65536;
+  ncl = ui_px(12);
+  ncl !== ui_fs_last ? (
+    gfx_setfont(1, "Arial", ncl);
+    gfx_setfont(2, "Arial", ui_px(10.5));
+    gfx_setfont(3, "Arial", ui_px(14), 'b');
+    ui_fs_last = ncl;
+  );
+
+  // title bar
+  ui_col(30, 38, 50); ui_fill(0, 0, ui_lw, 24);
+  ui_col(0, 155, 255); ui_fill(0, 24, ui_lw, 1);
+  gfx_setfont(3); ui_col(236, 240, 244); ui_text("SunVox FMX (port)", 10, 0, 300, 24, 4);
+  gfx_setfont(2); ui_col(125, 137, 150);
+  bmax = 0; c = 0; loop(16, bmax = max(bmax, abs(PBC[c])); c += 1; );
+  bmax > 0.005 ? sprintf(#ui_s, "5-operator FM  |  %d Hz%s  |  bend %.2f st  |  voices: %d", srate_m, use_rs ? " (resampled)" : "", bmax, ui_nvoices) :
+  sprintf(#ui_s, "5-operator FM  |  %d Hz%s  |  voices: %d", srate_m, use_rs ? " (resampled)" : "", ui_nvoices);
+  ui_text(#ui_s, ui_lw - 420, 0, 410, 24, 6);
+  ui_cwbtn(176, 3, 132, 18);
+
+  // header: 12 global controls (6 + 6) and the routing diagram
+  dgw = 250; hdw = ui_lw - 20 - dgw - 10;
+  ncol = 6; gap = 6; cellw = (hdw - (ncol - 1) * gap) / ncol;
+  k = 0;
+  loop(12,
+    hid = k < 9 ? k + 1 : k === 9 ? 119 : k === 10 ? 120 : 121;
+    cx = 10 + (k % ncol) * (cellw + gap); cy = 30 + floor(k / ncol) * 38;
+    gfx_setfont(2); ui_col(125, 137, 150); ui_hlabel(k, #ui_t); ui_text(#ui_t, cx, cy, cellw, 12, 4);
+    gfx_setfont(1);
+    ui_cell(hid, cx, cy + 13, cellw, 22, hid === 1 || hid === 2 || hid === 9 || hid === 119);
+    k += 1;
+  );
+  ui_diagram(ui_lw - 10 - dgw, 30, dgw, 74);
+
+  // tables
+  fy = ui_lh - 22;
+  ty = 112;
+  rowh = max(16, min(34, floor((fy - 6 - ty - 2 * 32 - 8) / 10)));
+  avail = ui_lw - 20;
+  tw = 96;                                      // picture column
+  // ---- Envelope table: # | 13 parameter columns | picture
+  nc = 13; unit = (avail - 24 - tw - (nc + 1) * 3) / nc;
+  gfx_setfont(2);
+  ui_col(0, 155, 255); ui_text("ENVELOPE", 10, ty, 80, 14, 4);
+  ui_col(48, 60, 76); ui_hl(76, ty + 7, avail - 66);
+  ty += 14;
+  ui_col(150, 162, 175);
+  x = 10 + 24 + 3;
+  k = 0;
+  loop(nc,
+    ui_colhdr(0, k, #ui_t); ui_text(#ui_t, x, ty, unit, 16, 5);
+    x += unit + 3; k += 1;
+  );
+  ui_text("Shape", x, ty, tw, 16, 5);
+  o = 1;
+  loop(5,
+    ry = ty + 18 + (o - 1) * rowh;
+    id = ui_sid(o, 21);
+    ui_dim = (id ? floor(UV[id] + 0.5) : 1) === 0;          // operator not routed anywhere = not rendered
+    (o % 2) === 0 ? ( ui_col(26, 33, 43); ui_fill(10, ry, avail, rowh); );
+    ui_opnum(o, 10, ry + 1, 24, rowh - 2);
+    x = 10 + 24 + 3;
+    k = 0;
+    loop(nc,
+      ui_cell(ui_sid(o, k), x, ry + 1, unit, rowh - 2, k === 0 || k === 3);
+      x += unit + 3; k += 1;
+    );
+    ui_envpic(o, x, ry + 1, tw, rowh - 2);
+    o += 1;
+  );
+  // ---- Oscillator table: # | wave | noise | phase | freq mul | const pitch | self-mod | feedback | mod type | routing | picture
+  ty2 = ty + 18 + 5 * rowh + 6;
+  wsum = 7 + 1.15 + 1.4 + 2.2;                    // 7 plain columns, wave 1.15, mod type 1.4, routing 2.2
+  unit = (avail - 24 - tw - 11 * 3) / wsum;
+  gfx_setfont(2);
+  ui_col(0, 155, 255); ui_text("OSCILLATOR", 10, ty2, 90, 14, 4);
+  ui_col(48, 60, 76); ui_hl(86, ty2 + 7, avail - 76);
+  ty2 += 14;
+  ui_col(150, 162, 175);
+  x = 10 + 24 + 3;
+  k = 0;
+  loop(10,
+    ws = k === 0 ? unit * 1.15 : k === 7 ? unit * 1.4 : k === 8 ? unit * 2.2 : unit;
+    k < 9 ? ( ui_colhdr(1, k, #ui_t); ui_text(#ui_t, x, ty2, ws, 16, 5); x += ws + 3; );
+    k += 1;
+  );
+  ui_text("One cycle", x, ty2, tw, 16, 5);
+  o = 1;
+  loop(5,
+    ry = ty2 + 18 + (o - 1) * rowh;
+    id = ui_sid(o, 21);
+    ui_dim = (id ? floor(UV[id] + 0.5) : 1) === 0;
+    (o % 2) === 0 ? ( ui_col(26, 33, 43); ui_fill(10, ry, avail, rowh); );
+    ui_opnum(o, 10, ry + 1, 24, rowh - 2);
+    x = 10 + 24 + 3;
+    k = 0;
+    loop(9,
+      ws = k === 0 ? unit * 1.15 : k === 7 ? unit * 1.4 : k === 8 ? unit * 2.2 : unit;
+      k < 8 ? ui_cell(ui_sid(o, 13 + k), x, ry + 1, ws, rowh - 2, k === 1 || k === 2 || k === 5 || k === 6) : ui_route(o, x, ry + 1, ws, rowh - 2);
+      x += ws + 3; k += 1;
+    );
+    ui_wavepic(o, x, ry + 1, tw, rowh - 2);
+    o += 1;
+  );
+  ui_dim = 0;
+  ui_cwopen ? ( ui_modal = 0; ui_cwpanel(); );
+
+  // status line
+  ui_col(30, 38, 50); ui_fill(0, fy, ui_lw, 22);
+  gfx_setfont(2);
+  ui_hint === 1 ? strcpy(#ui_s, "Custom waveform: draw it, reset / smooth it, capture the input (saved with the project)") :
+  ui_hint === 2 ? sprintf(#ui_s, "Custom waveform: point %d = %+.3f   (drag to draw, double-click = sine)", ui_cwpt, CW[ui_cwpt]) :
+  ui_hint === 3 ? strcpy(#ui_s, "Custom waveform (click to edit it)") :
+  ui_hotop ? sprintf(#ui_s, "Operator %d: right-click = reset / copy / paste", ui_hotop) :
+  ui_hot ? ui_desc(ui_hot, #ui_s) : strcpy(#ui_s, "Hover a control for help");
+  ui_col(190, 200, 210); ui_text(#ui_s, 10, fy, ui_lw * 0.55, 22, 4);
+  ui_col(125, 137, 150);
+  ui_text("drag / wheel | Shift or Ctrl: fine | double-click: default | right-click: menu", ui_lw * 0.45, fy, ui_lw * 0.55 - 10, 22, 6);
+
+  // end of gestures
+  ui_act !== 0 && !ui_l ? ( ui_act = 0; ui_edit_end(); );
+  ui_cwdrag && !ui_l ? ( ui_cwdrag = 0; ui_edit_end(); );
+  (ui_act === 0 && ui_hold > 0 && ui_now >= ui_hold) ? ui_edit_end();
+  ui_pl = ui_l; ui_pr = ui_r;
+  mouse_wheel = 0;
+);
+
+
+@slider
+sv_apply();
+cw_filecheck();
+
+@block
+ui_commit ? ( ui_commit = 0; sv_apply(); );
+nblk = min(samplesblock, BLKMAX);
+// host input of the previous block becomes this block's input (REAPER only hands the input to @sample)
+memcpy(INH, INW, inw_n); inw_n < nblk + 16 ? memset(INH + inw_n, 0, nblk + 16 - inw_n);
+inw_n = 0;
+qn = 0;
+while (midirecv(ofs, m1, m2, m3)) (
+  qn < QMAX ? ( Q_OFS[qn] = ofs; Q_M1[qn] = m1; Q_M2[qn] = m2; Q_M3[qn] = m3; qn += 1; );
+  midisend(ofs, m1, m2, m3);
+);
+pos = 0; qi = 0;
+while (pos < nblk) (
+  while (qi < qn && Q_OFS[qi] <= pos) (
+    st = Q_M1[qi] & 240; mch = Q_M1[qi] & 15;
+    (st == 144 && Q_M3[qi] > 0) ? (
+      fm2_note_on(mch * 128 + Q_M2[qi], Q_M2[qi], Q_M3[qi]);
+    ) : (st == 128 || st == 144) ? (
+      fm2_note_off(mch * 128 + Q_M2[qi]);
+    ) : (st == 176 && Q_M2[qi] == 123) ? (
+      fm2_all_notes_off();
+    ) : (st == 176 && Q_M2[qi] == 120) ? (
+      fm2_clean();
+    ) : st == 224 ? (                         // pitch bend (14 bit, 8192 = centre), per channel
+      PBX[mch] = (Q_M2[qi] + Q_M3[qi] * 128 - 8192) / 8192; PBT[mch] = PBX[mch] * bend_rng; pb_dirty = 1;
+    ) : (st == 176 && Q_M2[qi] == 121) ? (    // reset all controllers: bend back to centre
+      PBX[mch] = 0; PBT[mch] = 0; pb_dirty = 1;
+    );
+    qi += 1;
+  );
+  nxt = nblk;
+  (qi < qn && Q_OFS[qi] < nxt) ? nxt = Q_OFS[qi];
+  nxt - pos > SEGMAX ? nxt = pos + SEGMAX;
+  fm2_render(pos, nxt - pos);
+  pos = nxt;
+);
+spos = 0;
+
+@sample
+inw_n < BLKMAX ? ( INW[inw_n] = spl0; inw_n += 1; );
+spos < BLKMAX ? ( spl0 = OUT_L[spos]; spl1 = OUT_R[spos]; ) : ( spl0 = spl1 = 0; );
+spos += 1;
+
+@serialize
+// version 1: [1][file slider value][256 custom waveform points]. Nothing saved by older versions = silent wave, as before.
+cw_ver = 1;
+file_avail(0) < 0 ? (                            // writing (project / preset / undo state)
+  file_var(0, cw_ver);
+  cw_fs = cw_fsel === -2 ? slider123 : cw_fsel;
+  file_var(0, cw_fs);
+  file_mem(0, CW, 256);
+) : (                                            // reading: unknown / missing data is ignored
+  cw_ver = 0;
+  file_avail(0) > 0 ? file_var(0, cw_ver);
+  (cw_ver === 1 && file_avail(0) >= 257) ? (
+    file_var(0, cw_fs);
+    cw_fsel = cw_fs;
+    file_mem(0, CW, 256);
+    cw_k = 0;
+    loop(256, CW[cw_k] = cw_cl(CW[cw_k]); cw_k += 1; );   // also keeps NaN / garbage out of the oscillators
+    CW[256] = CW[0];
+  );
+);
+
+@gfx 780 560
+ui_frame();
+// ---------------------------------------------------------------------------------------
+// SunVox library: Copyright (c) 2007-2025 Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+// and associated documentation files (the "Software"), to deal in the Software without
+// restriction, including without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions: The above copyright
+// notice and this permission notice shall be included in all copies or substantial portions of
+// the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+// PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+// LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.

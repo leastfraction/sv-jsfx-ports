@@ -1,0 +1,204 @@
+desc:SunVox Reverb (port)
+tags:reverb sunvox
+//author: JSFX port for J. D., from SunVox library source psynths_reverb.cpp (+ psynths_dc_blocker.cpp)
+//
+// Port of the SunVox "Reverb" module (SunVox library (c) 2007-2025 Alexander Zolotov,
+// WarmPlace.ru, MIT license - see notice at the end of this file).
+//
+// Freeverb-style: the input (DC-blocked, 5 Hz one-pole, then L+R averaged) feeds 8 parallel
+// damped comb filters per output channel (right channel delays = left + 23 samples); their sum
+// goes through 4 series all-pass filters ("All-pass filter": off / on / on (improved)), then
+// Wet; the dry input is added with Dry, then Stereo width mixes L/R. LQ modes use every other
+// comb/all-pass (and double the wet gain); mono modes process the left input only and send the
+// result to both outputs. Feedback 0..256 maps to comb feedback (179 + 71*fb/256)/256, Damp to a
+// one-pole lowpass inside the combs; Freeze sets feedback = 1 and no damping.
+// Delay lengths: SunVox base lengths (1116..1617 comb, 556..225 all-pass at 44.1 kHz) scaled by
+// Room size/16 and by srate/44100 (integer fixed point, as SunVox). Random seed > 0 replaces the
+// base lengths by pseudo-random ones (bsize/2 + rand % bsize, lib_sundog LCG seeded with the value).
+// Buffers live at fixed addresses sized for the worst case (room 128, any seed) at the current
+// sample rate, so controller changes never move or clear audio (SunVox keeps them too).
+// Peak memory = 64 + 24 * stride slots (sv_memtop); stride = 19584 @44.1k, 21314 @48k, 42620 @96k, 85232 @192k
+// (= 3.8 / 4.1 / 8.2 / 16.4 MB).
+// Precision: the bit-exact modes emulate every float32 operation. The default ("official build") uses the
+// operation order of the official x86_64 SunVox binary for the DC blocker ((y*pole - x[-1]) + x), the only
+// difference from the C source order ("source order" mode, = a strict IEEE compile). Fast = doubles (~2e-6).
+// Exact modes are CPU-heavy (24 filters, every float op emulated); use fast if needed.
+// The input is treated as always present (as when SunVox's Input module feeds the Reverb), so
+// SunVox's tail-end auto-stop (5 s of silence + empty buffers) never triggers.
+
+slider1:sv_dry=256<0,256,1>Dry
+slider2:sv_wet=40<0,256,1>Wet
+slider3:sv_fb=256<0,256,1>Feedback
+slider4:sv_damp=128<0,256,1>Damp
+slider5:sv_width=256<0,256,1>Stereo width
+slider6:sv_freeze=0<0,1,1{off,on}>Freeze
+slider7:sv_mode=0<0,3,1{HQ,HQmono,LQ,LQmono}>Mode
+slider8:sv_allpass=1<0,2,1{off,on,on (improved)}>All-pass filter
+slider9:sv_room=16<0,128,1>Room size
+slider10:sv_seed=0<0,32768,1>Random seed
+slider11:sv_prec=2<0,2,1{bit-exact: source order (strict IEEE build),fast (double),bit-exact: official SunVox x86_64 build (-ffast-math order)}>Precision
+
+in_pin:left input
+in_pin:right input
+out_pin:left output
+out_pin:right output
+
+import sunvox_lib/sv_common.jsfx-inc
+
+@init
+sr_i = floor(srate + 0.5);
+C_SIZE = 0; C_PTR = 16; C_FS = 32;      // 16 combs: size, read/write pointer, filterstore
+A_SIZE = 48; A_PTR = 56;                // 8 all-passes
+BUF0 = 64;
+rv_delta = sr_i != 44100 ? floor(sr_i * 2048 / 44100) : 2048;
+// worst case length (room 128, seed > 0: 1617/2 + 1616 + 23 spread) at this rate, + guard
+stride = floor(floor(2447 * 128 * rv_delta / 2048) / 16) + 8;
+sv_memtop = BUF0 + 24 * stride;
+freembuf(sv_memtop);
+memset(0, 0, sv_memtop);
+i = 0; loop(16, C_PTR[i] = 0; C_FS[i] = 0; i += 1; );
+i = 0; loop(8, A_PTR[i] = 0; i += 1; );
+// dc_filter_init(): pole = 1 - (2*pi*5)/srate (computed in double, stored as float)
+dc_pole = sv_f32(1 - sv_f32(2 * $pi * 5 / sr_i));
+dc_x0 = 0; dc_y0 = 0; dc_x1 = 0; dc_y1 = 0;
+reinit = 1;
+
+function rv_recalc() local(scale, seed, i, b, sz, base)
+(
+  scale = max(1, ctl_room);
+  seed = ctl_seed;
+  i = 0;
+  loop(16,
+    b = i % 8;
+    base = b == 0 ? 1116 : b == 1 ? 1188 : b == 2 ? 1277 : b == 3 ? 1356 : b == 4 ? 1422 : b == 5 ? 1491 : b == 6 ? 1557 : 1617;
+    ctl_seed > 0 ? ( seed = sv_lcg(seed, 12345); base = floor(base / 2) + ((floor(seed / 65536) & 32767) % base); );
+    sz = i < 8 ? base * scale : (base + 23) * scale;
+    C_SIZE[i] = floor(floor(sz * rv_delta / 2048) / 16);
+    i += 1;
+  );
+  i = 0;
+  loop(8,
+    b = i % 4;
+    base = b == 0 ? 556 : b == 1 ? 441 : b == 2 ? 341 : 225;
+    ctl_seed > 0 ? ( seed = sv_lcg(seed, 12345); base = floor(base / 2) + ((floor(seed / 65536) & 32767) % base); );
+    sz = i < 4 ? base * scale : (base + 23) * scale;
+    A_SIZE[i] = floor(floor(sz * rv_delta / 2048) / 16);
+    i += 1;
+  );
+);
+
+function rv_params() local(fb, dmp, lpf, rc, dt, alpha)
+(
+  ctl_freeze ? ( fb = 256; dmp = 256; ) : (
+    fb = floor(ctl_fb * 71 / 256) + 179;
+    lpf = (256 - ctl_damp) * 128 + 128;
+    rc = sv_f32(1 / (2 * $pi * lpf));       // 1.0F / ((2 * M_PI) * f): double maths, stored as float
+    dt = sv_f32(1 / sr_i);
+    alpha = sv_f32(dt / sv_f32(rc + dt));
+    dmp = sv_f2i(sv_f32(alpha * 256));
+  );
+  c_fb = fb / 256; c_d1 = dmp / 256; c_d2 = 1 - c_d1;
+);
+
+// one channel's comb bank + all-passes; first = first comb index (0 = left, 8 = right)
+function rv_bank(first, input) local(o, a, p, b, fo, fs, ab, bw)
+(
+  o = 0; a = first;
+  loop(ncomb,
+    p = C_PTR[a]; b = BUF0 + a * stride;
+    fo = b[p];
+    fs = sv_f32(sv_f32(fo * c_d1) + sv_f32(C_FS[a] * c_d2));
+    C_FS[a] = fs;
+    b[p] = sv_f32(input + sv_f32(fs * c_fb));
+    o = sv_f32(o + fo);
+    p += 1; p >= C_SIZE[a] ? ( p = 0; );
+    C_PTR[a] = p;
+    a += fadd;
+  );
+  ctl_allpass ? (
+    a = first / 2;
+    loop(nap,
+      p = A_PTR[a]; b = BUF0 + (16 + a) * stride;
+      ab = b[p];
+      ctl_allpass == 1 ? (
+        b[p] = sv_f32(o + sv_ftz(ab * 0.5));
+        o = sv_f32(-o + ab);
+      ) : (
+        bw = sv_f32(o + sv_ftz(ab * 0.5));
+        b[p] = bw;
+        o = sv_f32(sv_ftz(-bw * 0.5) + ab);
+      );
+      p += 1; p >= A_SIZE[a] ? ( p = 0; );
+      A_PTR[a] = p;
+      a += fadd;
+    );
+  );
+  sv_f32(sv_ftz(o / 16) * wet);
+);
+
+@slider
+sv_exact = sv_prec < 0.5 || sv_prec >= 1.5;
+ffm = sv_prec >= 1.5;
+ctl_dry = floor(sv_dry + 0.5);
+ctl_wet = floor(sv_wet + 0.5);
+ctl_fb = floor(sv_fb + 0.5);
+ctl_damp = floor(sv_damp + 0.5);
+ctl_width = floor(sv_width + 0.5);
+ctl_freeze = sv_freeze >= 0.5;
+ctl_mode = max(0, min(3, floor(sv_mode + 0.5)));
+ctl_allpass = max(0, min(2, floor(sv_allpass + 0.5)));
+ctl_room = floor(sv_room + 0.5);
+ctl_seed = floor(sv_seed + 0.5);
+reinit = 1;                                 // PS_CMD_SET_GLOBAL_CONTROLLER: filters_reinit_request
+
+@block
+// start of a SunVox render call
+reinit ? ( sv_exact = 1; rv_params(); rv_recalc(); sv_exact = sv_prec < 0.5 || sv_prec >= 1.5; reinit = 0; );  // parameters always exact
+mono = ctl_mode == 1 || ctl_mode == 3;
+fadd = ctl_mode < 2 ? 1 : 2;
+ncomb = 8 / fadd; nap = 4 / fadd;
+wet = ctl_wet / 256;
+fadd > 1 ? ( wet *= 2; );
+(ctl_allpass == 0 || ctl_allpass == 2) ? ( wet *= 4; );
+dry = ctl_dry / 256;
+w1 = floor(ctl_width / 2) + 128; fw1 = w1 / 256; fw2 = (256 - w1) / 256;
+
+@sample
+inL = sv_ftz(sv_f32(spl0)); inR = sv_ftz(sv_f32(spl1));   // host doubles -> float32 (+DAZ)
+// dc_filter_run(): y = x - x[-1] + y[-1] * pole
+ffm ? ( dc_y0 = sv_f32(sv_f32(sv_f32(dc_y0 * dc_pole) - dc_x0) + inL); )   // -ffast-math order
+    : ( dc_y0 = sv_f32(sv_f32(inL - dc_x0) + sv_f32(dc_y0 * dc_pole)); ); dc_x0 = inL;
+mono ? (
+  outL = rv_bank(0, dc_y0);
+  ctl_dry > 0 ? ( outL = ctl_dry == 256 ? sv_f32(outL + inL) : sv_f32(outL + sv_f32(inL * dry)); );
+  spl0 = outL; spl1 = outL;
+) : (
+  ffm ? ( dc_y1 = sv_f32(sv_f32(sv_f32(dc_y1 * dc_pole) - dc_x1) + inR); )
+      : ( dc_y1 = sv_f32(sv_f32(inR - dc_x1) + sv_f32(dc_y1 * dc_pole)); ); dc_x1 = inR;
+  input = sv_ftz(sv_f32(dc_y0 + dc_y1) / 2);
+  outL = rv_bank(0, input);
+  outR = rv_bank(8, input);
+  ctl_dry > 0 ? (
+    ctl_dry == 256 ? ( outL = sv_f32(outL + inL); outR = sv_f32(outR + inR); )
+                   : ( outL = sv_f32(outL + sv_f32(inL * dry)); outR = sv_f32(outR + sv_f32(inR * dry)); );
+  );
+  ctl_width != 256 ? (
+    outL = sv_f32(sv_f32(outL * fw1) + sv_f32(outR * fw2));
+    outR = sv_f32(sv_f32(outR * fw1) + sv_f32(outL * fw2));   // uses the new left value, as SunVox does
+  );
+  spl0 = outL; spl1 = outR;
+);
+// ---------------------------------------------------------------------------------------
+// SunVox library: Copyright (c) 2007-2025 Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+// and associated documentation files (the "Software"), to deal in the Software without
+// restriction, including without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions: The above copyright
+// notice and this permission notice shall be included in all copies or substantial portions of
+// the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+// PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+// LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
