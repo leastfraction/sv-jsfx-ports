@@ -192,6 +192,8 @@ The long-term plan, and a short list of JSFX ideas under discussion, is in [docs
 
 [MIT](LICENSE), Copyright (c) 2026 Jason Donnelly (leastfraction).
 
+Developed with Grok Bot and Cursor/Grok Build agents.
+
 The SunVox MIT notice stays in every plugin file. `ref/glibc/` remains under the GNU Lesser General Public License, version 2.1 or later, with its original headers. Both notices are in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). The full LGPL-2.1 text is [docs/licenses/LGPL-2.1.txt](docs/licenses/LGPL-2.1.txt).
 
 Development history, controller tables and the per-module write-ups are in [docs/NOTES.md](docs/NOTES.md). The changelog is [CHANGELOG.md](CHANGELOG.md).
