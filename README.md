@@ -188,11 +188,11 @@ Logs, the compiled `jsfx_run` binary, and scratch debug scripts are not included
 
 The long-term plan, and a short list of JSFX ideas under discussion, is in [docs/ROADMAP.md](docs/ROADMAP.md). They are plans, not promises. In short: port the extended designs back to C as new modules for a custom build of the SunVox developer library, library otherwise unchanged. First candidate is Reverb+. Next is a faithful Flanger port in JSFX that would grow into a multi-voice Chorus and then be ported back to C. The official SunVox app and players will not load files that use those custom modules; they are meant for the library API, for example LÖVE projects via love_sunvox bindings.
 
+Developed with Grok Bot and Cursor/Grok Build agents.
+
 ## License
 
 [MIT](LICENSE), Copyright (c) 2026 Jason Donnelly (leastfraction).
-
-Developed with Grok Bot and Cursor/Grok Build agents.
 
 The SunVox MIT notice stays in every plugin file. `ref/glibc/` remains under the GNU Lesser General Public License, version 2.1 or later, with its original headers. Both notices are in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). The full LGPL-2.1 text is [docs/licenses/LGPL-2.1.txt](docs/licenses/LGPL-2.1.txt).
 
