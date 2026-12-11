@@ -1,4 +1,4 @@
-SunVox JSFX ports (0.1.0-beta.1)
+SunVox JSFX ports (0.1.0-beta.2)
 ==================================
 
 Unofficial REAPER ports of SunVox modules. Not affiliated with WarmPlace.

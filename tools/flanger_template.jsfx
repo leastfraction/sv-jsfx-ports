@@ -1,0 +1,189 @@
+desc:SunVox Flanger (port)
+tags:flanger sunvox
+//author: JSFX port for J. D., from SunVox library source psynths_flanger.cpp
+//
+// Port of the SunVox "Flanger" module (SunVox library (c) 2007-2025 Alexander Zolotov, WarmPlace.ru, MIT licence -
+// see the notice at the end of this file).
+//
+// A single delay line per channel of 1/64 s (srate / 64 frames, 689 at 44.1 kHz) with linear interpolation and feedback;
+// Delay 8..1000 is a position in that line (delay / 1024 of the line, 3.05 ms at the default 200). The delay time follows
+// the LFO (LFO freq / LFO amp / waveform "hsin" = half sine from SunVox's table, "sin" = full sine table) through a slew of
+// "Response" (how fast the current delay moves to the target: delay units per frame in 19-bit fixed point; Response 0 freezes it).
+// Output = delayed x Wet + input x Dry; the delay line is fed with input + delayed x Feedback.
+// LFO freq units: Hz*0.05 (200 steps/s, 4096 per cycle), ms (period), Hz, tick (period in song ticks), line, line/2, line/3.
+// The tick / line units need the song speed: SunVox sends BPM (tick = 60 / (24 x BPM) s) and ticks per line; here BPM is the
+// host tempo (REAPER) or the manual Tempo slider, and Ticks per line is a slider (SunVox default 6). "Set LFO phase" sets the
+// LFO phase whenever it is changed, and again on every MIDI note-on (the module is a note receiver: a note restarts the LFO).
+// All integer maths (fixed-point delay, LFO pointer, tick counter) is exact; with Precision "bit-exact" every float32 operation
+// is emulated too and the result is bit-identical to the official SunVox x86_64 library (tests/run_tests_flanger.py).
+// Not emulated: SunVox's inaudible denormal dither (+-1.35e-20 added to the feedback path) and the "module stays idle until the
+// first non-silent input" rule (here the LFO runs from the start). Extensions that are NOT in SunVox: Tempo, Ticks per line,
+// Precision (bit-exact / fast).
+// The GUI (@gfx 640 400, resizable, HiDPI) edits the hidden sliders; the display shows the LFO sweep, its live position and the delay.
+
+//@@SLIDERS@@
+
+in_pin:left input
+in_pin:right input
+out_pin:left output
+out_pin:right output
+
+import sunvox_lib/sv_common.jsfx-inc
+import sunvox_lib/sv_tables.jsfx-inc
+
+@init
+sr_i = floor(srate + 0.5);
+fl_bs = floor(sr_i / 64);                   // buf_size = sampling_freq / 64
+BL = 0; BR = fl_bs + 8; TAB = BR + fl_bs + 8;
+UI = TAB + 256;
+UV = UI; UMIN = UI + 32; UMAX = UI + 64; UDEF = UI + 96; UST = UI + 128; UT = UI + 160; UL = UI + 192; UF = UI + 224;
+UX = UI + 256;                              // live values for the panel: [0] LFO position 0..1, [1] target delay, [2] current delay, [3] bpm
+fl_nro = UX + 16;                           // pending note-on offsets of this block (16)
+sv_memtop = UX + 32;
+freembuf(sv_memtop);
+memset(0, 0, sv_memtop);
+sv_fill_hsin_tab(TAB);
+fl_bp = 0; fl_fd = 200 * 524288; fl_tc = 0; fl_vp = 0; fl_cur = 200;
+fl_tickd = floor(floor(sr_i * 60 * 256 / 125) / 24); fl_tpl = 6; fl_bpm = 125;   // data->tick_size / ticks_per_line (PS_CMD_SPEED_CHANGED)
+fl_first = 1; fl_prev_p = -1; fl_bpos = 0; fl_nrs = 0; fl_nri = 0;
+fl_step = 0;
+//@@UIMETA@@
+ui_sc = 1; ui_lastid = 0; ui_act = 0; ui_drag = 0; ui_hold = 0; ui_touch_n = 0; ui_commit = 0;
+gfx_ext_retina = 1;
+
+function fl_w32(x) ( x - floor((x + 2147483648) / 4294967296) * 4294967296; );   // wrap to a signed 32-bit int (C int overflow)
+
+// PS_CMD_SET_GLOBAL_CONTROLLER ctl 8 (Set LFO phase): ctl_val = phase << 7
+function fl_setphase() local(v, u, a)
+(
+  v = ctl_lfop * 128; u = ctl_lfou; a = floor(v / 32);
+  u == 0 ? ( fl_vp = floor(v / 8) % 4096; ) :
+  u < 3 ? ( fl_vp = sv_idiv(a * 512000, 1024); ) :
+  u == 3 ? ( fl_vp = sv_idiv(fl_w32(a * fl_tickd), 1024) * 512; ) :
+  ( fl_vp = sv_idiv(fl_w32(a * floor(fl_w32(fl_tickd * fl_tpl) / 8)), 1024) * 512; );
+);
+
+// vib_value before the amplitude: waveform 0 = "hsin" (table[vp/2] * 2 - 256), 1 = "sin" (+table / -table); vp 0..511
+function fl_wave(wv, vp) ( wv == 0 ? TAB[floor(vp / 2)] * 2 - 256 : vp < 256 ? TAB[vp] : -TAB[vp - 256]; );
+// target delay for LFO position vp (0..511)
+function fl_target(vp) local(d, amp, v)
+(
+  amp = ctl_lfoa; d = ctl_delay;
+  v = sv_idiv(fl_wave(ctl_lfow, vp) * amp, 256);
+  d - amp < 8 ? d = 8 + amp;
+  d + amp > 1000 ? d = 1000 - amp;
+  d + v;
+);
+function fl_vibptr() local(u, dv)
+(
+  u = ctl_lfou;
+  u == 0 ? floor(fl_vp / 8) % 512 :
+  u < 3 ? floor(fl_vp / 1000) % 512 :
+  u == 3 ? floor(fl_vp / fl_tickd) % 512 :
+  ( dv = floor(fl_w32(fl_tickd * fl_tpl) / 8); dv > 0 ? floor(fl_vp / dv) % 512 : 0; );
+);
+
+function fl_tempo()
+(
+  fl_bpm = ctl_bpm > 0 ? ctl_bpm : max(20, min(999, floor(tempo + 0.5)));
+  fl_tickd = floor(floor(sr_i * 60 * 256 / fl_bpm) / 24);   // PSYNTH_TICK_SIZE
+  fl_tpl = ctl_tpl;
+);
+
+// one LFO tick (end of a render segment): advance the LFO pointer, wrap the tick counter, new target delay
+function fl_tickup()
+(
+  fl_u = ctl_lfou; fl_f = ctl_lfof;
+  fl_u == 0 ? ( fl_vp = (fl_vp + fl_f) % 4096; ) :
+  fl_u == 1 ? ( fl_f > 0 ? ( fl_vp = (fl_vp + floor(512000 / fl_f)) % 512000; ); ) :
+  fl_u == 2 ? ( fl_vp = (fl_vp + fl_f * 512) % 512000; ) :
+  fl_u == 3 ? (
+    fl_f > 0 ? (
+      fl_md = sv_u32(fl_tickd * 512);
+      fl_vp += floor(fl_tick * 512 / fl_f); fl_md > 0 ? fl_vp = fl_vp % fl_md;
+    );
+  ) : (
+    fl_f > 0 ? (
+      fl_md = sv_u32(floor(fl_w32(fl_tickd * fl_tpl) / 8) * 512);
+      fl_vp += floor(floor(floor(fl_tick / 8) * 512) / fl_f) * (fl_u - 3); fl_md > 0 ? fl_vp = fl_vp % fl_md;
+    );
+  );
+  fl_tc = fl_tc % fl_tick;
+  fl_cur = fl_target(fl_vibptr());
+);
+
+//@@UIFUNCS@@
+//@@UICODE@@
+
+function fl_apply()
+(
+  ctl_dry = floor(sv_dry + 0.5); ctl_wet = floor(sv_wet + 0.5); ctl_fb = floor(sv_fb + 0.5);
+  ctl_delay = max(8, min(1000, floor(sv_delay + 0.5))); ctl_resp = max(0, min(256, floor(sv_resp + 0.5)));
+  ctl_lfof = max(0, min(512, floor(sv_lfof + 0.5))); ctl_lfoa = max(0, min(256, floor(sv_lfoa + 0.5)));
+  ctl_lfow = max(0, min(1, floor(sv_lfow + 0.5))); ctl_lfop = max(0, min(256, floor(sv_lfop + 0.5)));
+  ctl_lfou = max(0, min(6, floor(sv_lfou + 0.5)));
+  ctl_bpm = max(0, min(400, floor(sv_bpm + 0.5))); ctl_tpl = max(1, min(31, floor(sv_tpl + 0.5)));
+  sv_exact = sv_prec < 0.5;
+  fl_wetn = ctl_wet / 256; fl_dryn = ctl_dry / 256; fl_fbn = ctl_fb / 256;
+  // local tick size (frames x 256) per unit, and the delay slew step (RESP_PREC = 19)
+  fl_tick = ctl_lfou == 0 ? floor(sr_i / 200) * 256 : ctl_lfou < 3 ? floor(sr_i * 256 / 1000) : floor(sr_i * 256 / 200);
+  fl_step = (ctl_resp * 4) * floor(134217728 / sr_i);
+  fl_tempo();
+  fl_first ? (                                  // PS_CMD_SETUP_FINISHED: SET_PHASE + APPLY_CONTROLLERS
+    fl_first = 0; fl_fd = ctl_delay * 524288; fl_prev_p = ctl_lfop; fl_setphase(); fl_tc = 0;
+  ) : ctl_lfop != fl_prev_p ? ( fl_prev_p = ctl_lfop; fl_setphase(); );
+  fl_cur = fl_target(fl_vibptr());
+);
+
+@slider
+fl_apply();
+
+@block
+ui_commit ? ( ui_commit = 0; fl_apply(); );
+fl_tempo();
+// MIDI: a note-on restarts the LFO at "Set LFO phase" (SET_PHASE(0) on PS_CMD_NOTE_ON); all MIDI is passed through
+fl_nrs = 0; fl_nri = 0; fl_bpos = 0;
+while (midirecv(fl_mo, fl_m1, fl_m2)) (
+  (fl_m1 & 240) == 144 && floor(fl_m2 / 256) > 0 && fl_nrs < 16 ? ( fl_nro[fl_nrs] = fl_mo; fl_nrs += 1; );
+  midisend(fl_mo, fl_m1, fl_m2);
+);
+UX[0] = fl_vibptr() / 512; UX[1] = fl_cur; UX[2] = fl_fd / 524288; UX[3] = fl_bpm;
+
+@sample
+inL = sv_ftz(sv_f32(spl0)); inR = sv_ftz(sv_f32(spl1));
+fl_tc >= fl_tick ? fl_tickup();                     // after a unit change SunVox runs an empty segment and ticks first
+fl_nri < fl_nrs && fl_nro[fl_nri] <= fl_bpos ? (            // note-on: SET_PHASE(0)
+  while (fl_nri < fl_nrs && fl_nro[fl_nri] <= fl_bpos) ( fl_setphase(); fl_nri += 1; );
+  fl_cur = fl_target(fl_vibptr());
+);
+fl_bpos += 1;
+// read position: delay / 1024 of the line, 15-bit fraction
+fl_sfp = floor(fl_fd / 16384) * fl_bs;
+fl_sub = floor(fl_sfp / 32768);
+fl_c = fl_sfp - fl_sub * 32768;
+fl_p2 = fl_bp - fl_sub; fl_p2 < 0 ? fl_p2 += fl_bs;
+fl_p3 = fl_bp - (fl_sub + 1); fl_p3 < 0 ? fl_p3 += fl_bs;
+fl_w1 = 32768 - fl_c;
+// left
+fl_bv = sv_ftz(sv_f32(sv_f32(sv_f32(BL[fl_p2] * fl_w1) + sv_f32(BL[fl_p3] * fl_c)) / 32768));
+fl_oL = sv_f32(sv_f32(fl_bv * fl_wetn) + sv_f32(inL * fl_dryn));
+BL[fl_bp] = sv_f32(inL + sv_f32(fl_bv * fl_fbn));
+// right
+fl_bv = sv_ftz(sv_f32(sv_f32(sv_f32(BR[fl_p2] * fl_w1) + sv_f32(BR[fl_p3] * fl_c)) / 32768));
+fl_oR = sv_f32(sv_f32(fl_bv * fl_wetn) + sv_f32(inR * fl_dryn));
+BR[fl_bp] = sv_f32(inR + sv_f32(fl_bv * fl_fbn));
+spl0 = fl_oL; spl1 = fl_oR;
+fl_bp += 1; fl_bp >= fl_bs ? fl_bp = 0;
+// slew the current delay towards the LFO target (19-bit fixed point)
+fl_di = floor(fl_fd / 524288);
+fl_di > fl_cur ? (
+  fl_fd -= fl_step; floor(fl_fd / 524288) < fl_cur ? fl_fd = fl_cur * 524288;
+) : fl_di < fl_cur ? (
+  fl_fd += fl_step; floor(fl_fd / 524288) > fl_cur ? fl_fd = fl_cur * 524288;
+);
+// LFO tick
+fl_tc += 256;
+fl_tc >= fl_tick ? fl_tickup();
+
+@gfx 640 400
+ui_frame();

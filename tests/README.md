@@ -29,3 +29,10 @@ Analog Generator (`psynths_generator2.cpp`): `run_tests_analoggen.py` (135 cases
 tables go to the references as `curve` (32 values) and to the JSFX as `eval DRAWN[...]`), `test_features_analoggen.py` (73 checks: pitch
 bend incl. bit-identity at centre in all precisions, @serialize, file loading, re-init; renders in `work_analoggen_feat/`),
 `ui_test_analoggen.py` (122 @gfx checks), `render_gfx_analoggen.py` (offline mockup of the panel), `compile_check_AnalogGenerator.txt`.
+
+Flanger (`psynths_flanger.cpp`): `run_tests_flanger.py` (93 cases -> `results_Flanger.md/.csv`, `--quick`; references `ref/svref_flanger_strict`,
+`ref/official/svofficial_flanger`, built by `ref/build_flanger.sh`), `ui_test_flanger.py` (29 @gfx checks), `render_gfx_flanger.py`
+(offline render of the panel; `--state demo|sync|default`). Build the references from the repository root checkout of sunvox_lib
+(`sh ref/build_flanger.sh`; it uses `${CXX:-g++}`, so `CXX=clang++` or a clang from zig works where g++ is missing), build the EEL2 runner
+(`sh tests/eel/build.sh`), then run `python3 tests/run_tests_flanger.py` and `python3 tests/ui_test_flanger.py`. The plugin itself is
+rebuilt with `python3 tools/build_flanger.py` from `tools/flanger_template.jsfx` and `tools/flanger_ui.eel`.

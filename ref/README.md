@@ -39,3 +39,6 @@ events, for SpectraVoice's table thread).
   `svref_gen2_fast` with the unmodified `psynths_generator2.cpp`, and `official/svofficial_gen2` = the sunvox.so driver for "Analog generator",
   which sets the options as controllers 113..127 (raw controller events, as SunVox stores them) and the table through `sv_module_curve`, 32 values). Noise / random phase are seeded
   as at time 0 in the strict / fast builds; the official library seeds them from the clock (those cases are compared with the builds only).
+- Flanger has its own references too: `svref_flanger.cpp` (= svref.cpp + the flanger handler) + `build_flanger.sh` (builds `svref_flanger_strict`,
+  `svref_flanger_fast` with the unmodified `psynths_flanger.cpp`, and `official/svofficial_flanger`, the sunvox.so driver for "Flanger", which also accepts
+  `speed bpm tpl` / `speed t bpm tpl` to set the song tempo and ticks per line, so the tick and line LFO units can be compared).

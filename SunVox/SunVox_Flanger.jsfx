@@ -1,0 +1,603 @@
+desc:SunVox Flanger (port)
+tags:flanger sunvox
+//author: JSFX port for J. D., from SunVox library source psynths_flanger.cpp
+//
+// Port of the SunVox "Flanger" module (SunVox library (c) 2007-2025 Alexander Zolotov, WarmPlace.ru, MIT licence -
+// see the notice at the end of this file).
+//
+// A single delay line per channel of 1/64 s (srate / 64 frames, 689 at 44.1 kHz) with linear interpolation and feedback;
+// Delay 8..1000 is a position in that line (delay / 1024 of the line, 3.05 ms at the default 200). The delay time follows
+// the LFO (LFO freq / LFO amp / waveform "hsin" = half sine from SunVox's table, "sin" = full sine table) through a slew of
+// "Response" (how fast the current delay moves to the target: delay units per frame in 19-bit fixed point; Response 0 freezes it).
+// Output = delayed x Wet + input x Dry; the delay line is fed with input + delayed x Feedback.
+// LFO freq units: Hz*0.05 (200 steps/s, 4096 per cycle), ms (period), Hz, tick (period in song ticks), line, line/2, line/3.
+// The tick / line units need the song speed: SunVox sends BPM (tick = 60 / (24 x BPM) s) and ticks per line; here BPM is the
+// host tempo (REAPER) or the manual Tempo slider, and Ticks per line is a slider (SunVox default 6). "Set LFO phase" sets the
+// LFO phase whenever it is changed, and again on every MIDI note-on (the module is a note receiver: a note restarts the LFO).
+// All integer maths (fixed-point delay, LFO pointer, tick counter) is exact; with Precision "bit-exact" every float32 operation
+// is emulated too and the result is bit-identical to the official SunVox x86_64 library (tests/run_tests_flanger.py).
+// Not emulated: SunVox's inaudible denormal dither (+-1.35e-20 added to the feedback path) and the "module stays idle until the
+// first non-silent input" rule (here the LFO runs from the start). Extensions that are NOT in SunVox: Tempo, Ticks per line,
+// Precision (bit-exact / fast).
+// The GUI (@gfx 640 400, resizable, HiDPI) edits the hidden sliders; the display shows the LFO sweep, its live position and the delay.
+
+slider1:sv_dry=256<0,256,1>-Dry
+slider2:sv_wet=128<0,256,1>-Wet
+slider3:sv_fb=128<0,256,1>-Feedback
+slider4:sv_delay=200<8,1000,1>-Delay
+slider5:sv_resp=2<0,256,1>-Response
+slider6:sv_lfof=8<0,512,1>-LFO freq
+slider7:sv_lfoa=32<0,256,1>-LFO amp
+slider8:sv_lfow=0<0,1,1{hsin,sin}>-LFO waveform
+slider9:sv_lfop=0<0,256,1>-Set LFO phase
+slider10:sv_lfou=0<0,6,1{Hz*0.05,ms,Hz,tick,line,line/2,line/3}>-LFO freq unit
+slider11:sv_bpm=0<0,400,1>-Tempo
+slider12:sv_tpl=6<1,31,1>-Ticks per line
+slider13:sv_prec=0<0,1,1{bit-exact (float32 as SunVox),fast (double)}>-Precision
+
+in_pin:left input
+in_pin:right input
+out_pin:left output
+out_pin:right output
+
+import sunvox_lib/sv_common.jsfx-inc
+import sunvox_lib/sv_tables.jsfx-inc
+
+@init
+sr_i = floor(srate + 0.5);
+fl_bs = floor(sr_i / 64);                   // buf_size = sampling_freq / 64
+BL = 0; BR = fl_bs + 8; TAB = BR + fl_bs + 8;
+UI = TAB + 256;
+UV = UI; UMIN = UI + 32; UMAX = UI + 64; UDEF = UI + 96; UST = UI + 128; UT = UI + 160; UL = UI + 192; UF = UI + 224;
+UX = UI + 256;                              // live values for the panel: [0] LFO position 0..1, [1] target delay, [2] current delay, [3] bpm
+fl_nro = UX + 16;                           // pending note-on offsets of this block (16)
+sv_memtop = UX + 32;
+freembuf(sv_memtop);
+memset(0, 0, sv_memtop);
+sv_fill_hsin_tab(TAB);
+fl_bp = 0; fl_fd = 200 * 524288; fl_tc = 0; fl_vp = 0; fl_cur = 200;
+fl_tickd = floor(floor(sr_i * 60 * 256 / 125) / 24); fl_tpl = 6; fl_bpm = 125;   // data->tick_size / ticks_per_line (PS_CMD_SPEED_CHANGED)
+fl_first = 1; fl_prev_p = -1; fl_bpos = 0; fl_nrs = 0; fl_nri = 0;
+fl_step = 0;
+UMIN[1]=0;UMAX[1]=256;UDEF[1]=256;UST[1]=4;UL[1]=0;UF[1]=0;
+UMIN[2]=0;UMAX[2]=256;UDEF[2]=128;UST[2]=4;UL[2]=0;UF[2]=0;
+UMIN[3]=0;UMAX[3]=256;UDEF[3]=128;UST[3]=4;UL[3]=0;UF[3]=0;
+UMIN[4]=8;UMAX[4]=1000;UDEF[4]=200;UST[4]=5;UL[4]=0;UF[4]=0;
+UMIN[5]=0;UMAX[5]=256;UDEF[5]=2;UST[5]=1;UL[5]=0;UF[5]=0;
+UMIN[6]=0;UMAX[6]=512;UDEF[6]=8;UST[6]=1;UL[6]=0;UF[6]=6;
+UMIN[7]=0;UMAX[7]=256;UDEF[7]=32;UST[7]=2;UL[7]=0;UF[7]=0;
+UMIN[8]=0;UMAX[8]=1;UDEF[8]=0;UST[8]=1;UL[8]=1;UF[8]=0;
+UMIN[9]=0;UMAX[9]=256;UDEF[9]=0;UST[9]=2;UL[9]=0;UF[9]=0;
+UMIN[10]=0;UMAX[10]=6;UDEF[10]=0;UST[10]=1;UL[10]=2;UF[10]=0;
+UMIN[11]=0;UMAX[11]=400;UDEF[11]=0;UST[11]=1;UL[11]=0;UF[11]=7;
+UMIN[12]=1;UMAX[12]=31;UDEF[12]=6;UST[12]=1;UL[12]=0;UF[12]=0;
+UMIN[13]=0;UMAX[13]=1;UDEF[13]=0;UST[13]=1;UL[13]=3;UF[13]=0;
+ui_sc = 1; ui_lastid = 0; ui_act = 0; ui_drag = 0; ui_hold = 0; ui_touch_n = 0; ui_commit = 0;
+gfx_ext_retina = 1;
+
+function fl_w32(x) ( x - floor((x + 2147483648) / 4294967296) * 4294967296; );   // wrap to a signed 32-bit int (C int overflow)
+
+// PS_CMD_SET_GLOBAL_CONTROLLER ctl 8 (Set LFO phase): ctl_val = phase << 7
+function fl_setphase() local(v, u, a)
+(
+  v = ctl_lfop * 128; u = ctl_lfou; a = floor(v / 32);
+  u == 0 ? ( fl_vp = floor(v / 8) % 4096; ) :
+  u < 3 ? ( fl_vp = sv_idiv(a * 512000, 1024); ) :
+  u == 3 ? ( fl_vp = sv_idiv(fl_w32(a * fl_tickd), 1024) * 512; ) :
+  ( fl_vp = sv_idiv(fl_w32(a * floor(fl_w32(fl_tickd * fl_tpl) / 8)), 1024) * 512; );
+);
+
+// vib_value before the amplitude: waveform 0 = "hsin" (table[vp/2] * 2 - 256), 1 = "sin" (+table / -table); vp 0..511
+function fl_wave(wv, vp) ( wv == 0 ? TAB[floor(vp / 2)] * 2 - 256 : vp < 256 ? TAB[vp] : -TAB[vp - 256]; );
+// target delay for LFO position vp (0..511)
+function fl_target(vp) local(d, amp, v)
+(
+  amp = ctl_lfoa; d = ctl_delay;
+  v = sv_idiv(fl_wave(ctl_lfow, vp) * amp, 256);
+  d - amp < 8 ? d = 8 + amp;
+  d + amp > 1000 ? d = 1000 - amp;
+  d + v;
+);
+function fl_vibptr() local(u, dv)
+(
+  u = ctl_lfou;
+  u == 0 ? floor(fl_vp / 8) % 512 :
+  u < 3 ? floor(fl_vp / 1000) % 512 :
+  u == 3 ? floor(fl_vp / fl_tickd) % 512 :
+  ( dv = floor(fl_w32(fl_tickd * fl_tpl) / 8); dv > 0 ? floor(fl_vp / dv) % 512 : 0; );
+);
+
+function fl_tempo()
+(
+  fl_bpm = ctl_bpm > 0 ? ctl_bpm : max(20, min(999, floor(tempo + 0.5)));
+  fl_tickd = floor(floor(sr_i * 60 * 256 / fl_bpm) / 24);   // PSYNTH_TICK_SIZE
+  fl_tpl = ctl_tpl;
+);
+
+// one LFO tick (end of a render segment): advance the LFO pointer, wrap the tick counter, new target delay
+function fl_tickup()
+(
+  fl_u = ctl_lfou; fl_f = ctl_lfof;
+  fl_u == 0 ? ( fl_vp = (fl_vp + fl_f) % 4096; ) :
+  fl_u == 1 ? ( fl_f > 0 ? ( fl_vp = (fl_vp + floor(512000 / fl_f)) % 512000; ); ) :
+  fl_u == 2 ? ( fl_vp = (fl_vp + fl_f * 512) % 512000; ) :
+  fl_u == 3 ? (
+    fl_f > 0 ? (
+      fl_md = sv_u32(fl_tickd * 512);
+      fl_vp += floor(fl_tick * 512 / fl_f); fl_md > 0 ? fl_vp = fl_vp % fl_md;
+    );
+  ) : (
+    fl_f > 0 ? (
+      fl_md = sv_u32(floor(fl_w32(fl_tickd * fl_tpl) / 8) * 512);
+      fl_vp += floor(floor(floor(fl_tick / 8) * 512) / fl_f) * (fl_u - 3); fl_md > 0 ? fl_vp = fl_vp % fl_md;
+    );
+  );
+  fl_tc = fl_tc % fl_tick;
+  fl_cur = fl_target(fl_vibptr());
+);
+
+function ui_nm(id, s) (
+  id === 1 ? strcpy(s, "Dry") :
+  id === 2 ? strcpy(s, "Wet") :
+  id === 3 ? strcpy(s, "Feedback") :
+  id === 4 ? strcpy(s, "Delay") :
+  id === 5 ? strcpy(s, "Response") :
+  id === 6 ? strcpy(s, "LFO freq") :
+  id === 7 ? strcpy(s, "LFO amp") :
+  id === 8 ? strcpy(s, "LFO waveform") :
+  id === 9 ? strcpy(s, "Set LFO phase") :
+  id === 10 ? strcpy(s, "LFO freq unit") :
+  id === 11 ? strcpy(s, "Tempo") :
+  id === 12 ? strcpy(s, "Ticks per line") :
+  id === 13 ? strcpy(s, "Precision") :
+  strcpy(s, "");
+);
+function ui_read() ( UV[1] = sv_dry; UV[2] = sv_wet; UV[3] = sv_fb; UV[4] = sv_delay; UV[5] = sv_resp; UV[6] = sv_lfof; UV[7] = sv_lfoa; UV[8] = sv_lfow; UV[9] = sv_lfop; UV[10] = sv_lfou; UV[11] = sv_bpm; UV[12] = sv_tpl; UV[13] = sv_prec; );
+function ui_write(id, v) (
+  id === 1 ? ( sv_dry = v );
+  id === 2 ? ( sv_wet = v );
+  id === 3 ? ( sv_fb = v );
+  id === 4 ? ( sv_delay = v );
+  id === 5 ? ( sv_resp = v );
+  id === 6 ? ( sv_lfof = v );
+  id === 7 ? ( sv_lfoa = v );
+  id === 8 ? ( sv_lfow = v );
+  id === 9 ? ( sv_lfop = v );
+  id === 10 ? ( sv_lfou = v );
+  id === 11 ? ( sv_bpm = v );
+  id === 12 ? ( sv_tpl = v );
+  id === 13 ? ( sv_prec = v );
+);
+function ui_notify(id, e) (   // slider_automate(var) = touch / change, (var, 1) = end touch
+  id === 1 ? ( e ? slider_automate(sv_dry, 1) : slider_automate(sv_dry) );
+  id === 2 ? ( e ? slider_automate(sv_wet, 1) : slider_automate(sv_wet) );
+  id === 3 ? ( e ? slider_automate(sv_fb, 1) : slider_automate(sv_fb) );
+  id === 4 ? ( e ? slider_automate(sv_delay, 1) : slider_automate(sv_delay) );
+  id === 5 ? ( e ? slider_automate(sv_resp, 1) : slider_automate(sv_resp) );
+  id === 6 ? ( e ? slider_automate(sv_lfof, 1) : slider_automate(sv_lfof) );
+  id === 7 ? ( e ? slider_automate(sv_lfoa, 1) : slider_automate(sv_lfoa) );
+  id === 8 ? ( e ? slider_automate(sv_lfow, 1) : slider_automate(sv_lfow) );
+  id === 9 ? ( e ? slider_automate(sv_lfop, 1) : slider_automate(sv_lfop) );
+  id === 10 ? ( e ? slider_automate(sv_lfou, 1) : slider_automate(sv_lfou) );
+  id === 11 ? ( e ? slider_automate(sv_bpm, 1) : slider_automate(sv_bpm) );
+  id === 12 ? ( e ? slider_automate(sv_tpl, 1) : slider_automate(sv_tpl) );
+  id === 13 ? ( e ? slider_automate(sv_prec, 1) : slider_automate(sv_prec) );
+);
+function ui_chg(id) ( id === 1 ? sliderchange(sv_dry); id === 2 ? sliderchange(sv_wet); id === 3 ? sliderchange(sv_fb); id === 4 ? sliderchange(sv_delay); id === 5 ? sliderchange(sv_resp); id === 6 ? sliderchange(sv_lfof); id === 7 ? sliderchange(sv_lfoa); id === 8 ? sliderchange(sv_lfow); id === 9 ? sliderchange(sv_lfop); id === 10 ? sliderchange(sv_lfou); id === 11 ? sliderchange(sv_bpm); id === 12 ? sliderchange(sv_tpl); id === 13 ? sliderchange(sv_prec); );
+function ui_desc(id, s) (
+  id === 1 ? strcpy(s, "Dry: level of the unprocessed input (0-256, 256 = full)") :
+  id === 2 ? strcpy(s, "Wet: level of the delayed (flanged) signal (0-256, default 128)") :
+  id === 3 ? strcpy(s, "Feedback: how much of the delayed signal is fed back into the delay line (0-256); more = stronger, ringing notches") :
+  id === 4 ? strcpy(s, "Delay: centre of the delay sweep, 8-1000 = position in a 1/64 s line (1000 = 15.3 ms, default 200 = 3 ms)") :
+  id === 5 ? strcpy(s, "Response: how fast the current delay moves to the LFO target (0 = frozen, small = smooth, 256 = instant)") :
+  id === 6 ? strcpy(s, "LFO freq: speed of the sweep, in the unit chosen by LFO freq unit (0 = stopped for the ms / tick / line units)") :
+  id === 7 ? strcpy(s, "LFO amp: depth of the sweep in delay units (0-256); the centre is moved so that the sweep stays inside 8-1000") :
+  id === 8 ? strcpy(s, "LFO waveform: hsin = half sine (always positive, smooth), sin = full sine around the Delay value") :
+  id === 9 ? strcpy(s, "Set LFO phase: moving it sets the LFO phase (0-256 = one cycle); every MIDI note-on restarts the LFO at this phase") :
+  id === 10 ? strcpy(s, "LFO freq unit: Hz*0.05 (steps of 0.049 Hz), ms (period), Hz, tick / line / line/2 / line/3 (period in song ticks / lines)") :
+  id === 11 ? strcpy(s, "Tempo (not in SunVox): BPM for the tick / line units; 0 = follow the host tempo (SunVox uses the song BPM, default 125)") :
+  id === 12 ? strcpy(s, "Ticks per line (not in SunVox): the song speed for the line units (SunVox default 6)") :
+  id === 13 ? strcpy(s, "Precision (not in SunVox): bit-exact emulates every float32 operation (identical to SunVox); fast uses doubles (~1e-7 off, less CPU)") :
+  strcpy(s, "");
+);
+function ui_lbl(set, v, s) (
+  set === 1 && v === 0 ? strcpy(s, "hsin");
+  set === 1 && v === 1 ? strcpy(s, "sin");
+  set === 2 && v === 0 ? strcpy(s, "Hz*0.05");
+  set === 2 && v === 1 ? strcpy(s, "ms");
+  set === 2 && v === 2 ? strcpy(s, "Hz");
+  set === 2 && v === 3 ? strcpy(s, "tick");
+  set === 2 && v === 4 ? strcpy(s, "line");
+  set === 2 && v === 5 ? strcpy(s, "line/2");
+  set === 2 && v === 6 ? strcpy(s, "line/3");
+  set === 3 && v === 0 ? strcpy(s, "bit-exact");
+  set === 3 && v === 1 ? strcpy(s, "fast");
+);
+
+// ======================================================================================================
+// Custom UI (@gfx) of the Flanger port. All 13 sliders are hidden in REAPER's default panel; this panel edits them instead.
+// Slider access is by SLIDER NUMBER through the generated functions ui_read / ui_write / ui_notify / ui_chg / ui_lbl /
+// ui_desc / ui_nm and the metadata arrays (min, max, default, wheel step, label set, display format).
+// Editing protocol (as FMX / Vocal Filter / FFT): every change writes the slider, calls slider_automate() (automation /
+// touch recording) and asks @block to apply it (ui_commit: the sound follows the drag live); at the end of the gesture
+// (mouse release, or 0.4 s after the last wheel step) the touch ends, the host gets sliderchange() and one undo point.
+// Display: the LFO sweep (target delay over one cycle, computed here from the slider values and SunVox's tables), the live LFO position and
+// current delay (written by the audio code into UX, only READ here) and a text readout of the delay in ms, the LFO rate / period and the first notch.
+// Layout (logical 640 x 400, scaled by ui_sc, nothing leaves the window): title bar, displays, three sections of control cells, status line with hover help.
+// ======================================================================================================
+function ui_px(v) ( max(0, floor(v * ui_sc + 0.5)); );
+function ui_fill(x, y, w, h) local(x0, y0)
+(
+  x0 = ui_px(x); y0 = ui_px(y);
+  gfx_rect(x0, y0, max(1, ui_px(x + w) - x0), max(1, ui_px(y + h) - y0));
+);
+function ui_col(r, g, b) ( gfx_set(r / 255, g / 255, b / 255, 1); );
+function ui_cola(r, g, b, a) ( gfx_set(r / 255, g / 255, b / 255, a); );
+// text in a logical rectangle; fl: 1 = centre, 2 = right, 4 = vertical centre (gfx_drawstr flags)
+function ui_text(s, x, y, w, h, fl) ( gfx_x = ui_px(x); gfx_y = ui_px(y); gfx_drawstr(s, fl, ui_px(x + w), ui_px(y + h)); );
+// formant colours F1..F5
+function ui_fcol(a, al) (
+  a === 0 ? gfx_set(1, 0.62, 0.24, al) : a === 1 ? gfx_set(0.95, 0.82, 0.28, al) : a === 2 ? gfx_set(0.40, 0.85, 0.55, al) :
+  a === 3 ? gfx_set(0.28, 0.73, 0.92, al) : gfx_set(0.72, 0.52, 0.96, al);
+);
+
+// ---- edit lifecycle
+function ui_edit_begin() ( ui_drag = 1; ui_hold = 0; );
+function ui_edit_set(id, nv)
+(
+  nv = floor(nv + 0.5);
+  nv < UMIN[id] ? ( nv = UMIN[id] );
+  nv > UMAX[id] ? ( nv = UMAX[id] );
+  nv !== floor(UV[id] + 0.5) ? (
+    ui_write(id, nv); UV[id] = nv;
+    ui_notify(id, 0);                           // slider_automate(): records automation / touch
+    UT[id] === 0 ? ( UT[id] = 1; ui_touch_n += 1; );
+    ui_commit = 1;                              // @block applies it (live)
+  );
+);
+function ui_edit_end() local(i)
+(
+  ui_drag = 0; ui_hold = 0;
+  ui_touch_n > 0 ? (
+    i = 1;
+    loop(13,
+      UT[i] ? ( ui_notify(i, 1); ui_chg(i); UT[i] = 0; );   // end touch, then sliderchange()
+      i += 1;
+    );
+    ui_touch_n = 0;
+    ui_commit = 1;
+    sliderchange(-1);                           // new undo point
+  );
+);
+function ui_set1(id, nv) ( ui_edit_begin(); ui_edit_set(id, nv); ui_edit_end(); );
+
+// ---- right-click menus (enum: pick a value; numeric: reset / min / max)
+function ui_menu(id, v) local(mn, mx, i, r)
+(
+  mn = UMIN[id]; mx = UMAX[id];
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  UL[id] > 0 ? (
+    strcpy(#ui_m, "");
+    i = mn;
+    while (i <= mx) (
+      i === v ? strcat(#ui_m, "!");
+      ui_lbl(UL[id], i - mn, #ui_t);
+      strcat(#ui_m, #ui_t);
+      i < mx ? strcat(#ui_m, "|");
+      i += 1;
+    );
+    r = gfx_showmenu(#ui_m);
+    r > 0 ? ui_set1(id, mn + r - 1);
+  ) : (
+    strcpy(#ui_m, "Reset to default|Minimum|Maximum");
+    r = gfx_showmenu(#ui_m);
+    r === 1 ? ui_set1(id, UDEF[id]) :
+    r === 2 ? ui_set1(id, mn) :
+    r === 3 ? ui_set1(id, mx);
+  );
+  ui_ignore = 1;                                // swallow the mouse-up that closed the menu
+);
+
+function ui_valstr(id, v, s) local(u)
+(
+  UL[id] > 0 ? ui_lbl(UL[id], v - UMIN[id], s) :
+  UF[id] === 6 ? (
+    u = floor(UV[10] + 0.5);
+    u === 0 ? sprintf(s, "%d (%.2f Hz)", v, v * 200 / 4096) :
+    u === 1 ? ( v > 0 ? sprintf(s, "%d ms", v) : sprintf(s, "0 (stopped)") ) :
+    u === 2 ? sprintf(s, "%d Hz", v) :
+    u === 3 ? sprintf(s, "%d tick", v) : u === 4 ? sprintf(s, "%d line", v) : u === 5 ? sprintf(s, "%d line/2", v) : sprintf(s, "%d line/3", v);
+  ) :
+  UF[id] === 7 ? ( v > 0 ? sprintf(s, "%d BPM", v) : sprintf(s, "host (%d BPM)", UX[3]) ) :
+  sprintf(s, "%d", v);
+);
+
+// ---- one editable cell. bar = 1: tinted fill proportional to the value.
+//   drag (up / right = more; Shift or Ctrl = fine /10; both = /100), wheel (Shift/Ctrl = 1 unit),
+//   double-click = default, right-click = menu; enum cells: click = next (Shift: previous), wheel steps.
+function ui_cell(id, x, y, w, h, bar) local(hov, v, mn, mx, rng, isenum, fw, nv, act, d)
+(
+  v = floor(UV[id] + 0.5); mn = UMIN[id]; mx = UMAX[id]; rng = mx - mn; isenum = UL[id] > 0;
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && (ui_act === 0 || ui_act === id) && !ui_ignore;
+  hov ? ( ui_hot = id );
+  hov && ui_lpress ? (
+    (ui_lastid === id && ui_now - ui_lastt < 0.35) ? (
+      ui_lastid = 0;
+      ui_set1(id, UDEF[id]);                    // double-click: default
+    ) : (
+      ui_lastid = id; ui_lastt = ui_now;
+      isenum ? (
+        nv = v + (ui_shift ? -1 : 1);
+        nv > mx ? ( nv = mn ) : nv < mn ? ( nv = mx );
+        ui_set1(id, nv);
+      ) : (
+        ui_act = id; ui_v0 = v; ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; ui_edit_begin();
+      );
+    );
+  );
+  hov && ui_rpress ? ui_menu(id, v);
+  ui_act === id && ui_l ? (
+    ui_fine !== ui_m0 ? ( ui_v0 = floor(UV[id] + 0.5); ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; );
+    fw = (ui_shift && ui_ctrl) ? 0.01 : ui_fine ? 0.1 : 1;
+    ui_edit_set(id, ui_v0 + ((ui_mx - ui_x0) - (ui_my - ui_y0)) * rng / 250 * fw);
+  );
+  hov && mouse_wheel !== 0 && ui_act === 0 ? (
+    ui_edit_begin();
+    d = mouse_wheel > 0 ? 1 : -1;
+    ui_edit_set(id, floor(UV[id] + 0.5) + d * ((isenum || ui_fine) ? 1 : UST[id]));
+    ui_hold = ui_now + 0.4;                     // end of wheel gesture
+    mouse_wheel = 0;
+  );
+  act = ui_act === id;
+  v = floor(UV[id] + 0.5);
+  act ? ui_col(78, 98, 124) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  (bar && rng > 0) ? (
+    gfx_set(0.20, 0.50, 0.85, 0.50);
+    ui_fill(x, y, w * (v - mn) / rng, h);
+  );
+  ui_valstr(id, v, #ui_s);
+  ui_dim ? ui_col(125, 137, 150) : ui_col(228, 234, 240);
+  ui_text(#ui_s, x, y, w, h, 5);
+);
+
+// ---- displays
+// LFO target delay for position vp (0..511) from the slider values (same maths as the audio code)
+function ui_tgt(vp) local(d, amp, w, v)
+(
+  amp = UV[7]; d = UV[4]; w = vp < 256 ? TAB[vp] : -TAB[vp - 256];
+  UV[8] < 0.5 ? w = TAB[floor(vp / 2)] * 2 - 256;
+  v = ((w * amp) / 256) | 0;
+  d - amp < 8 ? d = 8 + amp;
+  d + amp > 1000 ? d = 1000 - amp;
+  d + v;
+);
+function ui_ms(d) ( d * floor(srate / 64) / srate / 1024 * 1000; );    // delay units -> ms
+// seconds per LFO cycle for the current unit (0 = stopped)
+function ui_period() local(u, f, tk)
+(
+  u = floor(UV[10] + 0.5); f = UV[6]; tk = 60 / (24 * max(1, UX[3]));      // seconds per song tick
+  f <= 0 ? 0 :
+  u === 0 ? 4096 / (f * 200) : u === 1 ? f / 1000 : u === 2 ? 1 / f : u === 3 ? f * tk : f * UV[12] * tk / (u - 3);
+);
+function ui_lfo(x, y, w, h) local(px, pw, py, ph, k, vp, dv, mn, mx, xx, yy, hov, per, ms0, ms1, fnotch)
+(
+  ui_col(15, 20, 27); ui_fill(x, y, w, h);
+  px = x + 28; pw = w - 36; py = y + 16; ph = h - 28;
+  // y grid: 0, 5, 10, 15 ms (the delay line is 15.6 ms long; delay value 1000 = 15.3 ms)
+  k = 0;
+  loop(4,
+    yy = py + ph - ph * (k * 5 * 1024 * srate / (floor(srate / 64) * 1000)) / 1000;
+    yy >= py ? ( ui_col(34, 44, 56); ui_fill(px, yy, pw, 1); gfx_setfont(2); ui_col(90, 104, 120); sprintf(#ui_t, "%d", k * 5); ui_text(#ui_t, x + 1, yy - 5, 24, 10, 2); );
+    k += 1;
+  );
+  mn = 100000; mx = -100000; k = 0;
+  loop(256,
+    vp = k * 2; dv = ui_tgt(vp); mn = min(mn, dv); mx = max(mx, dv);
+    gfx_set(0.20, 0.50, 0.85, 0.50);
+    ui_fill(px + pw * k / 256, py + ph - ph * dv / 1000, pw / 256 + 0.6, ph * dv / 1000);
+    gfx_set(0.45, 0.76, 1.00, 1.0);
+    ui_fill(px + pw * k / 256, py + ph - ph * dv / 1000, pw / 256 + 0.6, 1.5);
+    k += 1;
+  );
+  // live LFO position and the current (slewed) delay
+  ui_col(255, 166, 48); ui_fill(px + pw * UX[0], py, 1.5, ph);
+  ui_cola(255, 255, 255, 0.85); ui_fill(px, py + ph - ph * UX[2] / 1000, pw, 1);
+  gfx_setfont(2); ui_col(150, 163, 178); ui_text("LFO SWEEP: delay (ms) over one cycle", x + 6, y + 2, w - 12, 11, 0);
+  ui_col(255, 166, 48); ui_text("LFO position", x + w - 140, y + 2, 60, 11, 2);
+  ui_col(230, 235, 240); ui_text("current delay", x + w - 76, y + 2, 72, 11, 2);
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && ui_act === 0 && !ui_ignore;
+  hov ? ( ui_hot = 0; ui_hotx = 1; );
+  ui_dmn = mn; ui_dmx = mx;
+);
+function ui_info(x, y, w, h) local(per, d0, fn, hov, ms0, ms1)
+(
+  ui_col(15, 20, 27); ui_fill(x, y, w, h);
+  gfx_setfont(2); ui_col(150, 163, 178); ui_text("READOUT", x + 6, y + 2, w - 12, 11, 0);
+  gfx_setfont(1); ui_col(228, 234, 240);
+  d0 = ui_ms(UV[4]); ms0 = ui_ms(ui_dmn); ms1 = ui_ms(ui_dmx);
+  sprintf(#ui_t, "Delay %.2f ms", d0); ui_text(#ui_t, x + 8, y + 16, w - 16, 14, 0);
+  sprintf(#ui_t, "Sweep %.2f - %.2f ms", ms0, ms1); ui_text(#ui_t, x + 8, y + 32, w - 16, 14, 0);
+  per = ui_period();
+  per > 0 ? ( per >= 1 ? sprintf(#ui_t, "LFO %.2f Hz (%.2f s)", 1 / per, per) : sprintf(#ui_t, "LFO %.2f Hz (%.0f ms)", 1 / per, per * 1000); ) : sprintf(#ui_t, "LFO stopped");
+  ui_text(#ui_t, x + 8, y + 48, w - 16, 14, 0);
+  fn = 1 / (2 * max(0.0001, d0 / 1000));
+  gfx_setfont(2); ui_col(150, 163, 178);
+  sprintf(#ui_t, "1st notch at the centre: %d Hz", fn); ui_text(#ui_t, x + 8, y + 68, w - 16, 12, 0);
+  UV[3] > 0 ? ( ui_text("(feedback adds peaks at 2x, 3x..)", x + 8, y + 80, w - 16, 12, 0); );
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && ui_act === 0 && !ui_ignore;
+  hov ? ( ui_hot = 0; ui_hotx = 2; );
+);
+function ui_sec(x, y, w, s) ( gfx_setfont(2); ui_col(255, 166, 48); ui_text(s, x, y, w, 11, 0); ui_col(48, 60, 76); ui_fill(x, y + 11, w, 1); );
+// one control: label above, cell below
+function ui_ctl(id, x, y, w, bar) ( gfx_setfont(2); ui_col(125, 137, 150); ui_nm(id, #ui_t); ui_text(#ui_t, x, y, w, 11, 4); gfx_setfont(1); ui_cell(id, x, y + 11, w, 22, bar); );
+
+// ---- the panel
+function ui_frame() local(gap, cw, fy, ncl, rw)
+(
+  gfx_getchar();                                // flush keys; makes mouse_cap carry Shift / Ctrl without a click
+  ui_now = time_precise();
+  ui_sc = max(0.5, min(gfx_w / 640, gfx_h / 400));
+  ui_lw = gfx_w / ui_sc; ui_lh = gfx_h / ui_sc;
+  ui_mx = mouse_x / ui_sc; ui_my = mouse_y / ui_sc;
+  ui_l = (mouse_cap & 1) !== 0; ui_r = (mouse_cap & 2) !== 0;
+  ui_shift = (mouse_cap & 8) !== 0; ui_ctrl = (mouse_cap & 4) !== 0;
+  ui_fine = (ui_shift || ui_ctrl) ? 1 : 0;
+  (!ui_l && !ui_r) ? ( ui_ignore = 0 );
+  ui_lpress = ui_l && !ui_pl && !ui_ignore;
+  ui_rpress = ui_r && !ui_pr && !ui_ignore;
+  ui_hot = 0; ui_hotx = 0; ui_dim = 0;
+  ui_read();
+
+  gfx_clear = 22 + 28 * 256 + 36 * 65536;
+  ncl = ui_px(12);
+  ncl !== ui_fs_last ? (
+    gfx_setfont(1, "Arial", ncl);
+    gfx_setfont(2, "Arial", ui_px(10.5));
+    gfx_setfont(3, "Arial", ui_px(14), 'b');
+    ui_fs_last = ncl;
+  );
+  fy = ui_lh - 22;
+
+  // title bar
+  ui_col(30, 38, 50); ui_fill(0, 0, ui_lw, 24);
+  ui_col(255, 166, 48); ui_fill(0, 24, ui_lw, 1);
+  gfx_setfont(3); ui_col(236, 240, 244); ui_text("SunVox Flanger (port)", 10, 0, 320, 24, 4);
+  gfx_setfont(2); ui_col(125, 137, 150);
+  sprintf(#ui_s, "SunVox Flanger | %s | %d Hz", UV[13] < 0.5 ? "bit-exact" : "fast", floor(srate + 0.5));
+  ui_text(#ui_s, ui_lw - 400, 0, 390, 24, 6);
+
+  // displays
+  rw = (ui_lw - 20 - 8);
+  ui_lfo(10, 30, rw * 0.66, 120);
+  ui_info(10 + rw * 0.66 + 8, 30, rw * 0.34, 120);
+
+  gap = 6; cw = (ui_lw - 20 - 5 * gap) / 6;
+  ui_sec(10, 158, ui_lw - 20, "MIX / DELAY (SunVox)");
+  ui_ctl(1, 10, 170, cw, 1); ui_ctl(2, 10 + (cw + gap), 170, cw, 1); ui_ctl(3, 10 + 2 * (cw + gap), 170, cw, 1);
+  ui_ctl(4, 10 + 3 * (cw + gap), 170, cw, 1); ui_ctl(5, 10 + 4 * (cw + gap), 170, cw, 1);
+  ui_sec(10, 214, ui_lw - 20, "LFO (SunVox)");
+  ui_ctl(6, 10, 226, cw, 1); ui_ctl(7, 10 + (cw + gap), 226, cw, 1); ui_ctl(8, 10 + 2 * (cw + gap), 226, cw, 0);
+  ui_ctl(10, 10 + 3 * (cw + gap), 226, cw, 0); ui_ctl(9, 10 + 4 * (cw + gap), 226, cw, 1);
+  gfx_setfont(2); ui_col(125, 137, 150);
+  ui_text("Phase is also set", 10 + 5 * (cw + gap) - 2, 232, cw + 4, 12, 0);
+  ui_text("on every note-on", 10 + 5 * (cw + gap) - 2, 245, cw + 4, 12, 0);
+  ui_sec(10, 270, ui_lw - 20, "TEMPO UNITS / PRECISION (not in SunVox)");
+  ui_dim = floor(UV[10] + 0.5) < 3;
+  ui_ctl(11, 10, 282, cw, 1); ui_ctl(12, 10 + (cw + gap), 282, cw, 1);
+  ui_dim = 0;
+  ui_ctl(13, 10 + 2 * (cw + gap), 282, cw, 0);
+  gfx_setfont(2); ui_col(125, 137, 150);
+  ui_text("Tempo and Ticks per line only matter for the tick / line LFO units.", 10 + 3 * (cw + gap), 282, 3 * cw + 2 * gap, 12, 0);
+  ui_text("Bit-exact = same float32 results as SunVox; fast = doubles.", 10 + 3 * (cw + gap), 298, 3 * cw + 2 * gap, 12, 0);
+
+  // status line
+  ui_col(30, 38, 50); ui_fill(0, fy, ui_lw, 22);
+  gfx_setfont(2);
+  ui_hot ? ui_desc(ui_hot, #ui_s) :
+  ui_hotx === 1 ? strcpy(#ui_s, "LFO sweep: the delay target over one LFO cycle (blue), the live LFO position (orange line) and the slewed current delay (white line)") :
+  ui_hotx === 2 ? strcpy(#ui_s, "Readout: delay in ms (the line is 1/64 s long), the sweep range, the LFO rate and the first comb notch at the centre delay") :
+  strcpy(#ui_s, "");
+  (ui_hot !== 0 || ui_hotx !== 0) ? (
+    ui_col(190, 200, 210); ui_text(#ui_s, 10, fy, ui_lw - 20, 22, 4);
+  ) : (
+    ui_col(190, 200, 210); ui_text("Hover a control for help", 10, fy, ui_lw * 0.3, 22, 4);
+    ui_col(125, 137, 150);
+    ui_text("drag / wheel | Shift or Ctrl: fine | double-click: default | right-click: menu", ui_lw * 0.3, fy, ui_lw * 0.7 - 10, 22, 6);
+  );
+
+  // end of gestures
+  ui_act !== 0 && !ui_l ? ( ui_act = 0; ui_edit_end(); );
+  (ui_act === 0 && ui_hold > 0 && ui_now >= ui_hold) ? ui_edit_end();
+  ui_pl = ui_l; ui_pr = ui_r;
+  mouse_wheel = 0;
+);
+
+
+function fl_apply()
+(
+  ctl_dry = floor(sv_dry + 0.5); ctl_wet = floor(sv_wet + 0.5); ctl_fb = floor(sv_fb + 0.5);
+  ctl_delay = max(8, min(1000, floor(sv_delay + 0.5))); ctl_resp = max(0, min(256, floor(sv_resp + 0.5)));
+  ctl_lfof = max(0, min(512, floor(sv_lfof + 0.5))); ctl_lfoa = max(0, min(256, floor(sv_lfoa + 0.5)));
+  ctl_lfow = max(0, min(1, floor(sv_lfow + 0.5))); ctl_lfop = max(0, min(256, floor(sv_lfop + 0.5)));
+  ctl_lfou = max(0, min(6, floor(sv_lfou + 0.5)));
+  ctl_bpm = max(0, min(400, floor(sv_bpm + 0.5))); ctl_tpl = max(1, min(31, floor(sv_tpl + 0.5)));
+  sv_exact = sv_prec < 0.5;
+  fl_wetn = ctl_wet / 256; fl_dryn = ctl_dry / 256; fl_fbn = ctl_fb / 256;
+  // local tick size (frames x 256) per unit, and the delay slew step (RESP_PREC = 19)
+  fl_tick = ctl_lfou == 0 ? floor(sr_i / 200) * 256 : ctl_lfou < 3 ? floor(sr_i * 256 / 1000) : floor(sr_i * 256 / 200);
+  fl_step = (ctl_resp * 4) * floor(134217728 / sr_i);
+  fl_tempo();
+  fl_first ? (                                  // PS_CMD_SETUP_FINISHED: SET_PHASE + APPLY_CONTROLLERS
+    fl_first = 0; fl_fd = ctl_delay * 524288; fl_prev_p = ctl_lfop; fl_setphase(); fl_tc = 0;
+  ) : ctl_lfop != fl_prev_p ? ( fl_prev_p = ctl_lfop; fl_setphase(); );
+  fl_cur = fl_target(fl_vibptr());
+);
+
+@slider
+fl_apply();
+
+@block
+ui_commit ? ( ui_commit = 0; fl_apply(); );
+fl_tempo();
+// MIDI: a note-on restarts the LFO at "Set LFO phase" (SET_PHASE(0) on PS_CMD_NOTE_ON); all MIDI is passed through
+fl_nrs = 0; fl_nri = 0; fl_bpos = 0;
+while (midirecv(fl_mo, fl_m1, fl_m2)) (
+  (fl_m1 & 240) == 144 && floor(fl_m2 / 256) > 0 && fl_nrs < 16 ? ( fl_nro[fl_nrs] = fl_mo; fl_nrs += 1; );
+  midisend(fl_mo, fl_m1, fl_m2);
+);
+UX[0] = fl_vibptr() / 512; UX[1] = fl_cur; UX[2] = fl_fd / 524288; UX[3] = fl_bpm;
+
+@sample
+inL = sv_ftz(sv_f32(spl0)); inR = sv_ftz(sv_f32(spl1));
+fl_tc >= fl_tick ? fl_tickup();                     // after a unit change SunVox runs an empty segment and ticks first
+fl_nri < fl_nrs && fl_nro[fl_nri] <= fl_bpos ? (            // note-on: SET_PHASE(0)
+  while (fl_nri < fl_nrs && fl_nro[fl_nri] <= fl_bpos) ( fl_setphase(); fl_nri += 1; );
+  fl_cur = fl_target(fl_vibptr());
+);
+fl_bpos += 1;
+// read position: delay / 1024 of the line, 15-bit fraction
+fl_sfp = floor(fl_fd / 16384) * fl_bs;
+fl_sub = floor(fl_sfp / 32768);
+fl_c = fl_sfp - fl_sub * 32768;
+fl_p2 = fl_bp - fl_sub; fl_p2 < 0 ? fl_p2 += fl_bs;
+fl_p3 = fl_bp - (fl_sub + 1); fl_p3 < 0 ? fl_p3 += fl_bs;
+fl_w1 = 32768 - fl_c;
+// left
+fl_bv = sv_ftz(sv_f32(sv_f32(sv_f32(BL[fl_p2] * fl_w1) + sv_f32(BL[fl_p3] * fl_c)) / 32768));
+fl_oL = sv_f32(sv_f32(fl_bv * fl_wetn) + sv_f32(inL * fl_dryn));
+BL[fl_bp] = sv_f32(inL + sv_f32(fl_bv * fl_fbn));
+// right
+fl_bv = sv_ftz(sv_f32(sv_f32(sv_f32(BR[fl_p2] * fl_w1) + sv_f32(BR[fl_p3] * fl_c)) / 32768));
+fl_oR = sv_f32(sv_f32(fl_bv * fl_wetn) + sv_f32(inR * fl_dryn));
+BR[fl_bp] = sv_f32(inR + sv_f32(fl_bv * fl_fbn));
+spl0 = fl_oL; spl1 = fl_oR;
+fl_bp += 1; fl_bp >= fl_bs ? fl_bp = 0;
+// slew the current delay towards the LFO target (19-bit fixed point)
+fl_di = floor(fl_fd / 524288);
+fl_di > fl_cur ? (
+  fl_fd -= fl_step; floor(fl_fd / 524288) < fl_cur ? fl_fd = fl_cur * 524288;
+) : fl_di < fl_cur ? (
+  fl_fd += fl_step; floor(fl_fd / 524288) > fl_cur ? fl_fd = fl_cur * 524288;
+);
+// LFO tick
+fl_tc += 256;
+fl_tc >= fl_tick ? fl_tickup();
+
+@gfx 640 400
+ui_frame();
+// ---------------------------------------------------------------------------------------
+// SunVox library: Copyright (c) 2007-2025 Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+// and associated documentation files (the "Software"), to deal in the Software without
+// restriction, including without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions: The above copyright
+// notice and this permission notice shall be included in all copies or substantial portions of
+// the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+// PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+// LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+// Flanger extensions (Tempo, Ticks per line, Precision, note-on phase reset on MIDI, panel) are NOT part of SunVox.

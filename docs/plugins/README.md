@@ -11,6 +11,7 @@ Hidden sliders (a `-` at the start of the name) do not appear in REAPER's stock 
 | DrumSynth | [DrumSynth.md](DrumSynth.md) |
 | FFT | [FFT.md](FFT.md) |
 | Filter | [Filter.md](Filter.md) |
+| Flanger | [Flanger.md](Flanger.md) |
 | FM | [FM.md](FM.md) |
 | FMX (6-op) | [FMX.md](FMX.md) |
 | FMX 5-op classic | [FMX-5op.md](FMX-5op.md) |
