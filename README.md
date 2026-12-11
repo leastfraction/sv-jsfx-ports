@@ -2,11 +2,11 @@
 
 Unofficial [REAPER](https://www.reaper.fm/) JSFX (EEL2) ports of modules from the [SunVox](https://warmplace.ru/soft/sunvox/) developer library, plus a few extensions that are not in SunVox.
 
-**Version 0.1.0-beta.1.** This is a beta. Expect rough edges. See [Beta status and known limits](#beta-status-and-known-limits).
+**Version 0.1.0-beta.2.** This is a beta. Expect rough edges. See [Beta status and known limits](#beta-status-and-known-limits).
 
 This project is not affiliated with, endorsed by, or maintained by WarmPlace. SunVox is a trademark of its owner. The ports are derived from the SunVox library source, which is MIT, Copyright (c) 2007-2025 Alexander Zolotov, WarmPlace.ru. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
 
-Upcoming (as of 10-Dec-2026): port of the Flanger module, and its conversion to a new, full-blown Chorus module (the Flanger is fundamentally a chorus engine anyway); port of the Delay module, with graph-based interface and new features; more features for existing modules.
+Upcoming (as of 11-Dec-2026): conversion of the Flanger port to a new, full-blown Chorus module (the Flanger is fundamentally a chorus engine anyway); port of the Delay module, with graph-based interface and new features; more features for existing modules.
 
 ## Install
 
@@ -38,6 +38,7 @@ Parameters and controls: [docs/plugins](docs/plugins/README.md).
 | [Distortion](docs/plugins/Distortion.md) | SunVox Distortion (port) | `psynths_distortion.cpp` | Bit depth, sample-and-hold, eleven shaper types, then volume and noise. |
 | [DrumSynth](docs/plugins/DrumSynth.md) | SunVox DrumSynth (port) | `psynths_drumsynth.cpp` | MIDI drum instrument. Note class picks bass drum, hi-hat or snare; the octave picks the preset. Runs at 44100 Hz and resamples otherwise. Note-off is ignored. |
 | [FFT](docs/plugins/FFT.md) | SunVox FFT (port) | `psynths_fft.cpp` | FFT frequency transform: frame, forward FFT, a fixed chain of spectrum stages, inverse FFT, optional Hann overlap-add. Spectrum display. One deliberate default difference: SunVox starts in mono, this port starts in stereo. |
+| [Flanger](docs/plugins/Flanger.md) | SunVox Flanger (port) | `psynths_flanger.cpp` | One modulated delay line per channel with feedback. LFO with two waveforms and seven rate units, including tick and line units that follow the tempo. A MIDI note-on restarts the LFO. Tempo, ticks per line and precision are extensions. |
 | [Filter](docs/plugins/Filter.md) | SunVox Filter (port) | `psynths_filter.cpp` | Chamberlin state-variable filter (LP, HP, BP, notch), up to 48 dB, with an LFO. A MIDI note-on resets the LFO phase. |
 | [FM](docs/plugins/FM.md) | SunVox FM (port) | `psynths_fm.cpp` | Two-operator FM instrument. Modulator and carrier each have an ADSR. Runs at 44100 Hz and resamples otherwise. |
 | [FMX](docs/plugins/FMX.md) | SunVox FMX (port) | FMX, `psynths_fm2.cpp` (internal name fm2), plus `psynths_adsr.cpp` | Six-operator FM. SunVox's FMX has five operators; this build adds a sixth and a 32-entry DX-style algorithm picker, and De-click is on by default. Custom waveform, audio input to an operator, MIDI pitch bend. |
@@ -107,9 +108,15 @@ Panel render of the FFT module. The spectrum in this particular render is a demo
 
 Panel render of Generator on the drawn waveform, with the envelope picture and the control grid. The wave editor opens from the picture or from Edit.
 
+### Flanger
+
+![Flanger panel render, LFO sweep display and controls](images/flanger_ui_mock.png)
+
+Panel render of the Flanger (offline render of its `@gfx` code, not a REAPER screenshot). The display is the delay over one LFO cycle, with the live LFO position and the current delay marked.
+
 ## Beta status and known limits
 
-This is **0.1.0-beta.1**. The DSP was compared offline with the SunVox library (below). Some behaviour was also chased from REAPER use — the Reverb+ shimmer level, and clicks when FMX retriggers chords — and then measured in the offline harness. There is no full in-DAW regression suite. The panel images above are not pictures of REAPER.
+This is **0.1.0-beta.2**. The DSP was compared offline with the SunVox library (below). Some behaviour was also chased from REAPER use — the Reverb+ shimmer level, and clicks when FMX retriggers chords — and then measured in the offline harness. There is no full in-DAW regression suite. The panel images above are not pictures of REAPER.
 
 Limits that are real in this beta, taken from the plugin headers and [docs/NOTES.md](docs/NOTES.md):
 
@@ -159,6 +166,7 @@ Headline results from the files in `tests/`. A parenthetical count is how many c
 | Vocal Filter | 131 | 130 / 131 | 127 / 128 | [results_VocalFilter.md](tests/results_VocalFilter.md) |
 | FFT | 130 | 130 / 130 in source-order mode | 93 / 116 in official mode. Fast mode, the default, is not bit-exact (worst abs error about 1.8e-4) | [results_FFT.md](tests/results_FFT.md) |
 | Analog Generator | 135 | 135 / 135 | 119 / 119 | [results_AnalogGenerator.md](tests/results_AnalogGenerator.md) |
+| Flanger | 93 | 88 / 89 of the cases compared with the official library (the miss is a quirk of the reference driver; the official library agrees) | 89 / 89. The other 4 cases are at 22.05 / 32 kHz and match the strict build (4 / 4) | [results_Flanger.md](tests/results_Flanger.md) |
 
 `tests/results.md` still has an earlier Generator row of 31 cases, from before the drawn-wave cases. The 52-case file is the later one.
 
@@ -170,7 +178,7 @@ Why a case fails to match, when it does, is written up in [docs/NOTES.md](docs/N
 
 ```
 SunVox/                 copy this folder into REAPER's Effects directory
-  SunVox_*.jsfx         the fourteen plugins
+  SunVox_*.jsfx         the fifteen plugins
   sunvox_lib/           shared includes (must stay next to the plugins)
   FMXWaves/             example single-cycle waves
 variants/               FMX 5-op classic

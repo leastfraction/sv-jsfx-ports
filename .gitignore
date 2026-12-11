@@ -29,11 +29,14 @@ ref/svref_fft_strict
 ref/svref_fft_fast
 ref/svref_vocal_strict
 ref/svref_vocal_fast
+ref/svref_flanger_strict
+ref/svref_flanger_fast
 ref/official/svofficial
 ref/official/svofficial_fmx
 ref/official/svofficial_gen2
 ref/official/svofficial_fft
 ref/official/svofficial_vocal
+ref/official/svofficial_flanger
 ref/gen/
 ref/build/
 

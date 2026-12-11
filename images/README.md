@@ -15,3 +15,4 @@ The README uses these as the main views:
 | `vocalfilter_ui_mock.png` | Vocal Filter, tenor, vowel between u and o |
 | `fft_ui_mock.png` | FFT spectrum display and controls. The spectrum in this render is a demo draw, not a captured REAPER analysis |
 | `generator_ui_mock.png` | Generator with the drawn waveform editor closed and a drawn wave showing |
+| `flanger_ui_mock.png` | Flanger with the LFO sweep display, wet 160, feedback 190, delay 300, LFO unit line |

@@ -1,4 +1,4 @@
-# SunVox Generator, Filter, Distortion, Reverb, DrumSynth, SpectraVoice, FM, Pitch Shifter, WaveShaper, FMX, Vocal Filter, FFT, Analog Generator → JSFX (EEL2) ports
+# SunVox Generator, Filter, Distortion, Reverb, DrumSynth, SpectraVoice, FM, Pitch Shifter, WaveShaper, FMX, Vocal Filter, FFT, Analog Generator, Flanger → JSFX (EEL2) ports
 
 > Published with sv-jsfx-ports 0.1.0-beta.1. These are the development notes.
 > In this repository the installable plugins are in `SunVox/` (the notes below say `out/` and `jsfx-release/`), panel renders are in `images/`, and this file is `docs/NOTES.md`.
@@ -1288,3 +1288,43 @@ The shimmer chain is now: (limited tail x amount x 0.76 + dry send x amount x 3)
 **Phrase detection (no extra knobs):** a peak follower on the dry input (5 ms attack, same coefficient as the ducker; dedicated 20 ms release, not the duck-release slider) is compared to a fixed threshold of **−50 dBFS** (10^(−50/20) ≈ 0.003162). The input counts as silent once that envelope has stayed below the threshold for **350 ms**. When playing resumes after that gap, the swell phase resets to 0 and ramps to 1 over the fade time with a smoothstep S-curve `t²(3−2t)` (zero derivative at both ends). Continuous playing, and gaps shorter than 350 ms, do not retrigger; once the swell has reached 1 it stays there until the next real phrase. The first phrase after the plugin loads also fades in (the detector starts in the silent state).
 **Where it is applied:** the swell gain multiplies only the signal going into the pitch shifter (limited tail feed + dry send). Shimmer already in the comb tail, and already in the shifter delay, keeps ringing and is never cut off. At fade-in = 0 the multiply is skipped, so the audio path is bit-identical to v2. Fade-in alone does not force the extended path; with shimmer at 0 the original / v2 path is unchanged. Hold still mutes input + shimmer feedback into the combs (the freeze is intact; a phrase that starts during Hold will swell but cannot enter the frozen tail until Hold is released). Ducking stays on the wet output and is independent.
 **Tests (`python3 tests/test_reverbplus.py`):** fade 0 vs frozen v2 (`tests/baseline_reverbplus_v2/`): 6/6 bit-identical, including shimmer 50, +12&+7 with pre/mod/duck, shimmer 100, and a two-phrase input. Neutral extensions still bit-identical to `SunVox_Reverb.jsfx` (6/6 + first 2 s when extensions come on later). Two phrases (3 s / 600 ms gap / 3 s, fade 2 s, +12): early first phrase −35.7 dB vs fade 0 at the +12 band, first-phrase ramp ×8105, second onset −14.3 dB (retrigger), second-phrase ramp ×52.8. Continuous 6 s tone: +12 energy at 2.4 / 3.8 / 5.2 s within 0.0 dB (no retrigger). 100 ms gap: +2.2 dB just after the gap (no retrigger). Stability, fade 3 s + max shimmer + duck + hold toggle: finite, peak 5.03. Existing stab / shim suites still pass (shim numbers unchanged: Feedback 256 / 200 / 128 = +10.9 / +8.3 / +6.9 dB one octave up). CPU in the portable interpreter is essentially the same (neutral 2.1x, everything on 3.1x realtime).
+
+## Flanger (`SunVox_Flanger.jsfx`, "SunVox Flanger (port)", from `psynths_flanger.cpp`, added 2026-12-11)
+Sources: `tools/flanger_template.jsfx` + `tools/flanger_ui.eel` through `python3 tools/build_flanger.py` -> `SunVox/SunVox_Flanger.jsfx` (603 lines).
+Refs: `sh ref/build_flanger.sh` (set CXX to another C++ compiler if there is no g++) -> `ref/svref_flanger_strict`, `ref/svref_flanger_fast`,
+`ref/official/svofficial_flanger`. Tests: `python3 tests/run_tests_flanger.py` (-> `tests/results_Flanger.md/.csv`, `--quick`),
+`python3 tests/ui_test_flanger.py` (29 panel checks), mock-up `python3 tests/render_gfx_flanger.py OUT.png [--state demo|sync|default]` -> `images/flanger_ui_mock.png`.
+Effect with stereo in / out, MIDI passed through (a note-on also restarts the LFO, as in SunVox). Hidden sliders + an @gfx panel (640x400, resizable, HiDPI,
+slider_automate, one undo point per gesture), same conventions as the other ports.
+
+How the module works: one delay line per channel of srate/64 frames (689 at 44.1 kHz), linear interpolation (15-bit fraction); output = delayed x Wet + in x Dry;
+the line is fed with in + delayed x Feedback. The delay position (8..1000, units of line/1024) follows the LFO through a slew ("Response": delay units per frame
+in 19-bit fixed point; 0 freezes the delay). The LFO pointer, tick counter, phase and the unit conversions are exact integer maths copied from the source.
+
+| slider | var | range (default) | SunVox controller |
+|---|---|---|---|
+| 1 | `sv_dry` | 0..256 (256) | Dry |
+| 2 | `sv_wet` | 0..256 (128) | Wet |
+| 3 | `sv_fb` | 0..256 (128) | Feedback |
+| 4 | `sv_delay` | 8..1000 (200) | Delay |
+| 5 | `sv_resp` | 0..256 (2) | Response |
+| 6 | `sv_lfof` | 0..512 (8) | LFO freq |
+| 7 | `sv_lfoa` | 0..256 (32) | LFO amp |
+| 8 | `sv_lfow` | hsin / sin (hsin) | LFO waveform |
+| 9 | `sv_lfop` | 0..256 (0) | Set LFO phase (applied whenever the slider changes, and on every MIDI note-on) |
+| 10 | `sv_lfou` | Hz*0.05, ms, Hz, tick, line, line/2, line/3 (Hz*0.05) | LFO freq unit |
+| 11 | `sv_bpm` | 0..400 (0 = host tempo) | extension, not in SunVox |
+| 12 | `sv_tpl` | 1..31 (6) | extension, not in SunVox: ticks per line (SunVox default 6) |
+| 13 | `sv_prec` | bit-exact / fast (bit-exact) | extension: bit-exact emulates every float32 operation; fast uses doubles (max diff to SunVox 1.2e-7) |
+
+Deviations from SunVox: (1) the tick / line units need the song speed, which only exists inside SunVox: here BPM = host tempo (REAPER) or the Tempo slider, ticks per line = slider
+(tick = 60 / (24 x BPM) s; with 125 / 6 identical to a fresh SunVox project). (2) "Set LFO phase" is converted with the LFO unit that is current when it is applied, so when changing unit
+and phase together the unit is applied first. (3) The denormal dither SunVox adds in the feedback path (+-1.35e-20) is not emulated (inaudible; the test tones are not affected),
+and the "module idles until the first non-silent input" rule is not reproduced (the LFO runs from the start). (4) The official library renders sample rates below 44.1 kHz at 44.1 kHz, so
+at 22.05 / 32 kHz the JSFX (which runs at the real rate) is compared with the strict build of the unmodified source instead.
+
+Tests (`tests/results_Flanger.md`): 89 / 89 cases bit-identical to the official sunvox.so (all 7 units, both waveforms, phase, response 0 / slewing, delay changes mid-run, feedback up to 256, note-on restarts,
+BPM / ticks-per-line combinations, host tempo, mid-run unit changes, sample rates 44.1-192 kHz, block sizes) + 4 / 4 at 22.05 / 32 kHz against the strict build; strict build vs JSFX 88 / 89 on the
+official cases (the one difference is a quirk of the reference driver at a note-on, the official library agrees with the JSFX). JSFX-only checks: block-size independence (1 / 17 / 64 / 509 / 1024), MIDI
+pass-through, fast mode vs exact (max 1.2e-7). CPU (offline interpreter, one core): ~13x realtime for stereo 44.1 kHz in both precision modes (~7 % of a core interpreted; REAPER's JIT is several times faster).
+Re-run: `sh ref/build_flanger.sh; python3 tools/build_flanger.py; python3 tests/run_tests_flanger.py; python3 tests/ui_test_flanger.py`.

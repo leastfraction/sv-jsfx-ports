@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-beta.2
+
+Added Flanger port.
+
+- `SunVox/SunVox_Flanger.jsfx`, a port of the SunVox Flanger module, with a drawn panel. Tempo, ticks per line and precision are extensions.
+- Flanger tests, reference driver and build script (`tests/run_tests_flanger.py`, `tests/ui_test_flanger.py`, `ref/build_flanger.sh`), the generator in `tools/`, the plugin page `docs/plugins/Flanger.md`, and a panel render `images/flanger_ui_mock.png`.
+
 ## 0.1.0-beta.1
 
 First public beta.
