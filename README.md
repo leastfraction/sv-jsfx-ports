@@ -6,7 +6,7 @@ Unofficial [REAPER](https://www.reaper.fm/) JSFX (EEL2) ports of modules from th
 
 This project is not affiliated with, endorsed by, or maintained by WarmPlace. SunVox is a trademark of its owner. The ports are derived from the SunVox library source, which is MIT, Copyright (c) 2007-2025 Alexander Zolotov, WarmPlace.ru. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
 
-Upcoming (as of 11-Dec-2026): conversion of the Flanger port to a new, full-blown Chorus module (the Flanger is fundamentally a chorus engine anyway); port of the Delay module, with graph-based interface and new features; more features for existing modules.
+Upcoming (as of 11-Dec-2026): conversion of the Flanger port to a new (DONE), full-blown Chorus module (the Flanger is fundamentally a chorus engine anyway); port of the Delay module, with graph-based interface and new features; more features for existing modules.
 
 ## Install
 
