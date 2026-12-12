@@ -36,3 +36,11 @@ Flanger (`psynths_flanger.cpp`): `run_tests_flanger.py` (93 cases -> `results_Fl
 (`sh ref/build_flanger.sh`; it uses `${CXX:-g++}`, so `CXX=clang++` or a clang from zig works where g++ is missing), build the EEL2 runner
 (`sh tests/eel/build.sh`), then run `python3 tests/run_tests_flanger.py` and `python3 tests/ui_test_flanger.py`. The plugin itself is
 rebuilt with `python3 tools/build_flanger.py` from `tools/flanger_template.jsfx` and `tools/flanger_ui.eel`.
+
+Chorus (original module, `SunVox/SunVox_Chorus.jsfx`): `test_chorus.py` (25 behaviour checks -> `results_Chorus.md`), `ui_test_chorus.py`
+(29 panel checks), `test_chorus_restart.py` (10 checks of the "Restart on note" toggle and the restart crossfade, compared with the
+previous build in `baseline_chorus_v1/` -> `results_Chorus_restart.md`), `render_gfx_chorus.py` (offline render of the panel;
+`--state demo|juno1|i2|manual|default`). They need `tests/eel/jsfx_run` and `tests/eel/gfx_run` from `tests/eel/build.sh`, not the SunVox C
+library. The tempo-sync checks use the runner's `play 0|1 [beat0]` spec line (transport state and song position). The plugin is rebuilt
+with `python3 tools/build_chorus.py [OUT]` from `tools/chorus_template.jsfx`, `tools/chorus_ui.eel` and `tools/chorus_footer.txt`
+(default output `SunVox/SunVox_Chorus.jsfx`).

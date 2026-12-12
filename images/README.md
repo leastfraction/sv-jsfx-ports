@@ -16,3 +16,4 @@ The README uses these as the main views:
 | `fft_ui_mock.png` | FFT spectrum display and controls. The spectrum in this render is a demo draw, not a captured REAPER analysis |
 | `generator_ui_mock.png` | Generator with the drawn waveform editor closed and a drawn wave showing |
 | `flanger_ui_mock.png` | Flanger with the LFO sweep display, wet 160, feedback 190, delay 300, LFO unit line |
+| `chorus_ui_mock.png` | Chorus (original), Ensemble mode, three voices |
