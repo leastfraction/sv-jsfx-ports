@@ -1,0 +1,267 @@
+desc:SunVox Chorus (original)
+tags:chorus ensemble bbd sunvox original
+//author: Jason Donnelly (leastfraction)
+//
+// SunVox Chorus - an ORIGINAL module (not a port of a SunVox module): an analog-BBD-style ensemble chorus in the spirit of
+// late-80s Roland BBD choruses (Juno / JX). It is built on the skeleton of the SunVox Flanger port in this collection
+// (slider conventions, LFO rate units, tempo sync, Set LFO phase, Response smoothing, panel), but its DSP is new.
+// No third-party code; the published Juno figures (rates, delays) were used as ideas only.
+//
+// Signal path: the stereo input is summed to mono for the "BBD": 4-pole low-pass (anti-alias style) -> optional compressor
+// half of a compander -> gentle soft saturation -> delay line. 2 or 3 voices read that line with 4-point cubic (Catmull-Rom)
+// interpolation; each voice's delay = base + sweep x slow LFO + vibrato x fast LFO, with the voices' LFOs spread in phase
+// (2 voices: 180 deg slow / 90 deg fast, 3 voices: 120 deg). Voice sum -> optional faint hiss -> 4-pole low-pass
+// (reconstruction style) -> expander half of the compander -> wet high-pass. Output: L = dry L + wet, R = dry R - wet,
+// so L + R contains no wet signal at all (mono-compatible). No feedback.
+// Depth is tapered (4 x d^2: 50 % = the mode's nominal values) and the total pitch deviation is soft-capped at about 21 cents,
+// so high settings never get seasick; below 25 % the wet signal also fades out, so low settings are barely there.
+// Modes: Manual (the knobs), I, II, I+II (slow sweep + fast shimmer) and Ensemble (3 voices, 120 deg).
+// DSP state and maths are plain doubles, integer-free and deterministic (seeded noise), separated from the panel code
+// (functions ch_*; the panel ui_* only reads sliders and the UX[] live values). See NOTES.md for the C-port mapping.
+// The GUI (@gfx 640 400, resizable, HiDPI) edits the hidden sliders; the display shows every voice's delay tap moving.
+
+//@@SLIDERS@@
+
+in_pin:left input
+in_pin:right input
+out_pin:left output
+out_pin:right output
+
+@init
+// ---------------- memory
+ch_n = 1024; while (ch_n < 0.065 * srate + 16) ( ch_n *= 2; );   // delay line, power of two >= 65 ms
+ch_m = ch_n - 1;
+BUF = 0; BQ = BUF + ch_n;                   // 5 biquads x 8 values (b0 b1 b2 a1 a2 z1 z2 -)
+F_LP1 = BQ; F_LP2 = BQ + 8; F_LP3 = BQ + 16; F_LP4 = BQ + 24; F_HP = BQ + 32;
+UI = BQ + 48;
+UV = UI; UMIN = UI + 32; UMAX = UI + 64; UDEF = UI + 96; UST = UI + 128; UT = UI + 160; UL = UI + 192; UF = UI + 224;
+UX = UI + 256;                              // live values for the panel (written by @block, read by @gfx)
+ch_nro = UX + 32;                           // pending note-on offsets of this block (16)
+PH = ch_nro + 16;                           // LFO sets: 17 x [slow phase, vibrato phase, weight] (set 0 = the running LFOs, 1..16 = older sets fading out after restarts)
+sv_memtop = PH + 51;
+freembuf(sv_memtop);
+memset(0, 0, sv_memtop);
+ch_tiny = 10 ^ (-25);
+ch_wp = 0; ch_ph = 0; ch_pv = 0; ch_xf = 0; ch_nxf = 0; ch_rs = 22222; ch_env = 0.25; ch_first = 1; ch_prev_p = -1;
+ch_bpos = 0; ch_nrs = 0; ch_nri = 0;
+//@@UIMETA@@
+ui_sc = 1; ui_lastid = 0; ui_act = 0; ui_drag = 0; ui_hold = 0; ui_touch_n = 0; ui_commit = 0;
+gfx_ext_retina = 1;
+
+// ================= DSP (the C port covers @init memory, the ch_* functions, @slider, @block and @sample) =================
+// RBJ biquads (direct form II transposed), coefficients for the actual sample rate
+function ch_bq_set(c, fc, q, hp) local(w, cs, al, a0)
+(
+  w = 2 * $pi * fc / srate; cs = cos(w); al = sin(w) / (2 * q); a0 = 1 + al;
+  hp ? ( c[0] = (1 + cs) / 2 / a0; c[1] = -(1 + cs) / a0; ) : ( c[0] = (1 - cs) / 2 / a0; c[1] = (1 - cs) / a0; );
+  c[2] = c[0]; c[3] = -2 * cs / a0; c[4] = (1 - al) / a0;
+);
+function ch_bq(c, x) local(y) ( y = c[0] * x + c[5]; c[5] = c[1] * x - c[3] * y + c[6]; c[6] = c[2] * x - c[4] * y; y; );
+function ch_flush(c) ( abs(c[5]) < ch_tiny ? c[5] = 0; abs(c[6]) < ch_tiny ? c[6] = 0; );
+// soft saturation: rational tanh approximation, exact clip at |x| >= 3
+function ch_sc(x) ( x >= 3 ? 1 : x <= -3 ? -1 : x * (27 + x * x) / (27 + 9 * x * x); );
+// slow LFO shape for phase p (0..1), 0..1 (0 at p = 0, 1 at p = 0.5): triangle, rounded triangle, sine
+function ch_slow(p) local(t)
+(
+  t = 1 - 4 * abs(p - 0.5);                   // -1 .. 1 triangle
+  ctl_wave == 1 ? t = 1.5 * t - 0.5 * t * t * t : ctl_wave == 2 ? t = -cos(2 * $pi * p);
+  0.5 + 0.5 * t;
+);
+// 4-point cubic (Catmull-Rom) read, d = delay in samples (>= 2)
+function ch_rd(d) local(rp, i, f, xm, x0, x1, x2)
+(
+  rp = ch_wp - d; i = floor(rp); f = rp - i;
+  xm = BUF[(i - 1 + ch_n) & ch_m]; x0 = BUF[(i + ch_n) & ch_m]; x1 = BUF[(i + 1 + ch_n) & ch_m]; x2 = BUF[(i + 2 + ch_n) & ch_m];
+  ((((0.5 * (x2 - xm) + 1.5 * (x0 - x1)) * f + (xm - 2.5 * x0 + 2 * x1 - 0.5 * x2)) * f + 0.5 * (x1 - xm)) * f + x0);
+);
+// slow LFO frequency (Hz) of the Manual mode, from LFO freq + unit (same units as the Flanger port); 0 = stopped
+function ch_rate() local(f, u, tk)
+(
+  f = ctl_lfof; u = ctl_lfou; tk = 60 / (24 * ch_bpm);      // seconds per song tick
+  f <= 0 ? 0 : u == 0 ? f * 200 / 4096 : u == 1 ? 1000 / f : u == 2 ? f : u == 3 ? 1 / (f * tk) : (u - 3) / (f * ctl_tpl * tk);
+);
+// mode tables: voices, base ms, sweep ms (peak-to-peak), slow Hz, vibrato Hz, vibrato ms (peak)
+function ch_targets() local(x, s, ks, ps, pv, p, g, wf, mix)
+(
+  ch_bpm = ctl_bpm > 0 ? ctl_bpm : max(20, min(999, tempo));
+  ctl_mode == 1 ? ( ch_nv = 2; ch_b = 1.66; ch_sw = 3.7; ch_fs = 0.51; ch_fv = 7.0; ch_av = 0; ) :
+  ctl_mode == 2 ? ( ch_nv = 2; ch_b = 1.66; ch_sw = 3.7; ch_fs = 0.86; ch_fv = 7.0; ch_av = 0; ) :
+  ctl_mode == 3 ? ( ch_nv = 2; ch_b = 1.66; ch_sw = 3.0; ch_fs = 0.51; ch_fv = 7.5; ch_av = 0.06; ) :
+  ctl_mode == 4 ? ( ch_nv = 3; ch_b = 4.0;  ch_sw = 2.0; ch_fs = 0.62; ch_fv = 6.2; ch_av = 0.07; ) :
+  ( ch_nv = 2 + ctl_voices; ch_b = ctl_delay / 100; ch_sw = ctl_sweep / 100; ch_fs = ch_rate(); ch_fv = ctl_vibr / 10; ch_av = ctl_vibd / 100 * 0.25; );
+  ch_sync = ctl_mode == 0 && ctl_lfou >= 3;
+  // tapered depth and the pitch cap (peak frequency deviation of slow + fast LFO, soft-limited to 0.012 = ~21 cents)
+  x = ctl_depth / 100; s = 4 * x * x;
+  ks = ctl_wave == 0 ? 2 : ctl_wave == 1 ? 3 : $pi;          // max delay slope / (sweep x rate)
+  ps = ks * ch_sw * s / 1000 * ch_fs; pv = 2 * $pi * ch_fv * ch_av * s / 1000;
+  p = (ps + pv) / 0.012; g = 1 / sqrt(sqrt(1 + p * p * p * p));
+  t_sw = min(25, ch_sw * s * g); t_av = ch_av * s * g; t_b = ch_b;
+  ch_pdev = (ps + pv) * g;                                   // for the panel
+  // wet fades in over the first 25 % of Depth (smoothstep), so very low depth is barely there
+  wf = min(1, x / 0.25); wf = wf * wf * (3 - 2 * wf);
+  mix = ctl_mix / 100;
+  t_gd = min(1, 2 * (1 - mix)); t_gw = min(1, 2 * mix) * 0.8 * wf;
+  t_og = 10 ^ (ctl_out / 200);
+  t_v3 = ch_nv == 3;
+  t_o2 = ch_nv == 3 ? 1 / 3 : 0.5; t_q2 = ch_nv == 3 ? 1 / 3 : 0.25;  // phase offsets of voice 2 (slow / vibrato); voice 3 = 2/3
+  t_byp = ctl_byp;
+);
+function ch_setphase() ( ch_ph = ctl_lfop / 256; ch_pv = 0; );
+function ch_apply()
+(
+  ctl_mode = max(0, min(4, floor(sv_mode + 0.5))); ctl_depth = max(0, min(100, floor(sv_depth + 0.5)));
+  ctl_mix = max(0, min(100, floor(sv_mix + 0.5))); ctl_out = max(-240, min(120, floor(sv_out + 0.5)));
+  ctl_delay = max(50, min(2000, floor(sv_delay + 0.5))); ctl_sweep = max(0, min(1000, floor(sv_sweep + 0.5)));
+  ctl_voices = max(0, min(1, floor(sv_voices + 0.5))); ctl_vibr = max(30, min(120, floor(sv_vibr + 0.5)));
+  ctl_vibd = max(0, min(100, floor(sv_vibd + 0.5))); ctl_wave = max(0, min(2, floor(sv_wave + 0.5)));
+  ctl_lfof = max(0, min(512, floor(sv_lfof + 0.5))); ctl_lfou = max(0, min(6, floor(sv_lfou + 0.5)));
+  ctl_lfop = max(0, min(256, floor(sv_lfop + 0.5))); ctl_bpm = max(0, min(400, floor(sv_bpm + 0.5)));
+  ctl_tpl = max(1, min(31, floor(sv_tpl + 0.5))); ctl_resp = max(0, min(256, floor(sv_resp + 0.5)));
+  ctl_lp = max(40, min(160, floor(sv_lp + 0.5))); ctl_hp = max(20, min(200, floor(sv_hp + 0.5)));
+  ctl_sat = max(0, min(100, floor(sv_sat + 0.5))); ctl_hiss = max(0, min(100, floor(sv_hiss + 0.5)));
+  ctl_comp = max(0, min(1, floor(sv_comp + 0.5))); ctl_byp = max(0, min(1, floor(sv_byp + 0.5)));
+  ctl_restart = max(0, min(1, floor(sv_restart + 0.5)));
+  ch_xflen = max(1, floor(0.008 * srate + 0.5));      // restart crossfade, 8 ms
+  // filters: 4-pole Butterworth low-pass before and after the line, 2-pole Butterworth wet high-pass
+  ch_fc = min(ctl_lp * 100, 0.45 * srate);
+  ch_bq_set(F_LP1, ch_fc, 0.5411961, 0); ch_bq_set(F_LP2, ch_fc, 1.3065630, 0);
+  ch_bq_set(F_LP3, ch_fc, 0.5411961, 0); ch_bq_set(F_LP4, ch_fc, 1.3065630, 0);
+  ch_bq_set(F_HP, ctl_hp, 0.7071068, 1);
+  // Response: one-pole smoothing of the delay / gain parameters, 0.05 Hz (0) .. 51 Hz (256)
+  ch_a = 1 - exp(-2 * $pi * 0.05 * 2 ^ (ctl_resp / 25.6) / srate);
+  ch_ab = 1 - exp(-1 / (0.02 * srate));                      // bypass crossfade, 20 ms
+  ch_ae = 1 - exp(-1 / (0.01 * srate));                      // compander envelope, 10 ms
+  ch_k = ctl_sat / 100; ch_drv = 1 + 3 * ch_k;
+  ch_hamp = ctl_hiss > 0 ? 10 ^ ((-90 + 0.4 * ctl_hiss) / 20) * 2 : 0;
+  ch_targets();
+  ch_first ? (                                               // start at the targets (no glide on load)
+    ch_first = 0; s_b = t_b; s_sw = t_sw; s_av = t_av; s_gd = t_gd; s_gw = t_gw; s_og = t_og; s_v3 = t_v3; s_o2 = t_o2; s_q2 = t_q2; s_byp = t_byp;
+    ch_prev_p = ctl_lfop; ch_setphase();
+  ) : ctl_lfop != ch_prev_p ? ( ch_prev_p = ctl_lfop; ch_setphase(); );
+);
+// one LFO set: sum of the voices' taps for slow phase ph and vibrato phase pv; also leaves the tap delays in d1..d3
+function ch_vsum(ph, pv) local(p2, q2, p3, w)
+(
+  ch_d1 = max(2, (s_b + s_sw * ch_slow(ph) + s_av * (1 + sin(2 * $pi * pv))) * ch_msr);
+  p2 = ph + s_o2; p2 -= floor(p2); q2 = pv + s_q2;
+  ch_d2 = max(2, (s_b + s_sw * ch_slow(p2) + s_av * (1 + sin(2 * $pi * q2))) * ch_msr);
+  w = ch_rd(ch_d1) + ch_rd(ch_d2);
+  s_v3 > 0.0001 ? (
+    p3 = ph + 2 / 3; p3 -= floor(p3);
+    ch_d3 = max(2, (s_b + s_sw * ch_slow(p3) + s_av * (1 + sin(2 * $pi * (pv + 2 / 3)))) * ch_msr);
+    w += s_v3 * ch_rd(ch_d3);
+  ) : ch_d3 = 0;
+  w;
+);
+
+// restart crossfade: 8 ms, linear in amplitude. The taps of the LFO set(s) heard before the restart keep running and fade out,
+// the restarted set fades in; both are summed BEFORE the reconstruction filter / expander / wet high-pass, so the wet chain is
+// shared and stays continuous. A retrigger during a crossfade turns what is heard now (up to 17 sets) into the fading-out part.
+function ch_restart() local(k, w)
+(
+  ch_nxf > 0 ? (                                  // retrigger during a crossfade: fold the current mix into the old sets
+    ch_xf < ch_nxf ? (
+      w = ch_xf / ch_nxf;                         // weight of the restarted (newest) set
+      k = 1;
+      loop(16, PH[3 * k + 2] *= 1 - w; k += 1; );
+      PH[2] = w;
+    );
+    ch_s = 0;                                     // free old slot: one whose weight is 0
+    k = 1;
+    loop(16, ch_s == 0 && PH[3 * k + 2] <= 0 ? ch_s = k; k += 1; );
+    ch_s == 0 ? (                                 // all 16 old slots busy (more than 16 restarts within 8 ms): drop the quietest
+      ch_s = 1;
+      k = 2;
+      loop(15, PH[3 * k + 2] < PH[3 * ch_s + 2] ? ch_s = k; k += 1; );
+    );
+    PH[3 * ch_s] = ch_ph; PH[3 * ch_s + 1] = ch_pv; PH[3 * ch_s + 2] = PH[2];
+  ) : (
+    PH[3] = ch_ph; PH[4] = ch_pv; PH[5] = 1; k = 2; loop(15, PH[3 * k + 2] = 0; k += 1; );
+  );
+  ch_setphase(); ch_xf = 0; ch_nxf = ch_xflen;
+);
+
+//@@UIFUNCS@@
+//@@UICODE@@
+
+@slider
+ch_apply();
+
+@block
+ui_commit ? ( ui_commit = 0; ch_apply(); );
+ch_targets();
+// tempo sync (Manual mode, tick / line units, Tempo 0 = host, transport playing): the slow LFO is locked to the song position;
+// with a manual Tempo it free-runs at that tempo (the host's song position is in host beats)
+ch_sync && ctl_bpm == 0 && (play_state & 1) && ch_fs > 0 ? (
+  ch_ph = beat_position * 60 / ch_bpm * ch_fs + ctl_lfop / 256;   // beats -> seconds -> cycles
+  ch_ph -= floor(ch_ph);
+);
+// MIDI: a note-on restarts the slow LFO at "Set LFO phase" (as the Flanger); all MIDI is passed through
+ch_nrs = 0; ch_nri = 0; ch_bpos = 0;
+while (midirecv(ch_mo, ch_m1, ch_m2)) (
+  (ch_m1 & 240) == 144 && floor(ch_m2 / 256) > 0 && ch_nrs < 16 ? ( ch_nro[ch_nrs] = ch_mo; ch_nrs += 1; );
+  midisend(ch_mo, ch_m1, ch_m2);
+);
+ch_flush(F_LP1); ch_flush(F_LP2); ch_flush(F_LP3); ch_flush(F_LP4); ch_flush(F_HP);
+abs(ch_env) < ch_tiny ? ch_env = 0;
+ch_dfs = ch_fs / srate; ch_dfv = ch_fv / srate; ch_msr = srate / 1000;
+// live values for the panel
+UX[0] = ch_l1 / ch_msr; UX[1] = ch_l2 / ch_msr; UX[2] = ch_l3 / ch_msr; UX[3] = ch_ph; UX[4] = ch_pv; UX[5] = ch_bpm;
+UX[6] = ch_nv; UX[7] = s_b; UX[8] = s_sw; UX[9] = s_av; UX[10] = ch_fs; UX[11] = ch_fv; UX[12] = ch_pdev; UX[13] = s_v3;
+UX[14] = s_o2; UX[15] = s_q2; UX[16] = ch_fc;
+
+@sample
+ctl_restart && ch_nri < ch_nrs && ch_nro[ch_nri] <= ch_bpos && !(ch_sync && ctl_bpm == 0 && (play_state & 1)) ? (
+  while (ch_nri < ch_nrs && ch_nro[ch_nri] <= ch_bpos) ( ch_nri += 1; );
+  ch_restart();                                  // several note-ons on the same sample = one restart
+);
+ch_bpos += 1;
+// parameter smoothing (Response)
+s_b += ch_a * (t_b - s_b); s_sw += ch_a * (t_sw - s_sw); s_av += ch_a * (t_av - s_av);
+s_gd += ch_a * (t_gd - s_gd); s_gw += ch_a * (t_gw - s_gw); s_og += ch_a * (t_og - s_og);
+s_v3 += ch_a * (t_v3 - s_v3); s_o2 += ch_a * (t_o2 - s_o2); s_q2 += ch_a * (t_q2 - s_q2);
+s_byp += ch_ab * (t_byp - s_byp);
+// BBD input: mono sum, anti-alias low-pass, compressor, soft saturation, into the line
+ch_inL = spl0; ch_inR = spl1;
+ch_x = ch_bq(F_LP2, ch_bq(F_LP1, 0.5 * (ch_inL + ch_inR)));
+ch_env += ch_ae * (abs(ch_x) - ch_env);
+ch_gc = ctl_comp ? min(8, sqrt(0.25 / max(ch_env, 0.0001))) : 1;
+ch_x *= ch_gc;
+ch_k > 0 ? ch_x = (1 - ch_k) * ch_x + ch_k * ch_sc(ch_drv * ch_x) / ch_drv;
+BUF[ch_wp] = ch_x;
+// voices: delay = base + sweep x slow(phase + offset) + vibrato x (1 + sin(fast phase + offset)), in samples
+ch_w = ch_vsum(ch_ph, ch_pv);
+ch_l1 = ch_d1; ch_l2 = ch_d2; ch_l3 = ch_d3;            // taps of the running set, for the panel
+ch_nxf > 0 ? (                                   // restart crossfade in progress
+  ch_xf += 1; ch_g = ch_xf / ch_nxf;
+  ch_wo = 0; k = 1;
+  loop(16,
+    PH[3 * k + 2] > 0 ? (
+      ch_wo += PH[3 * k + 2] * ch_vsum(PH[3 * k], PH[3 * k + 1]);
+      PH[3 * k] += ch_dfs; PH[3 * k] >= 1 ? PH[3 * k] -= 1;
+      PH[3 * k + 1] += ch_dfv; PH[3 * k + 1] >= 1 ? PH[3 * k + 1] -= 1;
+    );
+    k += 1;
+  );
+  ch_w = ch_g * ch_w + (1 - ch_g) * ch_wo;
+  ch_xf >= ch_nxf ? ( ch_nxf = 0; k = 1; loop(16, PH[3 * k + 2] = 0; k += 1; ); );
+);
+ch_w /= 2 + s_v3;
+// BBD output: hiss, reconstruction low-pass, expander, wet high-pass
+ch_hamp > 0 ? (
+  ch_rs = ch_rs * 1664525 + 1013904223; ch_rs -= floor(ch_rs / 4294967296) * 4294967296;
+  ch_w += ch_hamp * (ch_rs / 4294967296 - 0.5);
+);
+ch_w = ch_bq(F_LP4, ch_bq(F_LP3, ch_w));
+ch_w /= ch_gc;
+ch_w = ch_bq(F_HP, ch_w) * s_gw;
+// output: dry +/- wet (mono-compatible), output level, bypass crossfade
+ch_oL = (s_gd * ch_inL + ch_w) * s_og; ch_oR = (s_gd * ch_inR - ch_w) * s_og;
+spl0 = ch_oL + s_byp * (ch_inL - ch_oL); spl1 = ch_oR + s_byp * (ch_inR - ch_oR);
+ch_wp = (ch_wp + 1) & ch_m;
+// LFOs
+ch_ph += ch_dfs; ch_ph >= 1 ? ch_ph -= 1;
+ch_pv += ch_dfv; ch_pv >= 1 ? ch_pv -= 1;
+
+@gfx 640 400
+ui_frame();

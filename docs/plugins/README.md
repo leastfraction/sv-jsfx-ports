@@ -7,6 +7,7 @@ Hidden sliders (a `-` at the start of the name) do not appear in REAPER's stock 
 | Plugin | Page |
 |---|---|
 | Analog Generator | [Analog-Generator.md](Analog-Generator.md) |
+| Chorus (original) | [Chorus.md](Chorus.md) |
 | Distortion | [Distortion.md](Distortion.md) |
 | DrumSynth | [DrumSynth.md](DrumSynth.md) |
 | FFT | [FFT.md](FFT.md) |

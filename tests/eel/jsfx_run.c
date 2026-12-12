@@ -3,7 +3,7 @@
    Runs sections in REAPER's order: imported @init + @init (with slider defaults set),
    @slider, then per block: scheduled slider changes (+@slider), MIDI queue, @block, @sample per frame.
    usage: jsfx_run <prepdir> <spec>
-   spec: srate N | frames N | block N | tempo X | input f32 | output f32 |
+   spec: srate N | frames N | block N | tempo X | play 0|1 [beat0] | input f32 | output f32 |
          slider <t> <var> <value>  (t rounded down to block start) | midi <t> <b1> <b2> <b3> |
          curve <t> file.f32      (256 float32 values 0..1 written into `shape[]` as uint16, same conversion as SunVox) */
 #include <stdio.h>
@@ -86,7 +86,7 @@ int main(int argc, char **argv)
 {
   if (argc < 3) { fprintf(stderr, "usage: jsfx_run prepdir spec\n"); return 1; }
   const char *dir = argv[1];
-  int srate = 44100, frames = 44100, block = 256; double tempo = 125;
+  int srate = 44100, frames = 44100, block = 256; double tempo = 125; int play = 1; double beat0 = 0;
   char inpath[1024] = "", outpath[1024] = "out.f32"; int f64 = 0;
   SEv *sev = calloc(100000, sizeof(SEv)); int sev_n = 0;
   cev = calloc(1000, sizeof(CEv)); cev_n = 0;
@@ -100,6 +100,7 @@ int main(int argc, char **argv)
     else if (!strcmp(k, "frames")) sscanf(line, "%*s %d", &frames);
     else if (!strcmp(k, "block")) sscanf(line, "%*s %d", &block);
     else if (!strcmp(k, "tempo")) sscanf(line, "%*s %lf", &tempo);
+    else if (!strcmp(k, "play")) sscanf(line, "%*s %d %lf", &play, &beat0);   /* play 0|1 [start beat]: play_state, beat_position */
     else if (!strcmp(k, "input")) sscanf(line, "%*s %1023s", inpath);
     else if (!strcmp(k, "output")) sscanf(line, "%*s %1023s", outpath);
     else if (!strcmp(k, "outf64")) f64 = 1;
@@ -129,7 +130,8 @@ int main(int argc, char **argv)
   EEL_F *v_srate = NSEEL_VM_regvar(vm, "srate"), *v_sb = NSEEL_VM_regvar(vm, "samplesblock");
   EEL_F *v_spl0 = NSEEL_VM_regvar(vm, "spl0"), *v_spl1 = NSEEL_VM_regvar(vm, "spl1");
   EEL_F *v_tempo = NSEEL_VM_regvar(vm, "tempo"), *v_ps = NSEEL_VM_regvar(vm, "play_state");
-  *v_srate = srate; *v_tempo = tempo; *v_ps = 1; *v_sb = block;
+  EEL_F *v_bp = NSEEL_VM_regvar(vm, "beat_position");
+  *v_srate = srate; *v_tempo = tempo; *v_ps = play; *v_sb = block; *v_bp = beat0;
   // slider defaults
   { char *s = slurp(dir, "sliders.txt"); char *l = strtok(s, "\n");
     while (l) { int n; char nm[64]; double d; if (sscanf(l, "%d %63s %lf", &n, nm, &d) == 3) *NSEEL_VM_regvar(vm, nm) = d; l = strtok(NULL, "\n"); } }
@@ -173,7 +175,7 @@ int main(int argc, char **argv)
     if (changed && h_sl) NSEEL_code_execute(h_sl);
     for (int i = 0; i < cev_n; i++)
       if (cev[i].t >= 0 && cev[i].t / block * block == pos) write_curve(vm, cev[i].path);
-    blk_pos = pos; blk_len = n; *v_sb = n;
+    blk_pos = pos; blk_len = n; *v_sb = n; *v_bp = beat0 + (play ? pos / (double)srate * tempo / 60.0 : 0);
     if (h_bl) NSEEL_code_execute(h_bl);
     while (mev_i < mev_n && mev[mev_i].t < pos + n) mev_i++; // drop events the script did not read
     for (int i = 0; i < n; i++) {

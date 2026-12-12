@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-beta.3
+
+Added the Chorus, an original BBD-style ensemble chorus (`SunVox_Chorus.jsfx`).
+
+- `SunVox/SunVox_Chorus.jsfx`, "SunVox Chorus (original)": an original module, not a port. Modes Manual, I, II, I+II and Ensemble, tapered depth with a pitch cap, BBD-style colour, bypass, and "Restart on note" (off by default, with an 8 ms crossfade when on).
+- Chorus tests (`tests/test_chorus.py`, `tests/ui_test_chorus.py`, `tests/test_chorus_restart.py`), the generator in `tools/`, the plugin page `docs/plugins/Chorus.md`, and a panel render `images/chorus_ui_mock.png`. The offline runner `tests/eel/jsfx_run.c` gained `play 0|1 [beat0]` (transport state and song position) for the tempo-sync checks.
+
 ## 0.1.0-beta.2
 
 Added Flanger port.

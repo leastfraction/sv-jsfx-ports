@@ -1328,3 +1328,120 @@ BPM / ticks-per-line combinations, host tempo, mid-run unit changes, sample rate
 official cases (the one difference is a quirk of the reference driver at a note-on, the official library agrees with the JSFX). JSFX-only checks: block-size independence (1 / 17 / 64 / 509 / 1024), MIDI
 pass-through, fast mode vs exact (max 1.2e-7). CPU (offline interpreter, one core): ~13x realtime for stereo 44.1 kHz in both precision modes (~7 % of a core interpreted; REAPER's JIT is several times faster).
 Re-run: `sh ref/build_flanger.sh; python3 tools/build_flanger.py; python3 tests/run_tests_flanger.py; python3 tests/ui_test_flanger.py`.
+
+## SunVox Chorus (`SunVox_Chorus.jsfx`, "SunVox Chorus (original)", added 2026-12-12) - ORIGINAL module, not a port
+An analog-BBD-style ensemble chorus (late-80s Roland BBD choruses: Juno / JX-10 as the reference). Not a SunVox module: it is built on the
+skeleton of the Flanger port (file / generator structure, hidden sliders + 640x400 panel, LFO rate units, tempo sync, Set LFO phase,
+Response smoothing), with new DSP. No third-party code; published Juno chorus figures (rates and delay times) were used as ideas only.
+Licence MIT, Copyright (c) 2026 Jason Donnelly (leastfraction); the footer also credits SunVox for the rate-unit scheme.
+Naming: "SunVox Chorus (original)" / `SunVox_Chorus.jsfx` - "(port)" = faithful port, "(port-based)" = port + extensions (Reverb+),
+"(original)" = new module in the same family, meant to become a SunVox library module ("chorus") for lovevox.
+Sources: `tools/chorus_template.jsfx` (DSP + memory) + `tools/chorus_ui.eel` (panel) + `tools/chorus_footer.txt` through
+`python3 tools/build_chorus.py [OUT]` -> `SunVox/SunVox_Chorus.jsfx`. Tests: `python3 tests/test_chorus.py` (25 checks -> `tests/results_Chorus.md`),
+`python3 tests/ui_test_chorus.py` (27 panel checks), mock-up `python3 tests/render_gfx_chorus.py OUT.png [--state demo|juno1|i2|manual|default]`
+-> `images/chorus_ui_mock.png`. `tests/eel/jsfx_run` gained `play 0|1 [beat0]` (play_state + a running `beat_position`) for the sync tests.
+
+Signal path (per sample): mono sum (L+R)/2 -> 4-pole Butterworth low-pass (two RBJ biquads, Q 0.541 / 1.307, coefficients from the real srate,
+cutoff clamped to 0.45 srate) -> compander compressor (optional) -> soft saturation -> delay line (power of two >= 65 ms) -> 2 or 3 taps,
+4-point Catmull-Rom interpolation -> voice average -> hiss (optional) -> 4-pole low-pass -> compander expander -> 2-pole Butterworth high-pass x wet gain.
+Out L = (gd x in L + wet) x out, R = (gd x in R - wet) x out, then a 20 ms bypass crossfade. No feedback (dropped; a chorus does not need it),
+no bit-exact mode (dropped). Doubles throughout; the only state is the line, 5 biquads, the envelope, 2 LFO phases, 11 one-pole smoothers, a noise seed.
+
+Voice delay (ms) = base + sweep x slow(phase + o_k) + vib x (1 + sin(2 pi (vphase + q_k))); slow() is 0..1: triangle, rounded triangle
+(1.5t - 0.5t^3) or sine. Offsets: 2 voices o = 0 / 0.5, q = 0 / 0.25; 3 voices o = q = 0 / 1/3 / 2/3 (offsets glide when the voice count changes;
+voice 3 fades in / out with the Response smoother). Depth: s = 4 x (depth/100)^2 scales sweep and vibrato (50 % = nominal, 10 % = 0.04);
+the wet gain also fades in over 0-25 % depth (smoothstep), so low settings are barely there and depth 0 is the dry signal exactly.
+Pitch cap: peak frequency deviation p = k x sweep x s x f_slow + 2 pi f_vib x vib x s (k = 2 triangle, 3 rounded, pi sine), then both depths
+are multiplied by g = (1 + (p / 0.012)^4)^(-1/4): unchanged below ~10 cents, never above 0.012 (~21 cents). Sweep after scaling <= 25 ms.
+
+Modes (voices, base ms, sweep ms p-p, slow Hz, vibrato Hz, vibrato ms peak; Depth still scales them):
+| mode | voices | base | sweep | slow | vibrato | idea |
+|---|---|---|---|---|---|---|
+| Manual | 2 or 3 | Delay | Sweep | LFO freq + unit (tempo sync) | Vibrato rate / depth (100 % = 0.25 ms) | all knobs |
+| I | 2 (180 deg) | 1.66 | 3.7 | 0.51 | - | Juno I |
+| II | 2 (180 deg) | 1.66 | 3.7 | 0.86 | - | Juno II |
+| I+II | 2 (180 / 90 deg) | 1.66 | 3.0 | 0.51 | 7.5 Hz, 0.06 ms | slow sweep + fast shimmer (not one fast vibrato) |
+| Ensemble | 3 (120 deg) | 4.0 | 2.0 | 0.62 | 6.2 Hz, 0.07 ms | string-ensemble style |
+
+Sliders (all hidden, edited in the panel):
+| # | var | range (default) | meaning |
+|---|---|---|---|
+| 1 | `sv_mode` | Manual, I, II, I+II, Ensemble (I) | mode buttons on the panel |
+| 2 | `sv_depth` | 0..100 % (50) | tapered depth (all modes) |
+| 3 | `sv_mix` | 0..100 % (50) | dry gain min(1, 2(1-m)), wet gain min(1, 2m) x 0.8: 50 % = dry + wet (Juno) |
+| 4 | `sv_out` | -24.0..+12.0 dB (0) | output level (tenths of dB) |
+| 5 | `sv_delay` | 0.50..20.00 ms (1.66) | Manual: base delay (hundredths of ms) |
+| 6 | `sv_sweep` | 0..10.00 ms (3.70) | Manual: sweep p-p at depth 50 % |
+| 7 | `sv_voices` | 2 / 3 voices (2) | Manual |
+| 8 | `sv_vibr` | 3.0..12.0 Hz (7.0) | Manual: vibrato rate |
+| 9 | `sv_vibd` | 0..100 % (0) | Manual: vibrato depth (100 % = 0.25 ms peak) |
+| 10 | `sv_wave` | triangle, rounded, sine (triangle) | slow LFO waveform (all modes) |
+| 11 | `sv_lfof` | 0..512 (10 = 0.49 Hz) | Manual: slow LFO freq in the unit below |
+| 12 | `sv_lfou` | Hz*0.05, ms, Hz, tick, line, line/2, line/3 (Hz*0.05) | Manual: unit (as the Flanger port) |
+| 13 | `sv_lfop` | 0..256 (0) | Set LFO phase (on change and on every MIDI note-on, while not locked to the song) |
+| 14 | `sv_bpm` | 0..400 (0 = host) | tempo for tick / line; 0 = host tempo and locked to the song position while playing; a set Tempo free-runs |
+| 15 | `sv_tpl` | 1..31 (6) | ticks per line (a tick = 1/24 beat) |
+| 16 | `sv_resp` | 0..256 (128) | Response: one-pole smoothing of base / sweep / vibrato / gains / voice offsets, 0.05 x 2^(r/25.6) Hz (0 = ~3 s, 128 = ~0.1 s) |
+| 17 | `sv_lp` | 4.0..16.0 kHz (9.0) | BBD low-pass before and after the line (4-pole each) |
+| 18 | `sv_hp` | 20..200 Hz (80) | wet high-pass (2-pole) |
+| 19 | `sv_sat` | 0..100 % (25) | soft saturation into the line: (1-k) x + k sc(d x)/d, d = 1 + 3k, sc = x(27+x^2)/(27+9x^2) clipped at |x| 3 |
+| 20 | `sv_hiss` | 0..100 % (0 = off) | faint noise into the wet path before the reconstruction filter, -90..-50 dB, LCG seeded 22222 |
+| 21 | `sv_comp` | off / on (off) | compander: 10 ms envelope e of the filtered input; x sqrt(0.25 / max(e, 1e-4)) (<= 8) before the line, the inverse after it |
+| 22 | `sv_byp` | off / on (off) | bypass, 20 ms crossfade (the chorus keeps running) |
+
+Tests (`tests/results_Chorus.md`, 25 / 25): finite and no float32 subnormals in 15 extreme combinations (every mode x max settings / slowest response),
+the last second of 11 s of silence after noise is exactly 0 (state flush below 1e-25 every block), mono compatibility L + R = gd x (L + R) in (max diff 5.6e-17, 15 cases incl. hiss
+and compander), depth 0 = dry exactly, depth taper (mode II: 10 % 0.15 ms / 0.4 cents, 25 % 0.92 ms, 50 % 3.63 ms / 10.8 cents, 75 % 6.31 ms, 100 % 6.89 ms / 20.4 cents),
+pitch cap worst 20.6 cents at the fastest / deepest Manual settings, mode I sweep 1.66-5.35 ms at 0.5 Hz, I+II has both components, tap trajectories identical
+at 44.1 / 48 / 96 kHz (< 0.0001 ms) and wet response within 0.14 dB to 6 kHz, low-pass -28.7 dB at 12 kHz, tempo sync (host 120 / 100 BPM locked to the beat,
+song start offset shifts the LFO, Tempo slider free-runs at its BPM), Set LFO phase, note-on reset + MIDI pass-through, bypass = input, bypass crossfade,
+block sizes 1 / 64 / 1000 identical, mode + depth jump glides. Panel (27): sliders / defaults, mode buttons, drag / fine / wheel / double-click / enum / menus,
+one undo point per gesture, greying, live readout from UX[], window sizes 400x250 .. 1600x600.
+CPU (estimate, this box, one core, stereo): portable interpreter 17.6x realtime (default) / 14.8x (Ensemble + compander + hiss + saturation); the x86-64 JIT
+build (`tests/eel/jsfx_run_jit`, output identical) 78x / 60x at 44.1 kHz and 30x at 96 kHz, i.e. roughly 1.3-1.7 % of a core at 44.1 / 48 kHz and ~3.3 % at 96 kHz.
+Not measured in REAPER.
+
+C-port mapping (SunVox library module "chorus" for lovevox), DSP section = @init memory + `ch_*` functions + @slider / @block / @sample; the panel (ui_*)
+only reads sliders and UX[] and is not ported:
+| JSFX | C module |
+|---|---|
+| sliders 1-22 (integers) | controllers 0-21 with the same ranges / defaults (ctl_val as int; ms / Hz / dB stored in hundredths / tenths as here) |
+| `ch_apply()` (@slider, ui_commit) | PS_CMD_SET_LOCAL / GLOBAL_CONTROLLER + APPLY: clamp, filter coefficients, smoother coefficients, `ch_targets()` |
+| `ch_targets()` per @block | once per render call (needs BPM / tpl from PS_CMD_SPEED_CHANGED, `tempo` -> data->bpm, `beat_position` -> song position in ticks / 24) |
+| `ch_n`, BUF (power of two >= 65 ms), BQ (5 x 7), smoothers, phases | module data struct; allocate the line in PS_CMD_INIT from sampling_freq |
+| MIDI note-on -> `ch_setphase()` | PS_CMD_NOTE_ON (module flag PSYNTH_FLAG_GET_NOTE_EVENTS, as the Flanger) |
+| @sample body | PS_CMD_RENDER_REPLACE loop over frames; float32 is fine for the audio path (keep the LFO phases and the noise seed in double / uint32) |
+| `ch_flush()` per block | flush biquad states and the envelope below 1e-15 (float) per render call |
+| `sin`, `cos`, `exp`, `sqrt`, `pow` | standard libm (or SunVox's tables for sin; the slow LFO is a triangle by default) |
+| noise LCG `rs = rs * 1664525 + 1013904223 mod 2^32` | uint32 arithmetic, same constants |
+| bypass, Output | keep as controllers (SunVox modules usually rely on the mixer; both are cheap) |
+Nothing in the DSP depends on JSFX-only features: no gmem, no FFT, no file I/O, no slider_automate, no block-size dependence (verified identical at 1 / 64 / 1000 frames).
+
+Open choices for Jason: the mode values are mine (Juno figures as a starting point; Ensemble and I+II invented); the fixed modes ignore the rate knobs
+(tempo sync only in Manual); the pitch cap (21 cents) and the depth taper; mix law (dry stays at full level up to 50 %); 2-voice I / II instead of the single-voice Juno line.
+
+### SunVox Chorus v2: "Restart on note" toggle and restart crossfade (2026-12-12)
+Jason approved all modes, the 21-cent cap, the depth curve, bypass and the compander; those are unchanged. v1 is kept as `tests/baseline_chorus_v1/SunVox_Chorus_v1.jsfx` (SHA-256 27D0EC05...).
+- New slider 23 `sv_restart`, "Restart on note", off / on, default **off** (appended at the end, so sliders 1-22 keep their indices and old
+  project states / presets keep their values; the new slider loads as off). Off: MIDI note-ons are ignored by the DSP and the LFO free-runs, so the
+  plugin can sit on the same track as a MIDI-driven VSTi. On: every note-on restarts the slow LFO at Set LFO phase, as v1 did (and as the Flanger does).
+  Default off because a chorus normally free-runs and Jason's use case is a shared track; users who want the Flanger behaviour switch it on.
+  Panel: new cell at the end of the last row (row now 7 cells, section title "BBD COLOUR / BYPASS / MIDI"). MIDI pass-through unchanged.
+  Note-ons still do not restart the LFO while it is locked to the song position (Manual, tick / line units, Tempo 0, playing), as in v1.
+- Restart crossfade, 8 ms, linear in amplitude: on a restart the LFO set that was running keeps running and fades out while the restarted set fades in.
+  The two (or more) tap sums are mixed BEFORE the reconstruction low-pass, expander and wet high-pass, so the wet chain is shared and continuous.
+  8 ms is inside the 5-10 ms asked for: long enough that the largest delay jump (up to the sweep, a few ms) is spread over ~350 samples, short enough
+  that the restart still sounds immediate. Linear (not equal-power) because the old and new taps read the same delay line and are correlated.
+  Rapid retriggers: a retrigger during a crossfade turns what is heard at that moment (the current mix of up to 17 sets) into the fading-out part, and
+  starts a new 8 ms fade to the newly restarted set. Up to 16 older sets are kept; only if more than 16 restarts fall inside 8 ms is the quietest dropped.
+  Several note-ons on the same sample count as one restart. The panel shows the taps of the running (restarted) set.
+- Moving "Set LFO phase" still sets the phase instantly (unchanged, not part of this fix).
+Tests: `tests/test_chorus.py` 25 / 25 (the note-on check now sets the toggle on), `tests/ui_test_chorus.py` 29 / 29 (23 sliders, new cell),
+`tests/test_chorus_restart.py` 10 / 10 (-> `tests/results_Chorus_restart.md`): toggle off = output with MIDI bit-identical to no MIDI and to v1 (10 / 10 renders,
+all modes, 44.1 and 96 kHz); with the toggle off and on, 45 / 45 renders with default (off) identical to v1; toggle on restarts the phase; click measure
+(high-frequency energy of the difference to the no-MIDI render, relative to the signal's own HF content, 5 modes x 2 depths x 44.1/48/96 kHz x 3 notes):
+before worst 8.63 (median 2.80), after worst 0.89 (median 0.40), worst step in the difference 0.187 -> 0.057; from 60 ms after a restart v2 equals v1's
+restarted output (1e-11); rapid retriggers (gaps 1-20 ms, chords, note-off) worst 0.84 (v1: 7.52); mono compatibility and block-size independence kept.
+CPU (estimate, x86-64 JIT runner, one core): unchanged while no crossfade runs (~1.5 % of a core at 44.1 kHz); during an 8 ms crossfade a second set of taps is read.
+C-port mapping additions: controller 22 = Restart on note (0/1, default 0); `ch_restart()` and the crossfade block in the render loop; the LFO set array
+PH (17 x 3 doubles) in the module data; `ch_vsum(ph, pv)` = the voice tap sum for one LFO set (returns the sum, writes the tap delays). No new host features.

@@ -1,0 +1,735 @@
+desc:SunVox Chorus (original)
+tags:chorus ensemble bbd sunvox original
+//author: Jason Donnelly (leastfraction)
+//
+// SunVox Chorus - an ORIGINAL module (not a port of a SunVox module): an analog-BBD-style ensemble chorus in the spirit of
+// late-80s Roland BBD choruses (Juno / JX). It is built on the skeleton of the SunVox Flanger port in this collection
+// (slider conventions, LFO rate units, tempo sync, Set LFO phase, Response smoothing, panel), but its DSP is new.
+// No third-party code; the published Juno figures (rates, delays) were used as ideas only.
+//
+// Signal path: the stereo input is summed to mono for the "BBD": 4-pole low-pass (anti-alias style) -> optional compressor
+// half of a compander -> gentle soft saturation -> delay line. 2 or 3 voices read that line with 4-point cubic (Catmull-Rom)
+// interpolation; each voice's delay = base + sweep x slow LFO + vibrato x fast LFO, with the voices' LFOs spread in phase
+// (2 voices: 180 deg slow / 90 deg fast, 3 voices: 120 deg). Voice sum -> optional faint hiss -> 4-pole low-pass
+// (reconstruction style) -> expander half of the compander -> wet high-pass. Output: L = dry L + wet, R = dry R - wet,
+// so L + R contains no wet signal at all (mono-compatible). No feedback.
+// Depth is tapered (4 x d^2: 50 % = the mode's nominal values) and the total pitch deviation is soft-capped at about 21 cents,
+// so high settings never get seasick; below 25 % the wet signal also fades out, so low settings are barely there.
+// Modes: Manual (the knobs), I, II, I+II (slow sweep + fast shimmer) and Ensemble (3 voices, 120 deg).
+// DSP state and maths are plain doubles, integer-free and deterministic (seeded noise), separated from the panel code
+// (functions ch_*; the panel ui_* only reads sliders and the UX[] live values). See NOTES.md for the C-port mapping.
+// The GUI (@gfx 640 400, resizable, HiDPI) edits the hidden sliders; the display shows every voice's delay tap moving.
+
+slider1:sv_mode=1<0,4,1{Manual,I,II,I+II,Ensemble}>-Mode
+slider2:sv_depth=50<0,100,1>-Depth
+slider3:sv_mix=50<0,100,1>-Mix
+slider4:sv_out=0<-240,120,1>-Output
+slider5:sv_delay=166<50,2000,1>-Delay
+slider6:sv_sweep=370<0,1000,1>-Sweep
+slider7:sv_voices=0<0,1,1{2 voices,3 voices}>-Voices
+slider8:sv_vibr=70<30,120,1>-Vibrato rate
+slider9:sv_vibd=0<0,100,1>-Vibrato depth
+slider10:sv_wave=0<0,2,1{triangle,rounded,sine}>-LFO waveform
+slider11:sv_lfof=10<0,512,1>-LFO freq
+slider12:sv_lfou=0<0,6,1{Hz*0.05,ms,Hz,tick,line,line/2,line/3}>-LFO freq unit
+slider13:sv_lfop=0<0,256,1>-Set LFO phase
+slider14:sv_bpm=0<0,400,1>-Tempo
+slider15:sv_tpl=6<1,31,1>-Ticks per line
+slider16:sv_resp=128<0,256,1>-Response
+slider17:sv_lp=90<40,160,1>-BBD low-pass
+slider18:sv_hp=80<20,200,1>-Wet high-pass
+slider19:sv_sat=25<0,100,1>-Saturation
+slider20:sv_hiss=0<0,100,1>-Hiss
+slider21:sv_comp=0<0,1,1{off,on}>-Compander
+slider22:sv_byp=0<0,1,1{off,on}>-Bypass
+
+in_pin:left input
+in_pin:right input
+out_pin:left output
+out_pin:right output
+
+@init
+// ---------------- memory
+ch_n = 1024; while (ch_n < 0.065 * srate + 16) ( ch_n *= 2; );   // delay line, power of two >= 65 ms
+ch_m = ch_n - 1;
+BUF = 0; BQ = BUF + ch_n;                   // 5 biquads x 8 values (b0 b1 b2 a1 a2 z1 z2 -)
+F_LP1 = BQ; F_LP2 = BQ + 8; F_LP3 = BQ + 16; F_LP4 = BQ + 24; F_HP = BQ + 32;
+UI = BQ + 48;
+UV = UI; UMIN = UI + 32; UMAX = UI + 64; UDEF = UI + 96; UST = UI + 128; UT = UI + 160; UL = UI + 192; UF = UI + 224;
+UX = UI + 256;                              // live values for the panel (written by @block, read by @gfx)
+ch_nro = UX + 32;                           // pending note-on offsets of this block (16)
+sv_memtop = ch_nro + 16;
+freembuf(sv_memtop);
+memset(0, 0, sv_memtop);
+ch_tiny = 10 ^ (-25);
+ch_wp = 0; ch_ph = 0; ch_pv = 0; ch_rs = 22222; ch_env = 0.25; ch_first = 1; ch_prev_p = -1;
+ch_bpos = 0; ch_nrs = 0; ch_nri = 0;
+UMIN[1]=0;UMAX[1]=4;UDEF[1]=1;UST[1]=1;UL[1]=1;UF[1]=0;
+UMIN[2]=0;UMAX[2]=100;UDEF[2]=50;UST[2]=2;UL[2]=0;UF[2]=1;
+UMIN[3]=0;UMAX[3]=100;UDEF[3]=50;UST[3]=2;UL[3]=0;UF[3]=1;
+UMIN[4]=-240;UMAX[4]=120;UDEF[4]=0;UST[4]=5;UL[4]=0;UF[4]=4;
+UMIN[5]=50;UMAX[5]=2000;UDEF[5]=166;UST[5]=5;UL[5]=0;UF[5]=2;
+UMIN[6]=0;UMAX[6]=1000;UDEF[6]=370;UST[6]=10;UL[6]=0;UF[6]=2;
+UMIN[7]=0;UMAX[7]=1;UDEF[7]=0;UST[7]=1;UL[7]=2;UF[7]=0;
+UMIN[8]=30;UMAX[8]=120;UDEF[8]=70;UST[8]=1;UL[8]=0;UF[8]=3;
+UMIN[9]=0;UMAX[9]=100;UDEF[9]=0;UST[9]=2;UL[9]=0;UF[9]=1;
+UMIN[10]=0;UMAX[10]=2;UDEF[10]=0;UST[10]=1;UL[10]=3;UF[10]=0;
+UMIN[11]=0;UMAX[11]=512;UDEF[11]=10;UST[11]=1;UL[11]=0;UF[11]=6;
+UMIN[12]=0;UMAX[12]=6;UDEF[12]=0;UST[12]=1;UL[12]=4;UF[12]=0;
+UMIN[13]=0;UMAX[13]=256;UDEF[13]=0;UST[13]=2;UL[13]=0;UF[13]=0;
+UMIN[14]=0;UMAX[14]=400;UDEF[14]=0;UST[14]=1;UL[14]=0;UF[14]=7;
+UMIN[15]=1;UMAX[15]=31;UDEF[15]=6;UST[15]=1;UL[15]=0;UF[15]=0;
+UMIN[16]=0;UMAX[16]=256;UDEF[16]=128;UST[16]=4;UL[16]=0;UF[16]=0;
+UMIN[17]=40;UMAX[17]=160;UDEF[17]=90;UST[17]=2;UL[17]=0;UF[17]=5;
+UMIN[18]=20;UMAX[18]=200;UDEF[18]=80;UST[18]=5;UL[18]=0;UF[18]=8;
+UMIN[19]=0;UMAX[19]=100;UDEF[19]=25;UST[19]=2;UL[19]=0;UF[19]=1;
+UMIN[20]=0;UMAX[20]=100;UDEF[20]=0;UST[20]=2;UL[20]=0;UF[20]=9;
+UMIN[21]=0;UMAX[21]=1;UDEF[21]=0;UST[21]=1;UL[21]=5;UF[21]=0;
+UMIN[22]=0;UMAX[22]=1;UDEF[22]=0;UST[22]=1;UL[22]=5;UF[22]=0;
+ui_sc = 1; ui_lastid = 0; ui_act = 0; ui_drag = 0; ui_hold = 0; ui_touch_n = 0; ui_commit = 0;
+gfx_ext_retina = 1;
+
+// ================= DSP (the C port covers @init memory, the ch_* functions, @slider, @block and @sample) =================
+// RBJ biquads (direct form II transposed), coefficients for the actual sample rate
+function ch_bq_set(c, fc, q, hp) local(w, cs, al, a0)
+(
+  w = 2 * $pi * fc / srate; cs = cos(w); al = sin(w) / (2 * q); a0 = 1 + al;
+  hp ? ( c[0] = (1 + cs) / 2 / a0; c[1] = -(1 + cs) / a0; ) : ( c[0] = (1 - cs) / 2 / a0; c[1] = (1 - cs) / a0; );
+  c[2] = c[0]; c[3] = -2 * cs / a0; c[4] = (1 - al) / a0;
+);
+function ch_bq(c, x) local(y) ( y = c[0] * x + c[5]; c[5] = c[1] * x - c[3] * y + c[6]; c[6] = c[2] * x - c[4] * y; y; );
+function ch_flush(c) ( abs(c[5]) < ch_tiny ? c[5] = 0; abs(c[6]) < ch_tiny ? c[6] = 0; );
+// soft saturation: rational tanh approximation, exact clip at |x| >= 3
+function ch_sc(x) ( x >= 3 ? 1 : x <= -3 ? -1 : x * (27 + x * x) / (27 + 9 * x * x); );
+// slow LFO shape for phase p (0..1), 0..1 (0 at p = 0, 1 at p = 0.5): triangle, rounded triangle, sine
+function ch_slow(p) local(t)
+(
+  t = 1 - 4 * abs(p - 0.5);                   // -1 .. 1 triangle
+  ctl_wave == 1 ? t = 1.5 * t - 0.5 * t * t * t : ctl_wave == 2 ? t = -cos(2 * $pi * p);
+  0.5 + 0.5 * t;
+);
+// 4-point cubic (Catmull-Rom) read, d = delay in samples (>= 2)
+function ch_rd(d) local(rp, i, f, xm, x0, x1, x2)
+(
+  rp = ch_wp - d; i = floor(rp); f = rp - i;
+  xm = BUF[(i - 1 + ch_n) & ch_m]; x0 = BUF[(i + ch_n) & ch_m]; x1 = BUF[(i + 1 + ch_n) & ch_m]; x2 = BUF[(i + 2 + ch_n) & ch_m];
+  ((((0.5 * (x2 - xm) + 1.5 * (x0 - x1)) * f + (xm - 2.5 * x0 + 2 * x1 - 0.5 * x2)) * f + 0.5 * (x1 - xm)) * f + x0);
+);
+// slow LFO frequency (Hz) of the Manual mode, from LFO freq + unit (same units as the Flanger port); 0 = stopped
+function ch_rate() local(f, u, tk)
+(
+  f = ctl_lfof; u = ctl_lfou; tk = 60 / (24 * ch_bpm);      // seconds per song tick
+  f <= 0 ? 0 : u == 0 ? f * 200 / 4096 : u == 1 ? 1000 / f : u == 2 ? f : u == 3 ? 1 / (f * tk) : (u - 3) / (f * ctl_tpl * tk);
+);
+// mode tables: voices, base ms, sweep ms (peak-to-peak), slow Hz, vibrato Hz, vibrato ms (peak)
+function ch_targets() local(x, s, ks, ps, pv, p, g, wf, mix)
+(
+  ch_bpm = ctl_bpm > 0 ? ctl_bpm : max(20, min(999, tempo));
+  ctl_mode == 1 ? ( ch_nv = 2; ch_b = 1.66; ch_sw = 3.7; ch_fs = 0.51; ch_fv = 7.0; ch_av = 0; ) :
+  ctl_mode == 2 ? ( ch_nv = 2; ch_b = 1.66; ch_sw = 3.7; ch_fs = 0.86; ch_fv = 7.0; ch_av = 0; ) :
+  ctl_mode == 3 ? ( ch_nv = 2; ch_b = 1.66; ch_sw = 3.0; ch_fs = 0.51; ch_fv = 7.5; ch_av = 0.06; ) :
+  ctl_mode == 4 ? ( ch_nv = 3; ch_b = 4.0;  ch_sw = 2.0; ch_fs = 0.62; ch_fv = 6.2; ch_av = 0.07; ) :
+  ( ch_nv = 2 + ctl_voices; ch_b = ctl_delay / 100; ch_sw = ctl_sweep / 100; ch_fs = ch_rate(); ch_fv = ctl_vibr / 10; ch_av = ctl_vibd / 100 * 0.25; );
+  ch_sync = ctl_mode == 0 && ctl_lfou >= 3;
+  // tapered depth and the pitch cap (peak frequency deviation of slow + fast LFO, soft-limited to 0.012 = ~21 cents)
+  x = ctl_depth / 100; s = 4 * x * x;
+  ks = ctl_wave == 0 ? 2 : ctl_wave == 1 ? 3 : $pi;          // max delay slope / (sweep x rate)
+  ps = ks * ch_sw * s / 1000 * ch_fs; pv = 2 * $pi * ch_fv * ch_av * s / 1000;
+  p = (ps + pv) / 0.012; g = 1 / sqrt(sqrt(1 + p * p * p * p));
+  t_sw = min(25, ch_sw * s * g); t_av = ch_av * s * g; t_b = ch_b;
+  ch_pdev = (ps + pv) * g;                                   // for the panel
+  // wet fades in over the first 25 % of Depth (smoothstep), so very low depth is barely there
+  wf = min(1, x / 0.25); wf = wf * wf * (3 - 2 * wf);
+  mix = ctl_mix / 100;
+  t_gd = min(1, 2 * (1 - mix)); t_gw = min(1, 2 * mix) * 0.8 * wf;
+  t_og = 10 ^ (ctl_out / 200);
+  t_v3 = ch_nv == 3;
+  t_o2 = ch_nv == 3 ? 1 / 3 : 0.5; t_q2 = ch_nv == 3 ? 1 / 3 : 0.25;  // phase offsets of voice 2 (slow / vibrato); voice 3 = 2/3
+  t_byp = ctl_byp;
+);
+function ch_setphase() ( ch_ph = ctl_lfop / 256; ch_pv = 0; );
+function ch_apply()
+(
+  ctl_mode = max(0, min(4, floor(sv_mode + 0.5))); ctl_depth = max(0, min(100, floor(sv_depth + 0.5)));
+  ctl_mix = max(0, min(100, floor(sv_mix + 0.5))); ctl_out = max(-240, min(120, floor(sv_out + 0.5)));
+  ctl_delay = max(50, min(2000, floor(sv_delay + 0.5))); ctl_sweep = max(0, min(1000, floor(sv_sweep + 0.5)));
+  ctl_voices = max(0, min(1, floor(sv_voices + 0.5))); ctl_vibr = max(30, min(120, floor(sv_vibr + 0.5)));
+  ctl_vibd = max(0, min(100, floor(sv_vibd + 0.5))); ctl_wave = max(0, min(2, floor(sv_wave + 0.5)));
+  ctl_lfof = max(0, min(512, floor(sv_lfof + 0.5))); ctl_lfou = max(0, min(6, floor(sv_lfou + 0.5)));
+  ctl_lfop = max(0, min(256, floor(sv_lfop + 0.5))); ctl_bpm = max(0, min(400, floor(sv_bpm + 0.5)));
+  ctl_tpl = max(1, min(31, floor(sv_tpl + 0.5))); ctl_resp = max(0, min(256, floor(sv_resp + 0.5)));
+  ctl_lp = max(40, min(160, floor(sv_lp + 0.5))); ctl_hp = max(20, min(200, floor(sv_hp + 0.5)));
+  ctl_sat = max(0, min(100, floor(sv_sat + 0.5))); ctl_hiss = max(0, min(100, floor(sv_hiss + 0.5)));
+  ctl_comp = max(0, min(1, floor(sv_comp + 0.5))); ctl_byp = max(0, min(1, floor(sv_byp + 0.5)));
+  // filters: 4-pole Butterworth low-pass before and after the line, 2-pole Butterworth wet high-pass
+  ch_fc = min(ctl_lp * 100, 0.45 * srate);
+  ch_bq_set(F_LP1, ch_fc, 0.5411961, 0); ch_bq_set(F_LP2, ch_fc, 1.3065630, 0);
+  ch_bq_set(F_LP3, ch_fc, 0.5411961, 0); ch_bq_set(F_LP4, ch_fc, 1.3065630, 0);
+  ch_bq_set(F_HP, ctl_hp, 0.7071068, 1);
+  // Response: one-pole smoothing of the delay / gain parameters, 0.05 Hz (0) .. 51 Hz (256)
+  ch_a = 1 - exp(-2 * $pi * 0.05 * 2 ^ (ctl_resp / 25.6) / srate);
+  ch_ab = 1 - exp(-1 / (0.02 * srate));                      // bypass crossfade, 20 ms
+  ch_ae = 1 - exp(-1 / (0.01 * srate));                      // compander envelope, 10 ms
+  ch_k = ctl_sat / 100; ch_drv = 1 + 3 * ch_k;
+  ch_hamp = ctl_hiss > 0 ? 10 ^ ((-90 + 0.4 * ctl_hiss) / 20) * 2 : 0;
+  ch_targets();
+  ch_first ? (                                               // start at the targets (no glide on load)
+    ch_first = 0; s_b = t_b; s_sw = t_sw; s_av = t_av; s_gd = t_gd; s_gw = t_gw; s_og = t_og; s_v3 = t_v3; s_o2 = t_o2; s_q2 = t_q2; s_byp = t_byp;
+    ch_prev_p = ctl_lfop; ch_setphase();
+  ) : ctl_lfop != ch_prev_p ? ( ch_prev_p = ctl_lfop; ch_setphase(); );
+);
+// ================= panel (not part of the DSP) =================
+function ui_nm(id, s) (
+  id === 1 ? strcpy(s, "Mode") :
+  id === 2 ? strcpy(s, "Depth") :
+  id === 3 ? strcpy(s, "Mix") :
+  id === 4 ? strcpy(s, "Output") :
+  id === 5 ? strcpy(s, "Delay") :
+  id === 6 ? strcpy(s, "Sweep") :
+  id === 7 ? strcpy(s, "Voices") :
+  id === 8 ? strcpy(s, "Vibrato rate") :
+  id === 9 ? strcpy(s, "Vibrato depth") :
+  id === 10 ? strcpy(s, "LFO waveform") :
+  id === 11 ? strcpy(s, "LFO freq") :
+  id === 12 ? strcpy(s, "LFO freq unit") :
+  id === 13 ? strcpy(s, "Set LFO phase") :
+  id === 14 ? strcpy(s, "Tempo") :
+  id === 15 ? strcpy(s, "Ticks per line") :
+  id === 16 ? strcpy(s, "Response") :
+  id === 17 ? strcpy(s, "BBD low-pass") :
+  id === 18 ? strcpy(s, "Wet high-pass") :
+  id === 19 ? strcpy(s, "Saturation") :
+  id === 20 ? strcpy(s, "Hiss") :
+  id === 21 ? strcpy(s, "Compander") :
+  id === 22 ? strcpy(s, "Bypass") :
+  strcpy(s, "");
+);
+function ui_read() ( UV[1] = sv_mode; UV[2] = sv_depth; UV[3] = sv_mix; UV[4] = sv_out; UV[5] = sv_delay; UV[6] = sv_sweep; UV[7] = sv_voices; UV[8] = sv_vibr; UV[9] = sv_vibd; UV[10] = sv_wave; UV[11] = sv_lfof; UV[12] = sv_lfou; UV[13] = sv_lfop; UV[14] = sv_bpm; UV[15] = sv_tpl; UV[16] = sv_resp; UV[17] = sv_lp; UV[18] = sv_hp; UV[19] = sv_sat; UV[20] = sv_hiss; UV[21] = sv_comp; UV[22] = sv_byp; );
+function ui_write(id, v) (
+  id === 1 ? ( sv_mode = v );
+  id === 2 ? ( sv_depth = v );
+  id === 3 ? ( sv_mix = v );
+  id === 4 ? ( sv_out = v );
+  id === 5 ? ( sv_delay = v );
+  id === 6 ? ( sv_sweep = v );
+  id === 7 ? ( sv_voices = v );
+  id === 8 ? ( sv_vibr = v );
+  id === 9 ? ( sv_vibd = v );
+  id === 10 ? ( sv_wave = v );
+  id === 11 ? ( sv_lfof = v );
+  id === 12 ? ( sv_lfou = v );
+  id === 13 ? ( sv_lfop = v );
+  id === 14 ? ( sv_bpm = v );
+  id === 15 ? ( sv_tpl = v );
+  id === 16 ? ( sv_resp = v );
+  id === 17 ? ( sv_lp = v );
+  id === 18 ? ( sv_hp = v );
+  id === 19 ? ( sv_sat = v );
+  id === 20 ? ( sv_hiss = v );
+  id === 21 ? ( sv_comp = v );
+  id === 22 ? ( sv_byp = v );
+);
+function ui_notify(id, e) (   // slider_automate(var) = touch / change, (var, 1) = end touch
+  id === 1 ? ( e ? slider_automate(sv_mode, 1) : slider_automate(sv_mode) );
+  id === 2 ? ( e ? slider_automate(sv_depth, 1) : slider_automate(sv_depth) );
+  id === 3 ? ( e ? slider_automate(sv_mix, 1) : slider_automate(sv_mix) );
+  id === 4 ? ( e ? slider_automate(sv_out, 1) : slider_automate(sv_out) );
+  id === 5 ? ( e ? slider_automate(sv_delay, 1) : slider_automate(sv_delay) );
+  id === 6 ? ( e ? slider_automate(sv_sweep, 1) : slider_automate(sv_sweep) );
+  id === 7 ? ( e ? slider_automate(sv_voices, 1) : slider_automate(sv_voices) );
+  id === 8 ? ( e ? slider_automate(sv_vibr, 1) : slider_automate(sv_vibr) );
+  id === 9 ? ( e ? slider_automate(sv_vibd, 1) : slider_automate(sv_vibd) );
+  id === 10 ? ( e ? slider_automate(sv_wave, 1) : slider_automate(sv_wave) );
+  id === 11 ? ( e ? slider_automate(sv_lfof, 1) : slider_automate(sv_lfof) );
+  id === 12 ? ( e ? slider_automate(sv_lfou, 1) : slider_automate(sv_lfou) );
+  id === 13 ? ( e ? slider_automate(sv_lfop, 1) : slider_automate(sv_lfop) );
+  id === 14 ? ( e ? slider_automate(sv_bpm, 1) : slider_automate(sv_bpm) );
+  id === 15 ? ( e ? slider_automate(sv_tpl, 1) : slider_automate(sv_tpl) );
+  id === 16 ? ( e ? slider_automate(sv_resp, 1) : slider_automate(sv_resp) );
+  id === 17 ? ( e ? slider_automate(sv_lp, 1) : slider_automate(sv_lp) );
+  id === 18 ? ( e ? slider_automate(sv_hp, 1) : slider_automate(sv_hp) );
+  id === 19 ? ( e ? slider_automate(sv_sat, 1) : slider_automate(sv_sat) );
+  id === 20 ? ( e ? slider_automate(sv_hiss, 1) : slider_automate(sv_hiss) );
+  id === 21 ? ( e ? slider_automate(sv_comp, 1) : slider_automate(sv_comp) );
+  id === 22 ? ( e ? slider_automate(sv_byp, 1) : slider_automate(sv_byp) );
+);
+function ui_chg(id) ( id === 1 ? sliderchange(sv_mode); id === 2 ? sliderchange(sv_depth); id === 3 ? sliderchange(sv_mix); id === 4 ? sliderchange(sv_out); id === 5 ? sliderchange(sv_delay); id === 6 ? sliderchange(sv_sweep); id === 7 ? sliderchange(sv_voices); id === 8 ? sliderchange(sv_vibr); id === 9 ? sliderchange(sv_vibd); id === 10 ? sliderchange(sv_wave); id === 11 ? sliderchange(sv_lfof); id === 12 ? sliderchange(sv_lfou); id === 13 ? sliderchange(sv_lfop); id === 14 ? sliderchange(sv_bpm); id === 15 ? sliderchange(sv_tpl); id === 16 ? sliderchange(sv_resp); id === 17 ? sliderchange(sv_lp); id === 18 ? sliderchange(sv_hp); id === 19 ? sliderchange(sv_sat); id === 20 ? sliderchange(sv_hiss); id === 21 ? sliderchange(sv_comp); id === 22 ? sliderchange(sv_byp); );
+function ui_desc(id, s) (
+  id === 1 ? strcpy(s, "Mode: Manual uses the Voices / LFO knobs; I, II, I+II and Ensemble are fixed Juno / ensemble-style settings (Depth still scales them)") :
+  id === 2 ? strcpy(s, "Depth: tapered (50 % = the nominal sweep of the mode); low = barely there, the pitch wobble is capped at about 21 cents") :
+  id === 3 ? strcpy(s, "Mix: 0 = dry only, 50 % = dry + wet at full level (Juno style), 100 = wet only (L = dry + wet, R = dry - wet)") :
+  id === 4 ? strcpy(s, "Output: output level, -24 .. +12 dB") :
+  id === 5 ? strcpy(s, "Delay (Manual): shortest delay of the voices, 0.5 - 20 ms") :
+  id === 6 ? strcpy(s, "Sweep (Manual): how far the slow LFO moves the delay (peak to peak, at Depth 50 %), 0 - 10 ms") :
+  id === 7 ? strcpy(s, "Voices (Manual): 2 voices with opposite slow LFOs, or 3 voices 120 deg apart (ensemble)") :
+  id === 8 ? strcpy(s, "Vibrato rate (Manual): speed of the fast LFO (shimmer), 3 - 12 Hz") :
+  id === 9 ? strcpy(s, "Vibrato depth (Manual): depth of the fast LFO, 100 % = 0.25 ms peak at Depth 50 %; 0 = off") :
+  id === 10 ? strcpy(s, "LFO waveform (all modes): triangle (classic BBD chorus), rounded triangle, or sine for the slow LFO") :
+  id === 11 ? strcpy(s, "LFO freq (Manual): speed of the slow LFO, in the unit chosen by LFO freq unit") :
+  id === 12 ? strcpy(s, "LFO freq unit (Manual): Hz*0.05 (steps of 0.049 Hz), ms (period), Hz, tick / line / line/2 / line/3 (tempo sync, locked to the song position)") :
+  id === 13 ? strcpy(s, "Set LFO phase: moving it sets the slow LFO phase (0-256 = one cycle); every MIDI note-on restarts the LFO at this phase") :
+  id === 14 ? strcpy(s, "Tempo: BPM for the tick / line units; 0 = host tempo, locked to the song position while playing; a set Tempo free-runs") :
+  id === 15 ? strcpy(s, "Ticks per line: song speed for the line units (SunVox default 6; a tick is 1/24 beat)") :
+  id === 16 ? strcpy(s, "Response: how fast delay, depth and level changes glide (0 = about 3 s, 128 = about 0.1 s, 256 = instant)") :
+  id === 17 ? strcpy(s, "BBD low-pass: 4-pole low-pass before and after the delay line (BBD anti-alias / reconstruction style), 4 - 16 kHz") :
+  id === 18 ? strcpy(s, "Wet high-pass: removes lows from the chorus signal only, 20 - 200 Hz") :
+  id === 19 ? strcpy(s, "Saturation: gentle soft clipping of the signal entering the delay line (wet path only)") :
+  id === 20 ? strcpy(s, "Hiss: faint BBD-style noise in the wet path (off by default; -90 .. -50 dB)") :
+  id === 21 ? strcpy(s, "Compander: 2:1 compress before the line, expand after it (NE570 style): hiss falls with the signal, slight breathing") :
+  id === 22 ? strcpy(s, "Bypass: 20 ms crossfade to the unprocessed input (the chorus keeps running, so it comes back without a click)") :
+  strcpy(s, "");
+);
+function ui_lbl(set, v, s) (
+  set === 1 && v === 0 ? strcpy(s, "Manual");
+  set === 1 && v === 1 ? strcpy(s, "I");
+  set === 1 && v === 2 ? strcpy(s, "II");
+  set === 1 && v === 3 ? strcpy(s, "I+II");
+  set === 1 && v === 4 ? strcpy(s, "Ens.");
+  set === 2 && v === 0 ? strcpy(s, "2 voices");
+  set === 2 && v === 1 ? strcpy(s, "3 voices");
+  set === 3 && v === 0 ? strcpy(s, "triangle");
+  set === 3 && v === 1 ? strcpy(s, "rounded");
+  set === 3 && v === 2 ? strcpy(s, "sine");
+  set === 4 && v === 0 ? strcpy(s, "Hz*0.05");
+  set === 4 && v === 1 ? strcpy(s, "ms");
+  set === 4 && v === 2 ? strcpy(s, "Hz");
+  set === 4 && v === 3 ? strcpy(s, "tick");
+  set === 4 && v === 4 ? strcpy(s, "line");
+  set === 4 && v === 5 ? strcpy(s, "line/2");
+  set === 4 && v === 6 ? strcpy(s, "line/3");
+  set === 5 && v === 0 ? strcpy(s, "off");
+  set === 5 && v === 1 ? strcpy(s, "on");
+);
+
+// ======================================================================================================
+// Custom UI (@gfx) of SunVox Chorus (original). All 22 sliders are hidden in REAPER's default panel; this panel edits them.
+// Same framework and editing protocol as the Flanger port: every change writes the slider, calls slider_automate() and asks
+// @block to apply it (ui_commit); at the end of a gesture the touch ends, the host gets sliderchange() and one undo point.
+// The panel never touches DSP state: it reads the sliders and the live values UX[] written by @block
+// (voice delays, LFO phases, smoothed base / sweep / vibrato, rates, pitch deviation).
+// Display: every voice's delay over one slow-LFO cycle (curve + vibrato band), its live tap (dot), a strip with the taps
+// moving along the delay line, and a readout. Layout: logical 640 x 400, scaled by ui_sc, nothing leaves the window.
+// ======================================================================================================
+function ui_px(v) ( max(0, floor(v * ui_sc + 0.5)); );
+function ui_fill(x, y, w, h) local(x0, y0)
+(
+  x0 = ui_px(x); y0 = ui_px(y);
+  gfx_rect(x0, y0, max(1, ui_px(x + w) - x0), max(1, ui_px(y + h) - y0));
+);
+function ui_col(r, g, b) ( gfx_set(r / 255, g / 255, b / 255, 1); );
+function ui_cola(r, g, b, a) ( gfx_set(r / 255, g / 255, b / 255, a); );
+// text in a logical rectangle; fl: 1 = centre, 2 = right, 4 = vertical centre (gfx_drawstr flags)
+function ui_text(s, x, y, w, h, fl) ( gfx_x = ui_px(x); gfx_y = ui_px(y); gfx_drawstr(s, fl, ui_px(x + w), ui_px(y + h)); );
+// formant colours F1..F5
+function ui_fcol(a, al) (
+  a === 0 ? gfx_set(1, 0.62, 0.24, al) : a === 1 ? gfx_set(0.95, 0.82, 0.28, al) : a === 2 ? gfx_set(0.40, 0.85, 0.55, al) :
+  a === 3 ? gfx_set(0.28, 0.73, 0.92, al) : gfx_set(0.72, 0.52, 0.96, al);
+);
+
+// ---- edit lifecycle
+function ui_edit_begin() ( ui_drag = 1; ui_hold = 0; );
+function ui_edit_set(id, nv)
+(
+  nv = floor(nv + 0.5);
+  nv < UMIN[id] ? ( nv = UMIN[id] );
+  nv > UMAX[id] ? ( nv = UMAX[id] );
+  nv !== floor(UV[id] + 0.5) ? (
+    ui_write(id, nv); UV[id] = nv;
+    ui_notify(id, 0);                           // slider_automate(): records automation / touch
+    UT[id] === 0 ? ( UT[id] = 1; ui_touch_n += 1; );
+    ui_commit = 1;                              // @block applies it (live)
+  );
+);
+function ui_edit_end() local(i)
+(
+  ui_drag = 0; ui_hold = 0;
+  ui_touch_n > 0 ? (
+    i = 1;
+    loop(22,
+      UT[i] ? ( ui_notify(i, 1); ui_chg(i); UT[i] = 0; );   // end touch, then sliderchange()
+      i += 1;
+    );
+    ui_touch_n = 0;
+    ui_commit = 1;
+    sliderchange(-1);                           // new undo point
+  );
+);
+function ui_set1(id, nv) ( ui_edit_begin(); ui_edit_set(id, nv); ui_edit_end(); );
+
+// ---- right-click menus (enum: pick a value; numeric: reset / min / max)
+function ui_menu(id, v) local(mn, mx, i, r)
+(
+  mn = UMIN[id]; mx = UMAX[id];
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  UL[id] > 0 ? (
+    strcpy(#ui_m, "");
+    i = mn;
+    while (i <= mx) (
+      i === v ? strcat(#ui_m, "!");
+      ui_lbl(UL[id], i - mn, #ui_t);
+      strcat(#ui_m, #ui_t);
+      i < mx ? strcat(#ui_m, "|");
+      i += 1;
+    );
+    r = gfx_showmenu(#ui_m);
+    r > 0 ? ui_set1(id, mn + r - 1);
+  ) : (
+    strcpy(#ui_m, "Reset to default|Minimum|Maximum");
+    r = gfx_showmenu(#ui_m);
+    r === 1 ? ui_set1(id, UDEF[id]) :
+    r === 2 ? ui_set1(id, mn) :
+    r === 3 ? ui_set1(id, mx);
+  );
+  ui_ignore = 1;                                // swallow the mouse-up that closed the menu
+);
+
+function ui_valstr(id, v, s) local(u)
+(
+  UL[id] > 0 ? ui_lbl(UL[id], v - UMIN[id], s) :
+  UF[id] === 1 ? sprintf(s, "%d %%", v) :
+  UF[id] === 2 ? sprintf(s, "%.2f ms", v / 100) :
+  UF[id] === 3 ? sprintf(s, "%.1f Hz", v / 10) :
+  UF[id] === 4 ? sprintf(s, "%+.1f dB", v / 10) :
+  UF[id] === 5 ? sprintf(s, "%.1f kHz", v / 10) :
+  UF[id] === 8 ? sprintf(s, "%d Hz", v) :
+  UF[id] === 9 ? ( v > 0 ? sprintf(s, "%d %%", v) : strcpy(s, "off") ) :
+  UF[id] === 6 ? (
+    u = floor(UV[12] + 0.5);
+    u === 0 ? sprintf(s, "%d (%.2f Hz)", v, v * 200 / 4096) :
+    u === 1 ? ( v > 0 ? sprintf(s, "%d ms", v) : sprintf(s, "0 (stopped)") ) :
+    u === 2 ? sprintf(s, "%d Hz", v) :
+    u === 3 ? sprintf(s, "%d tick", v) : u === 4 ? sprintf(s, "%d line", v) : u === 5 ? sprintf(s, "%d line/2", v) : sprintf(s, "%d line/3", v);
+  ) :
+  UF[id] === 7 ? ( v > 0 ? sprintf(s, "%d BPM", v) : sprintf(s, "host (%d BPM)", UX[5]) ) :
+  sprintf(s, "%d", v);
+);
+
+// ---- one editable cell. bar = 1: tinted fill proportional to the value.
+//   drag (up / right = more; Shift or Ctrl = fine /10; both = /100), wheel (Shift/Ctrl = 1 unit),
+//   double-click = default, right-click = menu; enum cells: click = next (Shift: previous), wheel steps.
+function ui_cell(id, x, y, w, h, bar) local(hov, v, mn, mx, rng, isenum, fw, nv, act, d)
+(
+  v = floor(UV[id] + 0.5); mn = UMIN[id]; mx = UMAX[id]; rng = mx - mn; isenum = UL[id] > 0;
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && (ui_act === 0 || ui_act === id) && !ui_ignore;
+  hov ? ( ui_hot = id );
+  hov && ui_lpress ? (
+    (ui_lastid === id && ui_now - ui_lastt < 0.35) ? (
+      ui_lastid = 0;
+      ui_set1(id, UDEF[id]);                    // double-click: default
+    ) : (
+      ui_lastid = id; ui_lastt = ui_now;
+      isenum ? (
+        nv = v + (ui_shift ? -1 : 1);
+        nv > mx ? ( nv = mn ) : nv < mn ? ( nv = mx );
+        ui_set1(id, nv);
+      ) : (
+        ui_act = id; ui_v0 = v; ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; ui_edit_begin();
+      );
+    );
+  );
+  hov && ui_rpress ? ui_menu(id, v);
+  ui_act === id && ui_l ? (
+    ui_fine !== ui_m0 ? ( ui_v0 = floor(UV[id] + 0.5); ui_x0 = ui_mx; ui_y0 = ui_my; ui_m0 = ui_fine; );
+    fw = (ui_shift && ui_ctrl) ? 0.01 : ui_fine ? 0.1 : 1;
+    ui_edit_set(id, ui_v0 + ((ui_mx - ui_x0) - (ui_my - ui_y0)) * rng / 250 * fw);
+  );
+  hov && mouse_wheel !== 0 && ui_act === 0 ? (
+    ui_edit_begin();
+    d = mouse_wheel > 0 ? 1 : -1;
+    ui_edit_set(id, floor(UV[id] + 0.5) + d * ((isenum || ui_fine) ? 1 : UST[id]));
+    ui_hold = ui_now + 0.4;                     // end of wheel gesture
+    mouse_wheel = 0;
+  );
+  act = ui_act === id;
+  v = floor(UV[id] + 0.5);
+  act ? ui_col(78, 98, 124) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+  ui_fill(x, y, w, h);
+  (bar && rng > 0) ? (
+    gfx_set(0.20, 0.50, 0.85, 0.50);
+    ui_fill(x, y, w * (v - mn) / rng, h);
+  );
+  ui_valstr(id, v, #ui_s);
+  ui_dim ? ui_col(125, 137, 150) : ui_col(228, 234, 240);
+  ui_text(#ui_s, x, y, w, h, 5);
+);
+
+// ---- displays (display-only maths; the audio code is not called)
+function ui_slow(p, wv) local(t)
+(
+  p -= floor(p); t = 1 - 4 * abs(p - 0.5);
+  wv === 1 ? t = 1.5 * t - 0.5 * t * t * t : wv === 2 ? t = -cos(2 * $pi * p);
+  0.5 + 0.5 * t;
+);
+function ui_voices(x, y, w, h) local(px, pw, py, ph, k, v, nv, wv, ymax, dl, yy, off, al, hov, sy, sh, xx, dm)
+(
+  ui_col(15, 20, 27); ui_fill(x, y, w, h);
+  px = x + 28; pw = w - 36; py = y + 16; ph = h - 46;
+  nv = UX[6] > 2.5 ? 3 : 2; wv = floor(UV[10] + 0.5);
+  ymax = max(6, ceil(UX[7] + UX[8] + 2 * UX[9] + 1));
+  k = 0;
+  loop(ymax + 1,
+    (k % (ymax > 12 ? 5 : 2)) === 0 ? (
+      yy = py + ph - ph * k / ymax;
+      ui_col(34, 44, 56); ui_fill(px, yy, pw, 1); gfx_setfont(2); ui_col(90, 104, 120); sprintf(#ui_t, "%d", k); ui_text(#ui_t, x + 1, yy - 5, 24, 10, 2);
+    );
+    k += 1;
+  );
+  v = 0;
+  loop(nv,
+    off = v === 0 ? 0 : v === 1 ? UX[14] : 2 / 3;
+    al = v === 2 ? UX[13] : 1;
+    k = 0;
+    loop(128,
+      dl = UX[7] + UX[8] * ui_slow(k / 128 + off, wv);
+      ui_fcol(v === 0 ? 3 : v === 1 ? 2 : 4, 0.22 * al); ui_fill(px + pw * k / 128, py + ph - ph * (dl + 2 * UX[9]) / ymax, pw / 128 + 0.6, max(1, ph * 2 * UX[9] / ymax));
+      ui_fcol(v === 0 ? 3 : v === 1 ? 2 : 4, 0.95 * al); ui_fill(px + pw * k / 128, py + ph - ph * dl / ymax, pw / 128 + 0.6, 1.5);
+      k += 1;
+    );
+    v += 1;
+  );
+  // live taps on their curves (the master phase is the x position; y includes the vibrato)
+  ui_col(255, 166, 48); ui_fill(px + pw * UX[3], py, 1, ph);
+  v = 0;
+  loop(nv,
+    dm = UX[v];
+    dm > 0 ? ( ui_fcol(v === 0 ? 3 : v === 1 ? 2 : 4, 1); ui_fill(px + pw * UX[3] - 3, py + ph - ph * dm / ymax - 3, 6, 6); );
+    v += 1;
+  );
+  // the delay line as a strip: input at the left, every voice's tap moving along it
+  sy = py + ph + 8; sh = 12;
+  ui_col(30, 38, 50); ui_fill(px, sy, pw, sh);
+  gfx_setfont(2); ui_col(90, 104, 120); ui_text("taps", x + 1, sy, 26, sh, 6);
+  v = 0;
+  loop(nv,
+    dm = UX[v];
+    dm > 0 ? ( xx = px + pw * min(1, dm / ymax); ui_fcol(v === 0 ? 3 : v === 1 ? 2 : 4, 1); ui_fill(xx - 1, sy, 3, sh); );
+    v += 1;
+  );
+  gfx_setfont(2); ui_col(150, 163, 178); ui_text("VOICES: delay (ms) over one slow-LFO cycle", x + 6, y + 2, w - 12, 11, 0);
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && ui_act === 0 && !ui_ignore;
+  hov ? ( ui_hot = 0; ui_hotx = 1; );
+);
+function ui_info(x, y, w, h) local(hov, v, nv, c, yy)
+(
+  ui_col(15, 20, 27); ui_fill(x, y, w, h);
+  gfx_setfont(2); ui_col(150, 163, 178); ui_text("NOW", x + 6, y + 2, w - 12, 11, 0);
+  nv = UX[6] > 2.5 ? 3 : 2; v = 0; yy = y + 15;
+  gfx_setfont(1);
+  loop(nv,
+    ui_fcol(v === 0 ? 3 : v === 1 ? 2 : 4, 1); sprintf(#ui_t, "Voice %d  %.2f ms", v + 1, UX[v]); ui_text(#ui_t, x + 8, yy, w - 16, 14, 0);
+    yy += 15; v += 1;
+  );
+  nv === 2 ? yy += 15;
+  ui_col(228, 234, 240);
+  sprintf(#ui_t, "Sweep %.2f - %.2f ms", UX[7], UX[7] + UX[8] + 2 * UX[9]); ui_text(#ui_t, x + 8, yy, w - 16, 14, 0);
+  gfx_setfont(2); ui_col(150, 163, 178);
+  UX[10] > 0 ? sprintf(#ui_t, "slow %.2f Hz", UX[10]) : strcpy(#ui_t, "slow LFO stopped");
+  UX[9] > 0.0005 ? ( sprintf(#ui_s, ", vibrato %.1f Hz", UX[11]); strcat(#ui_t, #ui_s); );
+  ui_text(#ui_t, x + 8, yy + 17, w - 16, 12, 0);
+  c = 1200 * log(1 + UX[12]) / log(2);
+  sprintf(#ui_t, "pitch +/- %.1f cents", c); ui_text(#ui_t, x + 8, yy + 30, w - 16, 12, 0);
+  hov = ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h && ui_act === 0 && !ui_ignore;
+  hov ? ( ui_hot = 0; ui_hotx = 2; );
+);
+function ui_sec(x, y, w, s) ( gfx_setfont(2); ui_col(255, 166, 48); ui_text(s, x, y, w, 11, 0); ui_col(48, 60, 76); ui_fill(x, y + 11, w, 1); );
+function ui_ctl(id, x, y, w, bar) ( gfx_setfont(2); ui_col(125, 137, 150); ui_nm(id, #ui_t); ui_text(#ui_t, x, y, w, 11, 4); gfx_setfont(1); ui_cell(id, x, y + 11, w, 22, bar); );
+// mode buttons (slider 1): Manual, I, II, I+II, Ensemble
+function ui_modes(x, y, w) local(k, bw, bx, hov, m)
+(
+  gfx_setfont(2); ui_col(125, 137, 150); ui_text("Mode", x, y, w, 11, 4);
+  m = floor(UV[1] + 0.5); bw = (w - 4 * 3) / 5; k = 0;
+  loop(5,
+    bx = x + k * (bw + 3);
+    hov = ui_mx >= bx && ui_mx < bx + bw && ui_my >= y + 11 && ui_my < y + 33 && ui_act === 0 && !ui_ignore;
+    hov ? ( ui_hot = 0; ui_hotx = 10 + k; );
+    hov && ui_lpress ? ui_set1(1, k);
+    hov && ui_rpress ? ui_menu(1, m);
+    k === m ? ui_col(214, 140, 40) : hov ? ui_col(60, 76, 96) : ui_col(43, 54, 69);
+    ui_fill(bx, y + 11, bw, 22);
+    gfx_setfont(1); k === m ? ui_col(20, 24, 30) : ui_col(228, 234, 240);
+    ui_lbl(UL[1], k, #ui_t); ui_text(#ui_t, bx, y + 11, bw, 22, 5);
+    k += 1;
+  );
+);
+
+// ---- the panel
+function ui_frame() local(gap, cw, fy, ncl, rw, man, m)
+(
+  gfx_getchar();
+  ui_now = time_precise();
+  ui_sc = max(0.5, min(gfx_w / 640, gfx_h / 400));
+  ui_lw = gfx_w / ui_sc; ui_lh = gfx_h / ui_sc;
+  ui_mx = mouse_x / ui_sc; ui_my = mouse_y / ui_sc;
+  ui_l = (mouse_cap & 1) !== 0; ui_r = (mouse_cap & 2) !== 0;
+  ui_shift = (mouse_cap & 8) !== 0; ui_ctrl = (mouse_cap & 4) !== 0;
+  ui_fine = (ui_shift || ui_ctrl) ? 1 : 0;
+  (!ui_l && !ui_r) ? ( ui_ignore = 0 );
+  ui_lpress = ui_l && !ui_pl && !ui_ignore;
+  ui_rpress = ui_r && !ui_pr && !ui_ignore;
+  ui_hot = 0; ui_hotx = 0; ui_dim = 0;
+  ui_read();
+
+  gfx_clear = 22 + 28 * 256 + 36 * 65536;
+  ncl = ui_px(12);
+  ncl !== ui_fs_last ? (
+    gfx_setfont(1, "Arial", ncl);
+    gfx_setfont(2, "Arial", ui_px(10.5));
+    gfx_setfont(3, "Arial", ui_px(14), 'b');
+    ui_fs_last = ncl;
+  );
+  fy = ui_lh - 22;
+  m = floor(UV[1] + 0.5); man = m === 0;
+
+  // title bar
+  ui_col(30, 38, 50); ui_fill(0, 0, ui_lw, 24);
+  ui_col(255, 166, 48); ui_fill(0, 24, ui_lw, 1);
+  gfx_setfont(3); ui_col(236, 240, 244); ui_text("SunVox Chorus (original)", 10, 0, 320, 24, 4);
+  gfx_setfont(2); ui_col(125, 137, 150);
+  sprintf(#ui_s, "BBD-style ensemble chorus%s | %d Hz", UV[22] > 0.5 ? " | BYPASSED" : "", floor(srate + 0.5));
+  ui_text(#ui_s, ui_lw - 400, 0, 390, 24, 6);
+
+  // displays
+  rw = (ui_lw - 20 - 8);
+  ui_voices(10, 30, rw * 0.68, 118);
+  ui_info(10 + rw * 0.68 + 8, 30, rw * 0.32, 118);
+
+  gap = 6; cw = (ui_lw - 20 - 5 * gap) / 6;
+  ui_sec(10, 154, ui_lw - 20, "MODE / LEVELS");
+  ui_modes(10, 166, 3 * cw + 2 * gap);
+  ui_ctl(2, 10 + 3 * (cw + gap), 166, cw, 1); ui_ctl(3, 10 + 4 * (cw + gap), 166, cw, 1); ui_ctl(4, 10 + 5 * (cw + gap), 166, cw, 1);
+  ui_sec(10, 204, ui_lw - 20, man ? "VOICES (Manual)" : "VOICES (Manual only - the mode sets these)");
+  ui_dim = !man;
+  ui_ctl(5, 10, 216, cw, 1); ui_ctl(6, 10 + (cw + gap), 216, cw, 1); ui_ctl(7, 10 + 2 * (cw + gap), 216, cw, 0);
+  ui_ctl(8, 10 + 3 * (cw + gap), 216, cw, 1); ui_ctl(9, 10 + 4 * (cw + gap), 216, cw, 1);
+  ui_dim = 0;
+  ui_ctl(10, 10 + 5 * (cw + gap), 216, cw, 0);
+  ui_sec(10, 254, ui_lw - 20, "SLOW LFO RATE (Manual) / TEMPO / RESPONSE");
+  ui_dim = !man;
+  ui_ctl(11, 10, 266, cw, 1); ui_ctl(12, 10 + (cw + gap), 266, cw, 0);
+  ui_dim = 0;
+  ui_ctl(13, 10 + 2 * (cw + gap), 266, cw, 1);
+  ui_dim = !(man && floor(UV[12] + 0.5) >= 3);
+  ui_ctl(14, 10 + 3 * (cw + gap), 266, cw, 1); ui_ctl(15, 10 + 4 * (cw + gap), 266, cw, 1);
+  ui_dim = 0;
+  ui_ctl(16, 10 + 5 * (cw + gap), 266, cw, 1);
+  ui_sec(10, 304, ui_lw - 20, "BBD COLOUR / BYPASS");
+  ui_ctl(17, 10, 316, cw, 1); ui_ctl(18, 10 + (cw + gap), 316, cw, 1); ui_ctl(19, 10 + 2 * (cw + gap), 316, cw, 1);
+  ui_ctl(20, 10 + 3 * (cw + gap), 316, cw, 1); ui_ctl(21, 10 + 4 * (cw + gap), 316, cw, 0); ui_ctl(22, 10 + 5 * (cw + gap), 316, cw, 0);
+
+  // status line
+  ui_col(30, 38, 50); ui_fill(0, fy, ui_lw, 22);
+  gfx_setfont(2);
+  ui_hot ? ui_desc(ui_hot, #ui_s) :
+  ui_hotx === 1 ? strcpy(#ui_s, "Voices: each voice's delay over one slow-LFO cycle (line), its vibrato range (band) and live tap (dot); the strip shows the taps on the delay line") :
+  ui_hotx === 2 ? strcpy(#ui_s, "Now: the live delay of every voice, the sweep range, the LFO rates and the peak pitch deviation (capped at about 21 cents)") :
+  ui_hotx === 10 ? strcpy(#ui_s, "Manual: every Voices / LFO knob is used (tempo sync with the tick / line units)") :
+  ui_hotx === 11 ? strcpy(#ui_s, "I: 2 voices, slow 0.51 Hz triangle sweep, 1.66 ms base, 3.7 ms sweep (Juno-style I)") :
+  ui_hotx === 12 ? strcpy(#ui_s, "II: as I but faster, 0.86 Hz (Juno-style II)") :
+  ui_hotx === 13 ? strcpy(#ui_s, "I+II: slow 0.51 Hz sweep blended with a fast 7.5 Hz shimmer (small depth)") :
+  ui_hotx === 14 ? strcpy(#ui_s, "Ensemble: 3 voices 120 deg apart, 4 ms base, 0.62 Hz sweep + 6.2 Hz vibrato") :
+  strcpy(#ui_s, "");
+  (ui_hot !== 0 || ui_hotx !== 0) ? (
+    ui_col(190, 200, 210); ui_text(#ui_s, 10, fy, ui_lw - 20, 22, 4);
+  ) : (
+    ui_col(190, 200, 210); ui_text("Hover a control for help", 10, fy, ui_lw * 0.3, 22, 4);
+    ui_col(125, 137, 150);
+    ui_text("drag / wheel | Shift or Ctrl: fine | double-click: default | right-click: menu", ui_lw * 0.3, fy, ui_lw * 0.7 - 10, 22, 6);
+  );
+
+  ui_act !== 0 && !ui_l ? ( ui_act = 0; ui_edit_end(); );
+  (ui_act === 0 && ui_hold > 0 && ui_now >= ui_hold) ? ui_edit_end();
+  ui_pl = ui_l; ui_pr = ui_r;
+  mouse_wheel = 0;
+);
+
+
+@slider
+ch_apply();
+
+@block
+ui_commit ? ( ui_commit = 0; ch_apply(); );
+ch_targets();
+// tempo sync (Manual mode, tick / line units, Tempo 0 = host, transport playing): the slow LFO is locked to the song position;
+// with a manual Tempo it free-runs at that tempo (the host's song position is in host beats)
+ch_sync && ctl_bpm == 0 && (play_state & 1) && ch_fs > 0 ? (
+  ch_ph = beat_position * 60 / ch_bpm * ch_fs + ctl_lfop / 256;   // beats -> seconds -> cycles
+  ch_ph -= floor(ch_ph);
+);
+// MIDI: a note-on restarts the slow LFO at "Set LFO phase" (as the Flanger); all MIDI is passed through
+ch_nrs = 0; ch_nri = 0; ch_bpos = 0;
+while (midirecv(ch_mo, ch_m1, ch_m2)) (
+  (ch_m1 & 240) == 144 && floor(ch_m2 / 256) > 0 && ch_nrs < 16 ? ( ch_nro[ch_nrs] = ch_mo; ch_nrs += 1; );
+  midisend(ch_mo, ch_m1, ch_m2);
+);
+ch_flush(F_LP1); ch_flush(F_LP2); ch_flush(F_LP3); ch_flush(F_LP4); ch_flush(F_HP);
+abs(ch_env) < ch_tiny ? ch_env = 0;
+ch_dfs = ch_fs / srate; ch_dfv = ch_fv / srate; ch_msr = srate / 1000;
+// live values for the panel
+UX[0] = ch_d1 / ch_msr; UX[1] = ch_d2 / ch_msr; UX[2] = ch_d3 / ch_msr; UX[3] = ch_ph; UX[4] = ch_pv; UX[5] = ch_bpm;
+UX[6] = ch_nv; UX[7] = s_b; UX[8] = s_sw; UX[9] = s_av; UX[10] = ch_fs; UX[11] = ch_fv; UX[12] = ch_pdev; UX[13] = s_v3;
+UX[14] = s_o2; UX[15] = s_q2; UX[16] = ch_fc;
+
+@sample
+ch_nri < ch_nrs && ch_nro[ch_nri] <= ch_bpos && !(ch_sync && ctl_bpm == 0 && (play_state & 1)) ? (
+  while (ch_nri < ch_nrs && ch_nro[ch_nri] <= ch_bpos) ( ch_setphase(); ch_nri += 1; );
+);
+ch_bpos += 1;
+// parameter smoothing (Response)
+s_b += ch_a * (t_b - s_b); s_sw += ch_a * (t_sw - s_sw); s_av += ch_a * (t_av - s_av);
+s_gd += ch_a * (t_gd - s_gd); s_gw += ch_a * (t_gw - s_gw); s_og += ch_a * (t_og - s_og);
+s_v3 += ch_a * (t_v3 - s_v3); s_o2 += ch_a * (t_o2 - s_o2); s_q2 += ch_a * (t_q2 - s_q2);
+s_byp += ch_ab * (t_byp - s_byp);
+// BBD input: mono sum, anti-alias low-pass, compressor, soft saturation, into the line
+ch_inL = spl0; ch_inR = spl1;
+ch_x = ch_bq(F_LP2, ch_bq(F_LP1, 0.5 * (ch_inL + ch_inR)));
+ch_env += ch_ae * (abs(ch_x) - ch_env);
+ch_gc = ctl_comp ? min(8, sqrt(0.25 / max(ch_env, 0.0001))) : 1;
+ch_x *= ch_gc;
+ch_k > 0 ? ch_x = (1 - ch_k) * ch_x + ch_k * ch_sc(ch_drv * ch_x) / ch_drv;
+BUF[ch_wp] = ch_x;
+// voices: delay = base + sweep x slow(phase + offset) + vibrato x (1 + sin(fast phase + offset)), in samples
+ch_d1 = max(2, (s_b + s_sw * ch_slow(ch_ph) + s_av * (1 + sin(2 * $pi * ch_pv))) * ch_msr);
+ch_p2 = ch_ph + s_o2; ch_p2 -= floor(ch_p2); ch_q2 = ch_pv + s_q2;
+ch_d2 = max(2, (s_b + s_sw * ch_slow(ch_p2) + s_av * (1 + sin(2 * $pi * ch_q2))) * ch_msr);
+ch_w = ch_rd(ch_d1) + ch_rd(ch_d2);
+s_v3 > 0.0001 ? (
+  ch_p3 = ch_ph + 2 / 3; ch_p3 -= floor(ch_p3);
+  ch_d3 = max(2, (s_b + s_sw * ch_slow(ch_p3) + s_av * (1 + sin(2 * $pi * (ch_pv + 2 / 3)))) * ch_msr);
+  ch_w += s_v3 * ch_rd(ch_d3);
+) : ch_d3 = 0;
+ch_w /= 2 + s_v3;
+// BBD output: hiss, reconstruction low-pass, expander, wet high-pass
+ch_hamp > 0 ? (
+  ch_rs = ch_rs * 1664525 + 1013904223; ch_rs -= floor(ch_rs / 4294967296) * 4294967296;
+  ch_w += ch_hamp * (ch_rs / 4294967296 - 0.5);
+);
+ch_w = ch_bq(F_LP4, ch_bq(F_LP3, ch_w));
+ch_w /= ch_gc;
+ch_w = ch_bq(F_HP, ch_w) * s_gw;
+// output: dry +/- wet (mono-compatible), output level, bypass crossfade
+ch_oL = (s_gd * ch_inL + ch_w) * s_og; ch_oR = (s_gd * ch_inR - ch_w) * s_og;
+spl0 = ch_oL + s_byp * (ch_inL - ch_oL); spl1 = ch_oR + s_byp * (ch_inR - ch_oR);
+ch_wp = (ch_wp + 1) & ch_m;
+// LFOs
+ch_ph += ch_dfs; ch_ph >= 1 ? ch_ph -= 1;
+ch_pv += ch_dfv; ch_pv >= 1 ? ch_pv -= 1;
+
+@gfx 640 400
+ui_frame();
+
+// ---------------------------------------------------------------------------------------
+// SunVox Chorus (original module): Copyright (c) 2026 Jason Donnelly (leastfraction). MIT licence:
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+// and associated documentation files (the "Software"), to deal in the Software without
+// restriction, including without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions: The above copyright
+// notice and this permission notice shall be included in all copies or substantial portions of
+// the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+// PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+// LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+// The LFO rate units (Hz*0.05, ms, Hz, tick, line, line/2, line/3) and Set LFO phase follow the SunVox Flanger
+// module (SunVox library (c) 2007-2025 Alexander Zolotov, WarmPlace.ru, MIT licence); no SunVox DSP code is used.
